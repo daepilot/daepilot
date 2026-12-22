@@ -8,7 +8,7 @@ use daepilot::server::{Daemon, Limits, Options, serve};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Says yes, or thinks for as long as somebody waits.
 #[derive(Default)]
@@ -111,5 +111,37 @@ fn an_app_has_so_many_connections() {
             .app("two", json!([]))
             .call("daemon.status", json!({}))
             .is_ok()
+    );
+}
+
+/// It leaves with a lot still on its way, and reads that so slowly that no single write fails.
+#[test]
+fn who_leaves_is_not_written_to_for_long() {
+    use std::io::{Read, Write};
+    let t = start(Limits {
+        write: Duration::from_secs(1),
+        ..Limits::default()
+    });
+    let mut c = t.home.app("one", json!([]));
+    let mut from = c.socket.try_clone().unwrap();
+    let slow = std::thread::spawn(move || {
+        let mut buf = vec![0; 30_000];
+        while from.read(&mut buf).is_ok_and(|n| n > 0) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    });
+    let method = "x".repeat(100_000);
+    for _ in 0..200 {
+        c.send(&method, json!({}));
+    }
+    c.socket
+        .write_all(&[0x88, 0x82, 0, 0, 0, 0, 0x03, 0xE8])
+        .unwrap();
+    let begun = Instant::now();
+    slow.join().unwrap();
+    assert!(
+        begun.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        begun.elapsed()
     );
 }

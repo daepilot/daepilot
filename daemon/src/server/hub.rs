@@ -34,6 +34,8 @@ struct Out {
     held: Option<Vec<Frame>>,
     /// Some: nothing more is taken; what waits is written, then this code
     closing: Option<u16>,
+    /// and only until then: it may read too slowly on purpose
+    until: Option<Instant>,
 }
 
 pub struct Conn {
@@ -45,6 +47,8 @@ pub struct Conn {
     out: Mutex<Out>,
     wake: Condvar,
     queue_max: usize,
+    /// for what waits once it ends
+    write: Duration,
     /// requests of the daemon waiting for this connection's answer
     asked: Mutex<HashMap<u64, Sender<Answer>>>,
     /// a register of it waits for the person at the computer
@@ -127,6 +131,7 @@ impl Conn {
         let mut o = lock(&self.out);
         if o.closing.is_none() {
             o.closing = Some(code);
+            o.until = Some(Instant::now() + self.write);
             let held = o.held.take().unwrap_or_default();
             o.frames.extend(held);
             self.wake.notify_one();
@@ -180,8 +185,9 @@ impl Conn {
                 return;
             };
             o.bytes = o.bytes.saturating_sub(f.len() + FRAME_COST);
+            let late = o.until.is_some_and(|u| Instant::now() > u);
             drop(o);
-            if (&self.socket).write_all(&f).is_err() {
+            if late || (&self.socket).write_all(&f).is_err() {
                 return self.cut(&mut lock(&self.out));
             }
         }
@@ -281,6 +287,7 @@ impl Hub {
             out: Mutex::default(),
             wake: Condvar::new(),
             queue_max: self.limits.queue,
+            write: self.limits.write,
             asked: Mutex::default(),
             asking: AtomicBool::new(false),
             slow: Mutex::default(),
