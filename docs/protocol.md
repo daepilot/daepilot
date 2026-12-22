@@ -93,7 +93,7 @@ An app's processes are its own. Another app's answer `not_found`, the same as on
 - `kill` ends the whole process tree.
 - Without `keep`, a process ends 10 s after the last connection attached to it is gone. With `keep` it runs until it ends or is killed.
 - An ended process stays listed, with its output, for 10 minutes or until `forget`.
-- On Windows a terminal asks for the cursor position before it starts; the daemon answers.
+- On Windows a terminal asks for the cursor position before it starts; the daemon answers, and leaves the question out of the output.
 
 Events, to attached connections:
 

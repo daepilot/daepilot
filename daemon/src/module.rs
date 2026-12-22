@@ -120,6 +120,9 @@ pub trait Module: Send + Sync {
         false
     }
     fn call(&self, who: &Caller, method: &str, params: Value) -> Result<Value, Failure>;
+    /// `call` went well and its answer is queued for the connection (or there is none to send: a notification). Events
+    /// that have to come after the answer start here. On the thread of that `call`, before the next one.
+    fn answered(&self, _who: &Caller, _method: &str, _result: &Value) {}
     /// A connection said `hello`.
     fn came(&self, _who: &Caller) {}
     /// A connection ended.
