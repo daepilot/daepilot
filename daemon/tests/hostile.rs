@@ -91,3 +91,25 @@ fn a_question_goes_with_who_asked_it() {
     drop(c);
     wait_for("the question to go", || *t.person.up.lock().unwrap() == 0);
 }
+
+#[test]
+fn an_app_has_so_many_connections() {
+    let t = start(Limits::default());
+    let token = t.home.register("one", json!([]));
+    let mut all = vec![];
+    let refused = loop {
+        let mut c = t.home.connect();
+        if let Err(e) = c.hello("one", &token) {
+            break e;
+        }
+        all.push(c);
+        assert!(all.len() < 200);
+    };
+    assert_eq!(refused, "invalid");
+    assert!(
+        t.home
+            .app("two", json!([]))
+            .call("daemon.status", json!({}))
+            .is_ok()
+    );
+}

@@ -52,6 +52,7 @@ Only these are answered on a new connection. The rest get `unauthorized`. A conn
 - `app.register` asks the person at the computer in a system dialog, outside the app, naming the app, its executable and what it asks for. No: `consent_denied`. Registering again asks again and replaces the token. That, and removing the app, closes the connections of the app and its devices; its running extensions start again with the grants it has now.
 - The daemon asks the OS which executable is at the other end of a local connection and keeps it with the app. A later `hello` from another executable is `unauthorized`: the client registers again. When the OS can't tell, `hello` is refused.
 - After `app.register` or `device.pair` the connection still has to say `hello`.
+- An app, a device and an extension have at most 64 connections each; `hello` on one more is `invalid`.
 - `hello` and `device.pair` never say which part was wrong.
 
 ## Grants

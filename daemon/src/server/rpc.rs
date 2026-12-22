@@ -27,6 +27,8 @@ const NEW_WORK: [&str; 3] = ["process.start", "task.run", "extension.start"];
 /// message of one.
 const STRANGERS_MAX: [usize; 2] = [256, 32];
 const STRANGER_MESSAGE_MAX: usize = 64 * 1024;
+/// Connections of one app, one device, one extension: each has threads and a queue.
+const CONNECTIONS_MAX: usize = 64;
 
 type Answer = Result<Value, Failure>;
 
@@ -322,6 +324,10 @@ fn hello(server: &Server, conn: &Conn, params: Value) -> Answer {
     let before = server.hub.apps.changes();
     match who(server, conn, &h) {
         Ok(w) => {
+            let same = |c: &Arc<Conn>| c.caller().is_some_and(|o| o.kind == w.kind);
+            if server.hub.of(&w.app).into_iter().filter(same).count() >= CONNECTIONS_MAX {
+                return Err(Failure::invalid("too many connections"));
+            }
             files::log(
                 &server.home,
                 &format!("connection {}: {:?} {} ({client})", conn.id, w.kind, w.app),
