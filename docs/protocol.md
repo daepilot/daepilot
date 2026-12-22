@@ -118,7 +118,7 @@ Events, to attached connections:
 - A running task's `text` is what is written so far, and the `at` of its next `task.text` is its length: a client that reconnects goes on from there.
 - Without `folder` the agent only answers: no tools, no files, no commands, no settings of the user's projects, in an empty folder. With `folder` (needs the `folder` grant) it may read there; each change or command is approved first, and so is reading elsewhere. An agent that can't be held to this answers `unsupported`.
 - No settings, hooks, instruction files or MCP servers of the user or the project apply to a task, in a folder either.
-- With `schema`, `data` is checked against it by the daemon. An answer that doesn't match is asked for once more, then `bad_answer`.
+- With `schema`, `data` is checked against it by the daemon. An answer that doesn't match is asked for once more, then `bad_answer`; so is one whose check takes longer than 5 s.
 - `continue` goes on from an earlier task that is `done`, with the same agent and the same `folder`. `model` and `system` stay unless they are given, `schema` doesn't. The earlier task can be continued again.
 - An ended task's answer is kept 30 days, at most 200 per app.
 - Tasks go on when the app is closed. At most 4 run at a time over all apps; the rest are queued.
