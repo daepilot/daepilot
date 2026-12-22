@@ -21,6 +21,10 @@ impl Link {
     /// Connects to the daemon of this home and says who it is.
     pub fn open(home: &Path) -> Result<Link, String> {
         let none = |_| NOT_RUNNING.to_string();
+        // after a crash daemon.json stays, and whoever took its port since would be sent the token
+        if !files::lock_held(home) {
+            return Err(NOT_RUNNING.into());
+        }
         let info = files::read_info(home).ok_or(NOT_RUNNING)?;
         let token = files::read_token(home).ok_or(NOT_RUNNING)?;
         let to = SocketAddr::from((Ipv4Addr::LOCALHOST, info.port));
