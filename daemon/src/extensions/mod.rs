@@ -767,6 +767,23 @@ impl Module for Extensions {
         }
     }
 
+    fn changed(&self, app: &str) {
+        let _op = self.ops.lock().unwrap();
+        let names: Vec<String> = self
+            .lock()
+            .all
+            .values()
+            .filter(|e| e.record.app == app)
+            .map(|e| e.record.name.clone())
+            .collect();
+        for name in names {
+            // its connection still holds the old grants
+            if self.halt(&name) {
+                self.start(&name);
+            }
+        }
+    }
+
     fn removed(&self, app: &str) {
         // an extension has none of its own; `Outbox::forget` may bring us here in the middle of `remove`
         if app.starts_with("ext:") {

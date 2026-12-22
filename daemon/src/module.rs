@@ -38,7 +38,7 @@ pub struct Caller {
 
 impl Caller {
     pub fn can(&self, g: Grant) -> bool {
-        self.kind == Kind::Cli || self.grants.contains(&g)
+        self.grants.contains(&g)
     }
 }
 
@@ -49,7 +49,13 @@ pub trait Outbox: Send + Sync {
     /// An event to every connection of `app` (its devices included) that holds `needs`. How many got it.
     fn to_app(&self, app: &str, needs: Option<Grant>, event: &str, params: Value) -> usize;
     /// A request from the daemon to a connection, waiting for its answer.
-    fn request(&self, conn: u64, method: &str, params: Value, max: Duration) -> Result<Value, Failure>;
+    fn request(
+        &self,
+        conn: u64,
+        method: &str,
+        params: Value,
+        max: Duration,
+    ) -> Result<Value, Failure>;
     /// Ends a connection (its device was removed, its extension stopped).
     fn close(&self, conn: u64);
     /// Open connections of `app`.
@@ -129,10 +135,12 @@ pub trait Module: Send + Sync {
     /// `call` went well and its answer is queued for the connection (or there is none to send: a notification). Events
     /// that have to come after the answer start here. On the thread of that `call`, before the next one.
     fn answered(&self, _who: &Caller, _method: &str, _result: &Value) {}
-    /// A connection said `hello`.
+    /// A connection said `hello`. Its `gone` always follows.
     fn came(&self, _who: &Caller) {}
-    /// A connection ended.
+    /// A connection ended, and this module's last call for it has returned.
     fn gone(&self, _who: &Caller) {}
+    /// An app registered again: what acts for it starts over with the grants it has now.
+    fn changed(&self, _app: &str) {}
     /// An app was removed: what it had goes too.
     fn removed(&self, _app: &str) {}
     /// Work that would be lost if the daemon stopped now (it restarts only when this is 0 everywhere).

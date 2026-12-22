@@ -339,6 +339,35 @@ fn never_more_grants_than_the_app() {
 }
 
 #[test]
+fn it_starts_again_when_the_apps_grants_change() {
+    let s = Scene::new(FAST);
+    let more = [Grant::Run, Grant::Process, Grant::Extension];
+    s.w.out.grant("a", &more);
+    let folder = s.folder(json!({ "grants": ["run", "process"], "autostart": false }));
+    s.install(&caller(1, "a", &more), &folder).unwrap();
+    // one that isn't running stays so
+    s.x.changed("a");
+    let state = || {
+        let l = s.call(&app("a"), "extension.list", json!({})).unwrap();
+        l["extensions"][0]["state"].as_str().unwrap().to_string()
+    };
+    assert_eq!(state(), "stopped");
+    s.call(&app("a"), "extension.start", json!({ "name": "phone" }))
+        .unwrap();
+    let old = s.kid();
+    s.x.changed("b");
+    assert!(s.x.hello("phone", old.token()).is_some());
+    s.w.out.grant("a", E);
+    s.x.changed("a");
+    assert!(s.x.hello("phone", old.token()).is_none());
+    let new = s.kid();
+    assert_eq!(
+        s.x.hello("phone", new.token()).unwrap().grants,
+        [Grant::Run]
+    );
+}
+
+#[test]
 fn another_app_sees_nothing_of_it() {
     let s = Scene::new(FAST);
     let folder = s.folder(json!({ "autostart": false }));
