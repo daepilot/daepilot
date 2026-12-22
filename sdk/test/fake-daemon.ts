@@ -306,8 +306,8 @@ export class FakeDaemon {
       if (!p) throw new Refusal("not_found");
       switch (method) {
         case "process.open":
+          p.attached.add(conn);
           then(() => {
-            p.attached.add(conn);
             p.info.kept.forEach((_, stream) => this.#sendOutput(conn, p, stream, params.from?.[stream] ?? 0));
             if (!p.info.running) {
               const { name, id, exitCode } = p.info;
