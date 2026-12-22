@@ -56,6 +56,9 @@ pub trait Outbox: Send + Sync {
     fn connections(&self, app: &str) -> usize;
     /// A registered app as the user knows it, and what it may do. None: not registered (an extension isn't).
     fn app(&self, app: &str) -> Option<(String, Vec<Grant>)>;
+    /// `app` is gone for good, though it was never registered (an extension was removed): the server calls every
+    /// module's `removed`, so the next extension of that name doesn't get what this one had.
+    fn forget(&self, _app: &str) {}
 }
 
 /// Who a `hello` turned out to be.
@@ -98,6 +101,9 @@ pub trait Consent: Send + Sync {
 /// Puts an approval prompt up for an app's task and waits for the answer (approvals.rs).
 pub trait Approver: Send + Sync {
     fn ask(&self, app: &str, task: &str, ask: ApprovalAsk, still: &dyn Fn() -> bool) -> Choice;
+    /// `task` goes on with the conversation of the earlier task `before`: what the user always allows there holds
+    /// here too. Called before `task` asks for anything.
+    fn continues(&self, _app: &str, _task: &str, _before: &str) {}
 }
 
 /// What every module is given.
