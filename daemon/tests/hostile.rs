@@ -145,3 +145,22 @@ fn who_leaves_is_not_written_to_for_long() {
         begun.elapsed()
     );
 }
+
+#[test]
+fn who_takes_the_place_of_an_app_is_told() {
+    let t = start(Limits::default());
+    t.home.register("one", json!(["run"]));
+    let mut p = t.home.register_params("one", json!(["run"]));
+    p["name"] = json!("Harmless quiz");
+    t.home.connect().call("app.register", p).unwrap();
+    let asked = t.person.asked.lock().unwrap().clone();
+    assert!(!asked[0].contains("place"), "{asked:?}");
+    // the same program again: nothing to tell
+    t.home.register("two", json!([]));
+    t.home.register("two", json!([]));
+    assert!(!t.person.asked.lock().unwrap()[3].contains("place"));
+    assert!(
+        asked[1].contains("in place of") && asked[1].contains("\u{201c}one\u{201d}"),
+        "{asked:?}"
+    );
+}

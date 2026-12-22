@@ -49,7 +49,7 @@ Only these are answered on a new connection. The rest get `unauthorized`. A conn
 | `device.pair` | `{code, name}` | `{device, token, app, grants}` |
 
 - `app` is the app's id: 1 to 64 of `a-z 0-9 . _ -`, with a letter or digit first and last, and no device name of Windows (`con`, `com1`). `name` is what the user sees, at most 60 characters.
-- `app.register` asks the person at the computer in a system dialog, outside the app, naming the app, its executable and what it asks for. No: `consent_denied`. Registering again asks again and replaces the token. That, and removing the app, closes the connections of the app and its devices; its running extensions start again with the grants it has now.
+- `app.register` asks the person at the computer in a system dialog, outside the app, naming the app, its executable and what it asks for, and the app it takes the place of when the id was registered with another name or executable. No: `consent_denied`. Registering again asks again and replaces the token. That, and removing the app, closes the connections of the app and its devices; its running extensions start again with the grants it has now.
 - The daemon asks the OS which executable is at the other end of a local connection and keeps it with the app. A later `hello` from another executable is `unauthorized`: the client registers again. When the OS can't tell, `hello` is refused.
 - After `app.register` or `device.pair` the connection still has to say `hello`.
 - An app, a device and an extension have at most 64 connections each; `hello` on one more is `invalid`.

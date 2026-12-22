@@ -467,10 +467,21 @@ fn register(server: &Server, conn: &Conn, params: Value) -> Answer {
     if conn.asking.swap(true, Ordering::SeqCst) {
         return Err(Failure::new(ErrorKind::Exists, "already asking"));
     }
+    let mut detail = safe::visible(&exe);
+    // an id is not shown: another program could ask for this one under a harmless name
+    if let Some(old) = server.hub.apps.get(&r.app)
+        && !(old.name == name && peer::same_exe(&old.exe, &exe))
+    {
+        detail.push_str(&format!(
+            "\n\nIt comes in place of \u{201c}{}\u{201d} and gets all that app has here: its tasks and their answers, programs, extensions and devices. That one is\n{}",
+            old.name,
+            safe::visible(&old.exe)
+        ));
+    }
     let q = Question {
         app: name.into(),
         text: wants(&r.grants),
-        detail: safe::visible(&exe),
+        detail,
     };
     let still = || conn.open() && !server.stopping();
     let yes = catch_unwind(AssertUnwindSafe(|| server.consent.ask(&q, &still))).unwrap_or(false);
