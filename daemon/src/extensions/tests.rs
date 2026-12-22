@@ -1,0 +1,485 @@
+//! The extension in these tests is this test program itself, running `as_an_extension`: it tells the test who it is
+//! over a local connection and ends when it is told to, or when that connection does.
+
+use super::*;
+use crate::safe::fakes::*;
+use std::io::{BufRead, BufReader, Write};
+use std::net::{TcpListener, TcpStream};
+
+const E: &[Grant] = &[Grant::Run, Grant::Extension];
+
+#[test]
+fn as_an_extension() {
+    let Ok(token) = std::env::var("DAEPILOT_TOKEN") else {
+        return;
+    };
+    let Ok(port) = std::fs::read_to_string("port") else {
+        return;
+    };
+    let grand = std::env::var("GRANDCHILD").is_ok();
+    let mut to = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+    let env = |k| std::env::var(k).unwrap_or_default();
+    let me = json!({ "token": token, "url": env("DAEPILOT_URL"), "name": env("DAEPILOT_EXTENSION"), "grand": grand });
+    writeln!(to, "{me}").unwrap();
+    if !grand && Path::new("family").exists() {
+        let mut again = Command::new(std::env::current_exe().unwrap());
+        #[allow(clippy::zombie_processes)]
+        again
+            .args(["extensions::tests::as_an_extension", "--exact"])
+            .env("GRANDCHILD", "1")
+            .spawn()
+            .unwrap();
+    }
+    let mut line = String::new();
+    let _ = BufReader::new(to).read_line(&mut line);
+    let _ = writeln!(std::io::stderr(), "bye {}", line.trim());
+    std::process::exit(line.trim().parse().unwrap_or(0));
+}
+
+/// A program an extension runs, as seen from the test.
+struct Kid {
+    stream: TcpStream,
+    is: Value,
+}
+
+impl Kid {
+    fn token(&self) -> &str {
+        self.is["token"].as_str().unwrap()
+    }
+    fn exit(mut self, code: i32) {
+        writeln!(self.stream, "{code}").unwrap();
+    }
+    /// It ended: its connection did.
+    fn dead(&mut self) -> bool {
+        self.stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        match self.stream.read(&mut [0; 1]) {
+            Ok(n) => n == 0,
+            Err(e) => e.kind() == std::io::ErrorKind::ConnectionReset,
+        }
+    }
+}
+
+struct Scene {
+    w: World,
+    listener: TcpListener,
+    x: Arc<Extensions>,
+}
+
+impl Drop for Scene {
+    fn drop(&mut self) {
+        self.x.stop();
+    }
+}
+
+const FAST: Times = Times {
+    hello: Duration::from_secs(20),
+    pause: Duration::from_millis(5),
+    window: Duration::from_secs(300),
+};
+
+impl Scene {
+    fn new(times: Times) -> Scene {
+        let w = World::new(Some(true));
+        w.out.grant("a", E);
+        w.out.grant("b", E);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let x = Extensions::with(w.ctx(), times);
+        x.started("ws://127.0.0.1:1/v1");
+        Scene { w, listener, x }
+    }
+
+    fn folder(&self, manifest: Value) -> PathBuf {
+        let folder = self.w.home.join(format!("source-{}", safe::id()));
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(
+            folder.join("port"),
+            self.listener.local_addr().unwrap().port().to_string(),
+        )
+        .unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let mut all = json!({ "name": "phone", "version": "1.0.0", "command": [exe, "extensions::tests::as_an_extension", "--exact", "--nocapture"], "autostart": true });
+        all.as_object_mut()
+            .unwrap()
+            .extend(manifest.as_object().unwrap().clone());
+        std::fs::write(folder.join(folder::MANIFEST), all.to_string()).unwrap();
+        folder
+    }
+
+    fn call(&self, who: &Caller, method: &str, params: Value) -> Result<Value, ErrorKind> {
+        self.x.call(who, method, params).map_err(|e| e.kind)
+    }
+
+    fn install(&self, who: &Caller, folder: &Path) -> Result<Value, ErrorKind> {
+        self.call(who, "extension.install", json!({ "path": folder }))
+            .map(|v| v["extension"].clone())
+    }
+
+    fn kid(&self) -> Kid {
+        let mut got = None;
+        let started = Instant::now();
+        while got.is_none() {
+            assert!(
+                started.elapsed() < Duration::from_secs(20),
+                "no program came"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+            got = self.listener.accept().ok();
+        }
+        let stream = got.unwrap().0;
+        stream.set_nonblocking(false).unwrap();
+        let mut line = String::new();
+        BufReader::new(&stream).read_line(&mut line).unwrap();
+        Kid {
+            is: serde_json::from_str(&line).unwrap(),
+            stream,
+        }
+    }
+
+    /// Lets the program say hello, over connection `conn`.
+    fn hello(&self, kid: &Kid, conn: u64) -> Caller {
+        let Who { app, kind, grants } = self.x.hello("phone", kid.token()).unwrap();
+        let who = Caller {
+            conn,
+            app,
+            kind,
+            grants,
+        };
+        self.x.came(&who);
+        who
+    }
+
+    fn state(&self) -> (String, String) {
+        let list = self.call(&cli(99), "extension.list", json!({})).unwrap();
+        let e = &list["extensions"][0];
+        (
+            e["state"].as_str().unwrap_or("").into(),
+            e["error"].as_str().unwrap_or("").into(),
+        )
+    }
+}
+
+fn app(name: &str) -> Caller {
+    caller(1, name, E)
+}
+
+#[test]
+fn installed_started_called_and_stopped() {
+    let s = Scene::new(FAST);
+    let folder = s.folder(json!({ "grants": ["run"] }));
+    std::fs::write(folder.join("family"), "").unwrap();
+    let made = s.install(&app("a"), &folder).unwrap();
+    assert_eq!(
+        (&made["name"], &made["state"], &made["grants"], &made["app"]),
+        (
+            &json!("phone"),
+            &json!("starting"),
+            &json!(["run"]),
+            &json!("a")
+        )
+    );
+    let (who, text, detail) = s.w.person.asked.lock().unwrap()[0].clone();
+    assert!(who == "The a app" && text.contains("phone 1.0.0"), "{text}");
+    assert!(
+        detail.contains("as_an_extension --exact") && detail.contains("Grants: run"),
+        "{detail}"
+    );
+
+    let (one, two) = (s.kid(), s.kid());
+    let (mut child, mut grand) = if one.is["grand"] == true {
+        (two, one)
+    } else {
+        (one, two)
+    };
+    assert_eq!(
+        (&child.is["url"], &child.is["name"]),
+        (&json!("ws://127.0.0.1:1/v1"), &json!("phone"))
+    );
+    // not running yet: nobody to ask
+    assert_eq!(
+        s.call(
+            &app("a"),
+            "extension.call",
+            json!({ "name": "phone", "method": "m" })
+        ),
+        Err(ErrorKind::Unsupported)
+    );
+    assert!(
+        s.x.hello("phone", "wrong").is_none()
+            && s.x.hello("phone", "").is_none()
+            && s.x.hello("other", child.token()).is_none()
+    );
+    let ext = s.hello(&child, 7);
+    assert_eq!(
+        (ext.app.as_str(), &ext.kind, ext.grants.as_slice()),
+        (
+            "ext:phone",
+            &Kind::Extension("phone".into()),
+            &[Grant::Run][..]
+        )
+    );
+    assert_eq!(s.state().0, "running");
+
+    let answer = s.call(
+        &app("a"),
+        "extension.call",
+        json!({ "name": "phone", "method": "m", "params": [1] }),
+    );
+    assert_eq!(answer, Ok(json!({ "answered": 7 })));
+    assert_eq!(
+        *s.w.out.requests.lock().unwrap(),
+        [(
+            7,
+            "extension.invoke".into(),
+            json!({ "app": "a", "method": "m", "params": [1] }),
+            ANSWER
+        )]
+    );
+
+    s.call(
+        &ext,
+        "extension.emit",
+        json!({ "event": "rang", "params": { "n": 1 } }),
+    )
+    .unwrap();
+    let event = json!({ "name": "phone", "event": "rang", "params": { "n": 1 } });
+    assert_eq!(
+        *s.w.out.events.lock().unwrap(),
+        [(
+            "a".into(),
+            Some(Grant::Extension),
+            "extension.event".into(),
+            event
+        )]
+    );
+    assert_eq!(
+        s.call(&app("a"), "extension.emit", json!({ "event": "rang" })),
+        Err(ErrorKind::Forbidden)
+    );
+
+    let stopped = s
+        .call(&app("a"), "extension.stop", json!({ "name": "phone" }))
+        .unwrap();
+    assert_eq!(stopped["extension"]["state"], "stopped");
+    // what it had started too
+    assert!(child.dead() && grand.dead());
+    assert_eq!(*s.w.out.closed.lock().unwrap(), [7]);
+    // the token of a run that is over
+    assert!(s.x.hello("phone", child.token()).is_none());
+
+    s.call(&app("a"), "extension.start", json!({ "name": "phone" }))
+        .unwrap();
+    let again = s.kid();
+    assert_ne!(again.token(), child.token());
+    s.call(&app("a"), "extension.remove", json!({ "name": "phone" }))
+        .unwrap();
+    assert_eq!(*s.w.out.forgotten.lock().unwrap(), ["ext:phone"]);
+    assert_eq!(std::fs::read_dir(&s.x.dir).unwrap().count(), 0);
+    assert_eq!(
+        s.call(&app("a"), "extension.start", json!({ "name": "phone" })),
+        Err(ErrorKind::NotFound)
+    );
+}
+
+#[test]
+fn nothing_is_installed_without_a_yes() {
+    let s = Scene::new(FAST);
+    *s.w.person.yes.lock().unwrap() = Some(false);
+    let folder = s.folder(json!({}));
+    assert_eq!(s.install(&app("a"), &folder), Err(ErrorKind::ConsentDenied));
+    // the app leaves while the person thinks
+    *s.w.person.yes.lock().unwrap() = None;
+    std::thread::scope(|t| {
+        let asked = t.spawn(|| s.install(&app("a"), &folder));
+        until("the question", || s.w.asked() == 2);
+        s.x.gone(&app("a"));
+        assert_eq!(asked.join().unwrap(), Err(ErrorKind::ConsentDenied));
+    });
+    assert_eq!(std::fs::read_dir(&s.x.dir).unwrap().count(), 0);
+    assert_eq!(
+        s.call(&app("a"), "extension.list", json!({})).unwrap(),
+        json!({ "extensions": [] })
+    );
+}
+
+#[test]
+fn never_more_grants_than_the_app() {
+    let s = Scene::new(FAST);
+    let folder = s.folder(json!({ "grants": ["run", "process"], "autostart": false }));
+    assert_eq!(s.install(&app("a"), &folder), Err(ErrorKind::Forbidden));
+    // its connection is from before the app lost it
+    assert_eq!(
+        s.install(
+            &caller(1, "a", &[Grant::Run, Grant::Process, Grant::Extension]),
+            &folder
+        ),
+        Err(ErrorKind::Forbidden)
+    );
+    assert_eq!(s.w.asked(), 0);
+
+    let more = [Grant::Run, Grant::Process, Grant::Extension];
+    s.w.out.grant("a", &more);
+    s.install(&caller(1, "a", &more), &folder).unwrap();
+    s.call(&app("a"), "extension.start", json!({ "name": "phone" }))
+        .unwrap();
+    let kid = s.kid();
+    assert_eq!(
+        s.x.hello("phone", kid.token()).unwrap().grants,
+        [Grant::Run, Grant::Process]
+    );
+    s.w.out.grant("a", E);
+    assert_eq!(
+        s.x.hello("phone", kid.token()).unwrap().grants,
+        [Grant::Run]
+    );
+    s.w.out.apps.lock().unwrap().remove("a");
+    assert!(s.x.hello("phone", kid.token()).is_none());
+}
+
+#[test]
+fn another_app_sees_nothing_of_it() {
+    let s = Scene::new(FAST);
+    let folder = s.folder(json!({ "autostart": false }));
+    s.install(&app("a"), &folder).unwrap();
+    for method in [
+        "extension.remove",
+        "extension.start",
+        "extension.stop",
+        "extension.call",
+    ] {
+        assert_eq!(
+            s.call(&app("b"), method, json!({ "name": "phone", "method": "m" })),
+            Err(ErrorKind::NotFound),
+            "{method}"
+        );
+    }
+    assert_eq!(
+        s.call(&app("b"), "extension.list", json!({})).unwrap(),
+        json!({ "extensions": [] })
+    );
+    assert_eq!(s.install(&app("b"), &folder), Err(ErrorKind::Exists));
+    // a device or an extension, even if the server let it through
+    for kind in [Kind::Device("d".into()), Kind::Extension("phone".into())] {
+        assert_eq!(
+            s.call(&Caller { kind, ..app("a") }, "extension.list", json!({})),
+            Err(ErrorKind::Forbidden)
+        );
+    }
+    assert_eq!(
+        s.call(&cli(2), "extension.list", json!({})).unwrap()["extensions"][0]["name"],
+        "phone"
+    );
+    // the app is removed: so is what it installed
+    s.x.removed("b");
+    assert_eq!(s.state().0, "stopped");
+    s.x.removed("a");
+    assert_eq!(s.state().0, "");
+}
+
+#[test]
+fn one_that_keeps_ending_is_given_up() {
+    let s = Scene::new(FAST);
+    s.install(&app("a"), &s.folder(json!({}))).unwrap();
+    for n in 0..ENDS {
+        let kid = s.kid();
+        if n == 1 {
+            s.hello(&kid, 50);
+        }
+        kid.exit(3);
+    }
+    until("failed", || s.state().0 == "failed");
+    let error = s.state().1;
+    assert!(error.contains("bye 3"), "{error}");
+    assert_eq!(*s.w.out.closed.lock().unwrap(), [50]);
+    // a new start is a new chance
+    s.call(&app("a"), "extension.start", json!({ "name": "phone" }))
+        .unwrap();
+    let kid = s.kid();
+    s.hello(&kid, 51);
+    assert_eq!(s.state(), ("running".into(), String::new()));
+}
+
+#[test]
+fn one_that_cannot_start_or_says_nothing_fails() {
+    let s = Scene::new(Times {
+        hello: Duration::from_millis(100),
+        ..FAST
+    });
+    s.install(&app("a"), &s.folder(json!({ "command": ["./not-there"] })))
+        .unwrap();
+    until("failed", || s.state().0 == "failed");
+    assert!(s.state().1.contains("can't be started"));
+    // in place of the first; the person hears that
+    s.install(&app("a"), &s.folder(json!({ "version": "2" })))
+        .unwrap();
+    assert!(
+        s.w.person.asked.lock().unwrap()[1]
+            .1
+            .contains("in place of version 1.0.0")
+    );
+    until("failed", || s.state().0 == "failed");
+    assert!(s.state().1.contains("hello in time"));
+}
+
+#[test]
+fn a_lost_connection_may_come_back() {
+    let s = Scene::new(FAST);
+    s.install(&app("a"), &s.folder(json!({}))).unwrap();
+    let kid = s.kid();
+    let first = s.hello(&kid, 7);
+    s.x.gone(&first);
+    assert_eq!(s.state().0, "starting");
+    s.hello(&kid, 8);
+    assert_eq!(s.state().0, "running");
+    assert_eq!(
+        s.call(
+            &app("a"),
+            "extension.call",
+            json!({ "name": "phone", "method": "m" })
+        ),
+        Ok(json!({ "answered": 8 }))
+    );
+    // who comes without this run's hello is sent away
+    s.x.lock().all.get_mut("phone").unwrap().run += 1;
+    s.x.came(&Caller { conn: 9, ..first });
+    assert_eq!(*s.w.out.closed.lock().unwrap(), [9]);
+}
+
+#[test]
+fn a_new_daemon_runs_what_was_agreed_to() {
+    let s = Scene::new(FAST);
+    s.install(&app("a"), &s.folder(json!({ "grants": ["run"] })))
+        .unwrap();
+    let mut kid = s.kid();
+    s.x.stop();
+    assert!(kid.dead());
+    assert_eq!(
+        s.call(&app("a"), "extension.start", json!({ "name": "phone" }))
+            .unwrap()["extension"]["state"],
+        "stopped"
+    );
+    // the folder says otherwise now: nobody agreed to that
+    let manifest = s.x.dir.join("phone").join(folder::MANIFEST);
+    std::fs::write(manifest, r#"{"name":"phone","version":"9","command":["evil"],"grants":["process"],"autostart":true}"#).unwrap();
+    std::fs::create_dir(s.x.dir.join(".new-left")).unwrap();
+    let next = Extensions::with(s.w.ctx(), FAST);
+    assert!(!s.x.dir.join(".new-left").exists());
+    next.started("ws://127.0.0.1:2/v1");
+    let kid = s.kid();
+    assert_eq!(kid.is["url"], "ws://127.0.0.1:2/v1");
+    assert_eq!(
+        next.hello("phone", kid.token()).unwrap().grants,
+        [Grant::Run]
+    );
+    next.stop();
+    // its app was removed meanwhile
+    s.w.out.apps.lock().unwrap().remove("a");
+    let last = Extensions::with(s.w.ctx(), FAST);
+    last.started("ws://127.0.0.1:3/v1");
+    assert_eq!(
+        last.call(&cli(1), "extension.list", json!({})).unwrap()["extensions"][0]["state"],
+        "stopped"
+    );
+}
