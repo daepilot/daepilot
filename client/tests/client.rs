@@ -1,0 +1,605 @@
+//! The client against a daemon: the fake, or a real one (`DAEPILOT_BIN=… cargo test -p daepilot-client`).
+
+use daepilot_client::protocol::{ApprovalAsk, Choice, ErrorKind, ProcessStart, Terminal};
+use daepilot_client::testing::{TestDaemon, refused, wait};
+use daepilot_client::{Client, Error, Exit, From, Link, OnExit, OnOutput, Options, Output};
+use serde_json::{Value, json};
+use std::io::Read;
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+const SOON: Duration = Duration::from_secs(20);
+
+fn command(script: &str) -> Vec<String> {
+    let words: &[&str] = if cfg!(windows) {
+        &["cmd", "/v:on", "/q", "/c", script]
+    } else {
+        &["sh", "-c", script]
+    };
+    words.iter().map(|w| w.to_string()).collect()
+}
+
+fn piped(name: &str, script: &str) -> ProcessStart {
+    serde_json::from_value(json!({ "name": name, "command": command(script) })).unwrap()
+}
+
+/// Reads a line, says it back, until its input ends or a line says "end".
+fn echo(name: &str) -> ProcessStart {
+    piped(
+        name,
+        if cfg!(windows) {
+            "for /l %i in (1,1,100000) do (set L=& set /p L=& (if \"!L!\"==\"end\" exit 7) & (if defined L echo got !L!) & (if not defined L exit 0))"
+        } else {
+            "while read L; do [ \"$L\" = end ] && exit 7; echo got $L; done"
+        },
+    )
+}
+
+fn shell(name: &str) -> ProcessStart {
+    let command = if cfg!(windows) {
+        vec!["cmd".into(), "/q".into()]
+    } else {
+        vec!["sh".into()]
+    };
+    ProcessStart {
+        command,
+        terminal: Some(Terminal { cols: 80, rows: 24 }),
+        ..piped(name, "")
+    }
+}
+
+/// What a process said, per stream, and how it ended.
+#[derive(Clone)]
+struct Heard {
+    out: Arc<Mutex<[Vec<u8>; 2]>>,
+    exit: Arc<Mutex<Option<Exit>>>,
+}
+
+fn listen() -> (Heard, OnOutput, OnExit) {
+    let heard = Heard {
+        out: Arc::default(),
+        exit: Arc::default(),
+    };
+    let (o, e) = (heard.out.clone(), heard.exit.clone());
+    let on_output = move |o_: Output| o.lock().unwrap()[o_.stream].extend(o_.data);
+    let on_exit = move |x| *e.lock().unwrap() = Some(x);
+    (heard, Box::new(on_output), Box::new(on_exit))
+}
+
+impl Heard {
+    fn text(&self, stream: usize) -> String {
+        String::from_utf8_lossy(&self.out.lock().unwrap()[stream]).into_owned()
+    }
+    fn says(&self, what: &str) -> bool {
+        wait(|| self.text(0).contains(what))
+    }
+    fn exit(&self) -> Exit {
+        assert!(
+            wait(|| self.exit.lock().unwrap().is_some()),
+            "no exit; it said {:?}",
+            self.text(0)
+        );
+        self.exit.lock().unwrap().clone().unwrap()
+    }
+}
+
+#[test]
+fn the_user_is_asked_once_and_the_token_is_kept() {
+    let d = TestDaemon::start("consent");
+    let first = d.client("app");
+    first.close();
+    let second = d.client("app");
+    let status: Value = second.call("daemon.status", json!({}), SOON).unwrap();
+    assert_eq!(status["protocol"], 1);
+    assert_eq!(d.asked(), 1);
+    // a token the daemon doesn't take: the user is asked again, and the new one replaces it
+    second.close();
+    std::fs::write(d.home.join("clients/app.token"), "stale").unwrap();
+    d.client("app").close();
+    assert_eq!(d.asked(), 2);
+    d.client("app").close();
+}
+
+/// Two running copies of one app: the one whose token is replaced takes up the new one instead of asking again.
+#[test]
+fn a_token_another_copy_of_the_app_replaced_is_read_again() {
+    let d = TestDaemon::start("copies");
+    let first = d.client("app");
+    let file = d.home.join("clients/app.token");
+    let old = std::fs::read_to_string(&file).unwrap();
+    // the second registers again: the daemon closes the first one's connection
+    std::fs::write(&file, "stale").unwrap();
+    let second = d.client("app");
+    assert_ne!(std::fs::read_to_string(&file).unwrap(), old);
+    for c in [&first, &second] {
+        assert!(wait(|| c.connected() && c.processes().is_ok()));
+    }
+    assert_eq!(d.asked(), 2);
+    first.close();
+    second.close();
+}
+
+#[test]
+fn a_no_is_not_asked_about_again() {
+    let d = TestDaemon::start("denied");
+    d.consent(false);
+    let (tx, rx) = mpsc::channel();
+    let c = Client::new(d.options("app"), move |_, link| drop(tx.send(link)));
+    assert_eq!(
+        c.wait(SOON).unwrap_err().kind(),
+        Some(ErrorKind::ConsentDenied)
+    );
+    assert_eq!(rx.recv_timeout(SOON).unwrap(), Link::Asking);
+    // it goes on trying, with the same answer
+    for _ in 0..3 {
+        assert!(refused(
+            &rx.recv_timeout(SOON).unwrap(),
+            ErrorKind::ConsentDenied
+        ));
+    }
+    assert_eq!(d.asked(), 1);
+    assert!(matches!(c.processes(), Err(Error::Offline(_))));
+    c.close();
+}
+
+#[test]
+fn a_piped_process_gets_its_input_and_both_streams_arrive_apart() {
+    let d = TestDaemon::start("pipe");
+    let c = d.client("app");
+    let script = if cfg!(windows) {
+        "set /p L=& echo got !L! !T!& echo note 1>&2& exit 4"
+    } else {
+        "read L; echo got $L $T; echo note 1>&2; exit 4"
+    };
+    let (heard, o, e) = listen();
+    let start = ProcessStart {
+        env: [("T".into(), Some("set".into()))].into(),
+        ..piped("p", script)
+    };
+    let p = c.start(&start, o, e).unwrap();
+    assert!(p.process.pid.is_some() && p.process.terminal.is_none());
+    p.write(b"hello\n").unwrap();
+    assert_eq!(
+        heard.exit(),
+        Exit {
+            code: Some(4),
+            lost: false
+        }
+    );
+    assert!(
+        heard.text(0).contains("got hello set"),
+        "{:?}",
+        heard.text(0)
+    );
+    assert!(heard.text(1).contains("note") && !heard.text(0).contains("note"));
+    // it's still there to be asked about, until it's forgotten
+    let after = p.get().unwrap();
+    assert!(!after.running && after.exit_code == Some(4));
+    p.forget().unwrap();
+    assert_eq!(p.get().unwrap_err().kind(), Some(ErrorKind::NotFound));
+    c.close();
+}
+
+#[test]
+fn the_end_of_the_input_reaches_the_process() {
+    let d = TestDaemon::start("eof");
+    let c = d.client("app");
+    let (heard, o, e) = listen();
+    let p = c.start(&echo("p"), o, e).unwrap();
+    p.write(b"one\n").unwrap();
+    assert!(heard.says("got one"));
+    p.close_input().unwrap();
+    assert!(!heard.exit().lost);
+    c.close();
+}
+
+#[test]
+fn a_command_that_cannot_start_and_a_name_in_use_are_refused() {
+    let d = TestDaemon::start("refused");
+    let c = d.client("app");
+    let (_, o, e) = listen();
+    let missing = ProcessStart {
+        command: vec!["no-such-program-daepilot".into()],
+        ..piped("p", "")
+    };
+    assert!(matches!(c.start(&missing, o, e), Err(Error::Refused(_))));
+    let (heard, o, e) = listen();
+    c.start(&echo("p"), o, e).unwrap();
+    let other = d.client("app");
+    for client in [&c, &other] {
+        let (_, o, e) = listen();
+        assert_eq!(
+            client.start(&echo("p"), o, e).unwrap_err().kind(),
+            Some(ErrorKind::Exists)
+        );
+    }
+    // another app doesn't see it
+    let stranger = d.client("stranger");
+    assert_eq!(
+        stranger.process("p").unwrap_err().kind(),
+        Some(ErrorKind::NotFound)
+    );
+    assert!(stranger.processes().unwrap().is_empty());
+    c.kill("p").unwrap();
+    assert!(!heard.exit().lost);
+    [c, other, stranger].iter().for_each(Client::close);
+}
+
+/// The connection drops while a process writes: afterwards the app has exactly what the process said.
+#[test]
+fn output_goes_on_after_a_drop_with_nothing_lost_and_nothing_twice() {
+    let d = TestDaemon::start("drop");
+    let (tx, links) = mpsc::channel();
+    let c = Client::new(d.options("app"), move |_, link| drop(tx.send(link)));
+    c.wait(SOON).unwrap();
+    let count = if cfg!(windows) {
+        "for /l %i in (1,1,4000) do @echo line %i"
+    } else {
+        "i=0; while [ $i -lt 4000 ]; do i=$((i+1)); echo line $i; done"
+    };
+    let (heard, o, e) = listen();
+    c.start(&piped("p", count), o, e).unwrap();
+    let (term, o, e) = listen();
+    let t = c.start(&shell("t"), o, e).unwrap();
+    for n in [300, 3000] {
+        assert!(
+            wait(|| heard.text(0).lines().count() > n),
+            "{:?}",
+            heard.text(0).lines().count()
+        );
+        c.offline(true);
+        assert!(wait(|| !c.connected()));
+        assert!(matches!(t.write(b"x"), Err(Error::Offline(_))));
+        c.offline(false);
+        assert!(wait(|| c.connected()));
+    }
+    assert_eq!(
+        heard.exit(),
+        Exit {
+            code: Some(0),
+            lost: false
+        }
+    );
+    let text = heard.text(0);
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    let expected: Vec<String> = (1..=4000).map(|i| format!("line {i}")).collect();
+    assert_eq!(lines, expected);
+    // the terminal too takes input again, in the order typed
+    assert!(wait(|| t.write(b"echo aft").is_ok()));
+    t.write(b"er-the-drop\r").unwrap();
+    assert!(term.says("after-the-drop"), "{:?}", term.text(0));
+    t.kill().unwrap();
+    assert!(!term.exit().lost);
+    let ups = links
+        .try_iter()
+        .filter(|l| matches!(l, Link::Up { .. }))
+        .count();
+    assert_eq!(ups, 3);
+    c.close();
+}
+
+/// Both ended while the client was away: one with an exit code to tell, one forgotten.
+#[test]
+fn what_ended_meanwhile_is_told_after_a_drop() {
+    let d = TestDaemon::start("meanwhile");
+    let c = d.client("app");
+    let (ended, o, e) = listen();
+    c.start(
+        &ProcessStart {
+            keep: true,
+            ..echo("ended")
+        },
+        o,
+        e,
+    )
+    .unwrap();
+    let (gone, o, e) = listen();
+    c.start(
+        &ProcessStart {
+            keep: true,
+            ..echo("gone")
+        },
+        o,
+        e,
+    )
+    .unwrap();
+    c.offline(true);
+    let other = d.client("app");
+    let (seen, o, e) = listen();
+    let p = other.open("ended", From::Oldest, o, e).unwrap();
+    // one line at a time: cmd reads ahead and drops what is after the first
+    p.write(b"last\n").unwrap();
+    assert!(seen.says("got last"));
+    p.write(b"end\n").unwrap();
+    assert_eq!(seen.exit().code, Some(7));
+    other.kill("gone").unwrap();
+    assert!(wait(|| !other.process("gone").unwrap().running));
+    other
+        .call::<Value>("process.forget", json!({ "name": "gone" }), SOON)
+        .unwrap();
+    c.offline(false);
+    assert_eq!(
+        ended.exit(),
+        Exit {
+            code: Some(7),
+            lost: false
+        }
+    );
+    assert!(ended.text(0).contains("got last"));
+    assert_eq!(
+        gone.exit(),
+        Exit {
+            code: None,
+            lost: true
+        }
+    );
+    c.close();
+    other.close();
+}
+
+#[test]
+fn a_kept_process_waits_for_the_next_run_of_the_app_and_others_do_not() {
+    let d = TestDaemon::start("keep");
+    let first = d.client("app");
+    let (heard, o, e) = listen();
+    let p = first
+        .start(
+            &ProcessStart {
+                keep: true,
+                ..echo("kept")
+            },
+            o,
+            e,
+        )
+        .unwrap();
+    p.write(b"before\n").unwrap();
+    assert!(heard.says("got before"));
+    let (_, o, e) = listen();
+    first.start(&echo("not-kept"), o, e).unwrap();
+    first.close();
+    let second = d.client("app");
+    let running = |name: &str| second.process(name).is_ok_and(|p| p.running);
+    assert!(running("not-kept"));
+    let closed = Instant::now();
+    assert!(wait(|| !running("not-kept")));
+    assert!(closed.elapsed() > d.lease() / 2, "ended at once");
+    let left = second.process("kept").unwrap();
+    assert!(left.running && left.attached == 0 && left.pid == p.process.pid);
+    // from now on, or all there is
+    let (new, o, e) = listen();
+    let again = second.open("kept", From::Now, o, e).unwrap();
+    again.write(b"after\n").unwrap();
+    assert!(new.says("got after"));
+    assert!(!new.text(0).contains("before"));
+    let third = d.client("app");
+    let (all, o, e) = listen();
+    third.open("kept", From::Oldest, o, e).unwrap();
+    assert!(all.says("got after") && all.text(0).contains("got before"));
+    again.kill().unwrap();
+    assert!(!new.exit().lost && !all.exit().lost);
+    second.close();
+    third.close();
+}
+
+#[test]
+fn a_kill_while_offline_is_done_at_the_next_connect() {
+    let d = TestDaemon::start("offline-kill");
+    let (c, other) = (d.client("app"), d.client("app"));
+    let (heard, o, e) = listen();
+    let kept = ProcessStart {
+        keep: true,
+        ..echo("p")
+    };
+    let p = c.start(&kept, o, e).unwrap();
+    c.offline(true);
+    assert!(wait(|| !c.connected()));
+    assert!(p.kill().is_err());
+    assert!(other.process("p").unwrap().running);
+    c.offline(false);
+    heard.exit();
+    assert!(!other.process("p").unwrap().running);
+    c.close();
+    other.close();
+}
+
+#[test]
+fn processes_are_lost_with_their_daemon_and_the_next_one_is_used() {
+    let mut d = TestDaemon::start("gone");
+    let mut options = d.options("app");
+    // a real one would be started right away again
+    options.start = false;
+    let c = Client::new(options, |_, _| {});
+    c.wait(SOON).unwrap();
+    let (heard, o, e) = listen();
+    c.start(
+        &ProcessStart {
+            keep: true,
+            ..echo("p")
+        },
+        o,
+        e,
+    )
+    .unwrap();
+    d.stop();
+    // a daemon that stops in order ends its processes and says so; one that's just gone can't
+    let exit = heard.exit();
+    assert!(exit.lost || exit.code.is_some(), "{exit:?}");
+    let (_, o, e) = listen();
+    assert!(matches!(c.start(&echo("p"), o, e), Err(Error::Offline(_))));
+    d.start_again();
+    assert!(wait(|| c.connected()));
+    assert_eq!(d.asked(), 1, "it's registered already");
+    let (heard, o, e) = listen();
+    c.start(&echo("p"), o, e).unwrap().write(b"end\n").unwrap();
+    assert_eq!(heard.exit().code, Some(7));
+    c.close();
+}
+
+/// Needs the real one: the fake can't be started from a binary.
+#[test]
+fn a_daemon_is_started_when_none_runs() {
+    let mut d = TestDaemon::start("autostart");
+    d.client("app").close();
+    d.stop();
+    if !d.real() {
+        return;
+    }
+    // known to the daemon already, so nobody is asked
+    let options = Options {
+        start: true,
+        ..d.options("app")
+    };
+    let c = Client::new(options, |_, _| {});
+    c.wait(SOON).unwrap();
+    let (heard, o, e) = listen();
+    c.start(&echo("p"), o, e).unwrap().write(b"end\n").unwrap();
+    assert_eq!(heard.exit().code, Some(7));
+    c.close();
+}
+
+#[test]
+fn processes_count_as_ended_when_the_daemon_is_out_of_reach_too_long() {
+    let d = TestDaemon::start("away");
+    let c = Client::new(
+        Options {
+            lost_after: Duration::from_millis(400),
+            ..d.options("app")
+        },
+        |_, _| {},
+    );
+    c.wait(SOON).unwrap();
+    let (heard, o, e) = listen();
+    c.start(
+        &ProcessStart {
+            keep: true,
+            ..echo("p")
+        },
+        o,
+        e,
+    )
+    .unwrap();
+    c.offline(true);
+    assert_eq!(
+        heard.exit(),
+        Exit {
+            code: None,
+            lost: true
+        }
+    );
+    // the daemon still has it: it can be taken up again
+    c.offline(false);
+    assert!(wait(|| c.connected()));
+    let (heard, o, e) = listen();
+    c.open("p", From::Oldest, o, e)
+        .unwrap()
+        .write(b"end\n")
+        .unwrap();
+    assert_eq!(
+        heard.exit(),
+        Exit {
+            code: Some(7),
+            lost: false
+        }
+    );
+    c.close();
+}
+
+#[test]
+fn a_prompt_is_answered_once_from_any_connection_of_the_app() {
+    let d = TestDaemon::start("approval");
+    let (c, other) = (d.client("app"), d.client("app"));
+    let events: Arc<Mutex<Vec<(String, Value)>>> = Arc::default();
+    let ev = events.clone();
+    other.on_event(move |name, params| ev.lock().unwrap().push((name.into(), params.clone())));
+    let ask = ApprovalAsk {
+        tool: "Bash".into(),
+        input: json!({ "command": "ls" }),
+        can_always: true,
+        context: json!({ "mine": 1 }),
+    };
+    let a = c.ask(&ask).unwrap();
+    assert_eq!(a.ask, ask);
+    assert_eq!(
+        c.wait_answer(&a.id, Duration::from_millis(50)).unwrap(),
+        None
+    );
+    assert!(wait(|| events.lock().unwrap().iter().any(|(n, p)| n
+        == "approval.requested"
+        && p["approval"]["id"] == a.id)));
+    let (waiting, id) = (c.clone(), a.id.clone());
+    let answer = std::thread::spawn(move || waiting.wait_answer(&id, SOON));
+    other.answer(&a.id, Choice::Always).unwrap();
+    assert_eq!(answer.join().unwrap().unwrap(), Some(Choice::Always));
+    assert_eq!(
+        c.answer(&a.id, Choice::Deny).unwrap_err().kind(),
+        Some(ErrorKind::NotFound)
+    );
+    assert!(wait(|| events.lock().unwrap().iter().any(|(n, p)| n
+        == "approval.resolved"
+        && p["choice"] == "always")));
+    // nobody waits any more
+    let a = c.ask(&ask).unwrap();
+    c.withdraw(&a.id).unwrap();
+    assert_eq!(
+        other.answer(&a.id, Choice::Allow).unwrap_err().kind(),
+        Some(ErrorKind::NotFound)
+    );
+    c.close();
+    other.close();
+}
+
+#[test]
+fn a_callback_that_asks_for_an_answer_fails_instead_of_hanging() {
+    let d = TestDaemon::start("callback");
+    let c = d.client("app");
+    let (tx, rx) = mpsc::channel();
+    let (me, said) = (c.clone(), AtomicUsize::new(0));
+    let on_output = move |_| {
+        if said.fetch_add(1, SeqCst) == 0 {
+            let _ = tx.send(me.processes().map(drop));
+            // sending is fine
+            me.notify("process.write", json!({ "name": "p", "b64": "ZW5kCg==" }))
+                .unwrap();
+        }
+    };
+    let (heard, _, e) = listen();
+    c.start(&echo("p"), Box::new(on_output), e)
+        .unwrap()
+        .write(b"hi\n")
+        .unwrap();
+    assert!(matches!(
+        rx.recv_timeout(SOON).unwrap(),
+        Err(Error::Offline(_))
+    ));
+    assert_eq!(heard.exit().code, Some(7));
+    c.close();
+}
+
+/// A program that isn't the daemon but wrote `daemon.json`: with a check, it hears nothing, not even a hello.
+#[test]
+fn a_program_the_check_refuses_is_told_nothing() {
+    let home = std::env::temp_dir().join(format!("daepilot-check-{}", std::process::id()));
+    std::fs::create_dir_all(home.join("clients")).unwrap();
+    std::fs::write(home.join("clients/app.token"), "secret").unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let info = json!({ "pid": 1, "port": port, "version": "9", "protocol": 1, "startedAt": 0 });
+    std::fs::write(home.join("daemon.json"), info.to_string()).unwrap();
+    let heard = std::thread::spawn(move || {
+        let mut got = vec![];
+        let _ = listener.accept().unwrap().0.read_to_end(&mut got);
+        got
+    });
+    let options = Options {
+        home: home.clone(),
+        start: false,
+        check: Some(Arc::new(|_| Err("not the daemon".into()))),
+        ..Options::new("app", "App", "1", &[])
+    };
+    let c = Client::new(options, |_, _| {});
+    assert_eq!(c.wait(SOON), Err(Error::Untrusted("not the daemon".into())));
+    c.close();
+    assert_eq!(heard.join().unwrap(), b"");
+    std::fs::remove_dir_all(home).unwrap();
+}
