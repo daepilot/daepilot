@@ -14,7 +14,7 @@ use portable_pty::{MasterPty, PtySize};
 use serde_json::json;
 use std::collections::VecDeque;
 use std::io::Read;
-use std::sync::mpsc::{Sender, channel};
+use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -33,6 +33,8 @@ const LAG: u64 = 256 * 1024;
 const ON_ITS_WAY: usize = 4 * 1024 * 1024;
 /// How long the last output may take once the process has ended: something it started may hold its output open.
 const DRAIN: Duration = Duration::from_secs(2);
+/// More than a pipe or a terminal holds of what a process wrote before it ended.
+const LAST: u64 = 1024 * 1024;
 
 /// How long things last once nobody needs them.
 #[derive(Clone, Copy)]
@@ -127,6 +129,11 @@ impl State {
             .map(|a| end - a.next[stream])
             .max()
             .unwrap_or(0)
+    }
+
+    /// Whether a stream isn't read further because a connection has too much of it still to get.
+    fn held_back(&self) -> bool {
+        (0..self.streams.len()).any(|s| self.lag(s) > LAG)
     }
 
     fn unsent(&self) -> bool {
@@ -333,7 +340,20 @@ impl Proc {
             // ConPTY keeps the output open after the process: closing it brings the last of it, then the end
             p.sizes.lock().unwrap().take();
             // the senders are only ever dropped, by the readers at the end of their streams
-            let _ = drained.recv_timeout(DRAIN);
+            let written = |st: &State| st.ends().iter().sum::<u64>();
+            let (before, mut held) = {
+                let st = p.feed.lock();
+                (written(&st), st.held_back())
+            };
+            while let Err(RecvTimeoutError::Timeout) = drained.recv_timeout(DRAIN) {
+                let st = p.feed.lock();
+                // held back by a connection without room. Not forever: what still writes may be something it started
+                let still = st.held_back();
+                if !(held || still) || written(&st) - before > LAST {
+                    break;
+                }
+                held = still;
+            }
             p.input.close();
             p.feed.lock().ended = Some((Instant::now(), code));
             p.feed.changed.notify_all();
