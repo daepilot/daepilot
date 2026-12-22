@@ -675,6 +675,29 @@ fn four_run_at_a_time() {
 }
 
 #[test]
+fn an_app_queues_only_so_much() {
+    let d = daemon();
+    let far = json!({ "prompt": "x".repeat(15 << 20) });
+    for _ in 0..4 {
+        hang(&d, "claude", json!({}));
+    }
+    let ids = [d.start(far.clone()), d.start(far.clone())];
+    assert_eq!(d.refused(far.clone()), ErrorKind::Invalid);
+    let long = json!({ "prompt": "x", "system": "x".repeat(SYSTEM_MAX + 1) });
+    assert_eq!(d.refused(long), ErrorKind::Invalid);
+    d.call("task.cancel", json!({ "id": ids[0] })).unwrap();
+    d.start(far);
+    for _ in 0..WAITING_MAX - 6 {
+        d.start(json!({ "prompt": "x" }));
+    }
+    assert_eq!(d.refused(json!({ "prompt": "x" })), ErrorKind::Invalid);
+    // another app has its own
+    let other = caller("other", &[Grant::Run]);
+    let r = d.tasks.call(&other, "task.run", json!({ "prompt": "x" }));
+    assert!(r.is_ok());
+}
+
+#[test]
 fn get_waits_for_the_end_or_the_time() {
     let d = daemon();
     let id = d.start(json!({ "prompt": "say half" }));

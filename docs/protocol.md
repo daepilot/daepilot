@@ -122,6 +122,7 @@ Events, to attached connections:
 - `continue` goes on from an earlier task that is `done`, with the same agent and the same `folder`. `model` and `system` stay unless they are given, `schema` doesn't. The earlier task can be continued again.
 - An ended task's answer is kept 30 days, at most 200 per app.
 - Tasks go on when the app is closed. At most 4 run at a time over all apps; the rest are queued.
+- An app may have 200 tasks and 32 MB of prompts and schemas that aren't done yet; one more is `invalid`. `system` is at most 256 KB.
 - A task that was running when the daemon stopped is `failed` with `interrupted`.
 - `error.kind`: `agent_missing`, `agent_login`, `agent_limit`, `agent_failed`, `bad_answer`, `interrupted`.
 - The daemon runs the user's own command line agent, unchanged, and never reads its login.

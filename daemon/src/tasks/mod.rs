@@ -30,6 +30,11 @@ use store::{Record, Store, Talk};
 
 /// Tasks that run at a time, over all apps.
 const RUNNING_MAX: usize = 4;
+/// What one app may have that isn't done yet: tasks, and bytes asked.
+const WAITING_MAX: usize = 200;
+const WAITING_BYTES: usize = 32 * 1024 * 1024;
+/// A system prompt stays with its task for as long as that is kept.
+const SYSTEM_MAX: usize = 256 * 1024;
 /// Ended tasks kept per app, and for how long.
 const KEPT_MAX: usize = 200;
 const KEPT_MS: u64 = 30 * 24 * 60 * 60 * 1000;
@@ -69,6 +74,8 @@ struct State {
 struct Entry {
     record: Record,
     order: u64,
+    /// what was asked, in bytes
+    asked: usize,
     /// while it is queued
     job: Option<Box<Job>>,
     run: Arc<Run>,
@@ -152,6 +159,7 @@ impl Tasks {
             let entry = Entry {
                 record,
                 order: state.count,
+                asked: 0,
                 job: None,
                 run,
             };
@@ -234,6 +242,14 @@ impl Tasks {
         if ask.prompt.trim().is_empty() {
             return Err(Failure::invalid("prompt: empty"));
         }
+        let system = ask.system.as_ref().map_or(0, String::len);
+        if system > SYSTEM_MAX {
+            return Err(Failure::invalid("system: longer than 256 KB"));
+        }
+        let schema = ask.schema.as_ref().map_or(0, |s| s.to_string().len());
+        let asked = ask.prompt.len() + system + schema;
+        // before anything is made of it, and again once it is added
+        room(&self.lock(), &who.app, asked)?;
         let folder = match &ask.folder {
             Some(_) if !who.can(Grant::Folder) => {
                 return Err(Failure::new(
@@ -285,6 +301,7 @@ impl Tasks {
         if st.stopping {
             return Err(Failure::new(ErrorKind::Draining, "the daemon is stopping"));
         }
+        room(&st, &who.app, asked)?;
         st.count += 1;
         let task = Task {
             id: id.clone(),
@@ -303,6 +320,7 @@ impl Tasks {
                 talk: None,
             },
             order: st.count,
+            asked,
             job: Some(job),
             run: Run::new(&who.app, &id, self.out.clone(), self.approver.clone()),
         };
@@ -492,6 +510,19 @@ impl Tasks {
             self.store.delete(app, &id);
         }
     }
+}
+
+/// Whether an app may add a task that asks this many bytes.
+fn room(st: &State, app: &str, asked: usize) -> Result<(), Failure> {
+    let open = st
+        .entries
+        .values()
+        .filter(|e| e.record.app == app && !e.ended());
+    let (n, all) = open.fold((0, asked), |(n, all), e| (n + 1, all + e.asked));
+    if n >= WAITING_MAX || all > WAITING_BYTES {
+        return Err(Failure::invalid("too many tasks aren't done yet"));
+    }
+    Ok(())
 }
 
 /// An app's own task. Another app's doesn't exist for it.
