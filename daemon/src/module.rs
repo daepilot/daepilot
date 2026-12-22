@@ -1,0 +1,135 @@
+//! How the parts of the daemon meet: the server owns connections and hands each request to the module that lists its
+//! method; a module answers, and sends events through `Outbox`. No module knows another one.
+//!
+//! Made in this order by `server::serve`:
+//! - `process::Processes::new(ctx) -> Arc<Processes>`
+//! - `approvals::Approvals::new(ctx) -> Arc<Approvals>` (`Module + Approver`)
+//! - `tasks::Tasks::new(ctx, Arc<dyn Approver>) -> Arc<Tasks>`
+//! - `extensions::Extensions::new(ctx) -> Arc<Extensions>` (`Module + ExtensionGate`), then `started(url)`
+//! - `remote::Remote::new(ctx, Accept) -> Arc<Remote>` (`Module + DeviceGate`), then `started()`
+
+use daepilot_protocol::{ApprovalAsk, Choice, Failure, Grant};
+use serde_json::Value;
+use std::net::TcpStream;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Kind {
+    App,
+    /// a paired phone or computer, acting for `Caller::app`
+    Device(String),
+    /// an extension, by name; its `Caller::app` is `ext:<name>`
+    Extension(String),
+    /// the `daepilot` command (it read the daemon's own token)
+    Cli,
+}
+
+/// Who asks: checked by the server before a module sees it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Caller {
+    /// this connection
+    pub conn: u64,
+    pub app: String,
+    pub kind: Kind,
+    pub grants: Vec<Grant>,
+}
+
+impl Caller {
+    pub fn can(&self, g: Grant) -> bool {
+        self.kind == Kind::Cli || self.grants.contains(&g)
+    }
+}
+
+/// Sends to connections. Never blocks: a connection that doesn't read is dropped by the server.
+pub trait Outbox: Send + Sync {
+    /// An event to one connection. False: it's gone.
+    fn to_conn(&self, conn: u64, event: &str, params: Value) -> bool;
+    /// An event to every connection of `app` (its devices included) that holds `needs`. How many got it.
+    fn to_app(&self, app: &str, needs: Option<Grant>, event: &str, params: Value) -> usize;
+    /// A request from the daemon to a connection, waiting for its answer.
+    fn request(&self, conn: u64, method: &str, params: Value, max: Duration) -> Result<Value, Failure>;
+    /// Ends a connection (its device was removed, its extension stopped).
+    fn close(&self, conn: u64);
+    /// Open connections of `app`.
+    fn connections(&self, app: &str) -> usize;
+    /// A registered app as the user knows it, and what it may do. None: not registered (an extension isn't).
+    fn app(&self, app: &str) -> Option<(String, Vec<Grant>)>;
+}
+
+/// Who a `hello` turned out to be.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Who {
+    pub app: String,
+    pub kind: Kind,
+    pub grants: Vec<Grant>,
+}
+
+/// Checks an extension's `hello` (extensions/). None: refused.
+pub trait ExtensionGate: Send + Sync {
+    fn hello(&self, name: &str, token: &str) -> Option<Who>;
+}
+
+/// Checks a device's `hello` and pairs new ones (remote/).
+pub trait DeviceGate: Send + Sync {
+    fn hello(&self, device: &str, token: &str) -> Option<Who>;
+    /// `device.pair`'s result.
+    fn pair(&self, code: &str, name: &str) -> Result<Value, Failure>;
+}
+
+/// Hands the server a connection that came from the network (remote/ listens, the server speaks).
+pub type Accept = Arc<dyn Fn(TcpStream) + Send + Sync>;
+
+pub struct Question {
+    /// who wants it, as the user knows it
+    pub app: String,
+    pub text: String,
+    /// shown below the text as is (a command, a path)
+    pub detail: String,
+}
+
+/// Asks the person at this computer, outside any app: an app can't answer for them.
+pub trait Consent: Send + Sync {
+    /// Blocks until answered. `still` turns false when nobody waits for the answer any more.
+    fn ask(&self, q: &Question, still: &dyn Fn() -> bool) -> bool;
+}
+
+/// Puts an approval prompt up for an app's task and waits for the answer (approvals.rs).
+pub trait Approver: Send + Sync {
+    fn ask(&self, app: &str, task: &str, ask: ApprovalAsk, still: &dyn Fn() -> bool) -> Choice;
+}
+
+/// What every module is given.
+#[derive(Clone)]
+pub struct Ctx {
+    /// `~/.daepilot`
+    pub home: PathBuf,
+    pub out: Arc<dyn Outbox>,
+    pub consent: Arc<dyn Consent>,
+}
+
+/// A method: its name, and the grant a caller needs for it.
+pub type Method = (&'static str, Option<Grant>);
+
+pub trait Module: Send + Sync {
+    fn methods(&self) -> &'static [Method];
+    /// Whether a method may take long: it then runs on a thread of its own. The rest run in the order they came, on
+    /// the connection's thread.
+    fn slow(&self, _method: &str) -> bool {
+        false
+    }
+    fn call(&self, who: &Caller, method: &str, params: Value) -> Result<Value, Failure>;
+    /// A connection said `hello`.
+    fn came(&self, _who: &Caller) {}
+    /// A connection ended.
+    fn gone(&self, _who: &Caller) {}
+    /// An app was removed: what it had goes too.
+    fn removed(&self, _app: &str) {}
+    /// Work that would be lost if the daemon stopped now (it restarts only when this is 0 everywhere).
+    fn busy(&self) -> usize {
+        0
+    }
+    /// The daemon is stopping.
+    fn stop(&self) {}
+}
