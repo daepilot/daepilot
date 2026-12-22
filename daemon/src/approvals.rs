@@ -324,7 +324,10 @@ fn question(ask: &ApprovalAsk) -> (String, String) {
 
 impl Approver for Approvals {
     fn ask(&self, app: &str, task: &str, ask: ApprovalAsk, still: &dyn Fn() -> bool) -> Choice {
-        if ask.can_always
+        let (own, name) = self.own(app);
+        // what it said for the user counts for as long as it may
+        if own
+            && ask.can_always
             && self
                 .lock()
                 .always
@@ -333,7 +336,6 @@ impl Approver for Approvals {
         {
             return Choice::Allow;
         }
-        let (own, name) = self.own(app);
         let (text, detail) = question(&ask);
         let Some(Approval { id, .. }) = self.put(app, Some(task), ask, !own) else {
             return Choice::Withdrawn;
@@ -646,6 +648,25 @@ mod tests {
         assert_eq!(a.ask("a", "t1", bash(false), &no), Choice::Withdrawn);
         a.removed("a");
         assert_eq!(a.ask("a", "t1", bash(true), &no), Choice::Withdrawn);
+    }
+
+    /// The user allowed the app again, this time without `process`: its old "always" was its own, not the user's.
+    #[test]
+    fn always_ends_with_the_grant_it_was_said_with() {
+        let w = World::new(Some(false));
+        let a = made(&w, GONE);
+        let t = asking(&a, "a", "t1", bash(true), &yes());
+        assert_eq!(
+            answer(&a, &caller(1, "a", P), &up(&a, "a"), "always"),
+            Ok(json!({}))
+        );
+        assert_eq!(t.join().unwrap(), Choice::Always);
+        w.out.grant("a", &[Grant::Run, Grant::Folder]);
+        a.continues("a", "t2", "t1");
+        for task in ["t1", "t2"] {
+            assert_eq!(a.ask("a", task, bash(true), &|| true), Choice::Deny);
+        }
+        assert_eq!(w.asked(), 2);
     }
 
     #[test]
