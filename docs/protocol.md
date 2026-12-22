@@ -173,7 +173,7 @@ A program of its own that the daemon keeps running, so it works while the app is
 - An extension's grants are part of its app's, never `extension` or `remote`.
 - The folder is at most 256 MB and 50000 files, without links that lead out of it. Installing again replaces it.
 - An extension: `{name, version, app, state: "stopped" \| "starting" \| "running" \| "failed", error, grants}`.
-- `install` copies the folder and asks the person at the computer, naming the command and its grants. It belongs to the app that installed it; only that app and the command line see it.
+- `install` copies the folder and asks the person at the computer, naming the command and its grants. One at a time per app: a second one meanwhile is `exists`. It belongs to the app that installed it; only that app and the command line see it.
 - It is started in its folder with `DAEPILOT_URL`, `DAEPILOT_EXTENSION` and `DAEPILOT_TOKEN` (new at every start), and says `hello` with them within 30 s. It has its own tasks and processes, as an app named `ext:<name>`.
 - One that ends by itself is started again after 1, 2, 4… up to 60 s. After 5 ends within 5 minutes it is `failed`.
 - One whose last connection is gone has 30 s to say `hello` again.
@@ -195,7 +195,7 @@ Off until an app turns it on.
 
 - `remote`: `{enabled, urls}`.
 - The daemon speaks plain WebSocket, so it listens only where the network already encrypts: the computer's Tailscale addresses (100.64.0.0/10, fd7a:115c:a1e0::/48). No such address: `unsupported`. Over SSH, forward the local port instead; that needs nothing here.
-- Turning it on asks the person at the computer once. It stays on, on the same port, when the daemon starts again. Without `port` the daemon picks one. On already with another port: `exists`.
+- Turning it on asks the person at the computer once; asking again meanwhile is `exists`. It stays on, on the same port, when the daemon starts again. Without `port` the daemon picks one. On already with another port: `exists`.
 - It is on or off for all apps. Turning it off closes every device's connection; they stay paired.
 - A code has 10 characters, works once and for 5 minutes. After 5 wrong tries, whoever made them, it is gone. An app has one at a time. Without an address to connect to, `invite` is `unsupported`.
 - A device acts for the app that invited it, with a part of that app's grants. It never gets `extension` or `remote`. Removing it closes its connections.

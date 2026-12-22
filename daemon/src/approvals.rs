@@ -402,7 +402,7 @@ impl Module for Approvals {
             "approval.wait" => {
                 let p: Wait = serde_json::from_value(params).map_err(Failure::invalid)?;
                 let max = Duration::from_millis(p.wait_ms).min(WAIT_MAX);
-                let here = || self.lock().conns.contains_key(&who.conn);
+                let here = || self.ctx.out.is_open(who.conn);
                 Ok(json!({ "choice": self.wait(&who.app, &p.id, Some(max), &here)? }))
             }
             "approval.answer" => {
@@ -611,9 +611,8 @@ mod tests {
                     .clone()
             })
         };
-        a.came(&caller(3, "a", P));
         let (first, second) = (wait(1), wait(3));
-        a.gone(&caller(3, "a", P));
+        w.out.close(3);
         assert_eq!(second.join().unwrap(), Value::Null);
         a.call(&me, "approval.withdraw", json!({ "id": id }))
             .unwrap();

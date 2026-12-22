@@ -1,0 +1,93 @@
+//! Clients that mean harm, against all of the daemon's parts.
+
+mod common;
+
+use common::{Home, kind, wait_for};
+use daepilot::module::{Consent, Question};
+use daepilot::server::{Daemon, Limits, Options, serve};
+use serde_json::{Value, json};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// Says yes, or thinks for as long as somebody waits.
+#[derive(Default)]
+struct Person {
+    thinks: AtomicBool,
+    /// what the dialogs said
+    asked: Mutex<Vec<String>>,
+    /// dialogs that are up
+    up: Mutex<usize>,
+}
+
+impl Consent for Person {
+    fn ask(&self, q: &Question, still: &dyn Fn() -> bool) -> bool {
+        let said = format!("{}|{}|{}", q.app, q.text, q.detail);
+        self.asked.lock().unwrap().push(said);
+        *self.up.lock().unwrap() += 1;
+        while self.thinks.load(Ordering::SeqCst) && still() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        *self.up.lock().unwrap() -= 1;
+        still()
+    }
+}
+
+struct Test {
+    daemon: Option<Daemon>,
+    person: Arc<Person>,
+    home: Home,
+}
+
+fn start(limits: Limits) -> Test {
+    let (home, person) = (Home::new(), Arc::new(Person::default()));
+    let options = Options {
+        consent: person.clone(),
+        modules: Box::new(daepilot::wiring::modules),
+        limits,
+    };
+    let daemon = Some(serve(&home.0, options).unwrap());
+    Test {
+        daemon,
+        person,
+        home,
+    }
+}
+
+impl Drop for Test {
+    fn drop(&mut self) {
+        self.person.thinks.store(false, Ordering::SeqCst);
+        // before its home goes
+        self.daemon.take();
+    }
+}
+
+/// An extension's folder in `home`.
+fn extension(home: &Home, version: &str) -> Value {
+    let dir = home.0.join("source");
+    std::fs::create_dir_all(&dir).unwrap();
+    let m = json!({ "name": "x", "version": version, "command": ["no-such-program"] });
+    std::fs::write(dir.join("daepilot.json"), m.to_string()).unwrap();
+    json!({ "path": dir })
+}
+
+#[test]
+fn a_question_goes_with_who_asked_it() {
+    let t = start(Limits::default());
+    let token = t.home.register("one", json!(["extension"]));
+    t.person.thinks.store(true, Ordering::SeqCst);
+    let what = extension(&t.home, "1");
+    let mut c = t.home.connect();
+    c.hello("one", &token).unwrap();
+    c.send("extension.install", what.clone());
+    wait_for("the question", || *t.person.up.lock().unwrap() == 1);
+    // one at a time, from another connection too, and the first one stays
+    let mut other = t.home.connect();
+    other.hello("one", &token).unwrap();
+    for c in [&mut c, &mut other] {
+        assert_eq!(c.call("extension.install", what.clone()), kind("exists"));
+    }
+    assert_eq!(*t.person.up.lock().unwrap(), 1);
+    drop(c);
+    wait_for("the question to go", || *t.person.up.lock().unwrap() == 0);
+}

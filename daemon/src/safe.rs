@@ -391,6 +391,9 @@ pub mod fakes {
         fn close(&self, conn: u64) {
             self.closed.lock().unwrap().push(conn);
         }
+        fn is_open(&self, conn: u64) -> bool {
+            !self.closed.lock().unwrap().contains(&conn)
+        }
         fn connections(&self, _: &str) -> usize {
             0
         }

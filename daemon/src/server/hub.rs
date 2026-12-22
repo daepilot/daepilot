@@ -432,6 +432,10 @@ impl Outbox for Hub {
         }
     }
 
+    fn is_open(&self, conn: u64) -> bool {
+        self.get(conn).is_some_and(|c| c.open())
+    }
+
     fn connections(&self, app: &str) -> usize {
         self.of(app).len()
     }
