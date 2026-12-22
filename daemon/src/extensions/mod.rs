@@ -123,8 +123,8 @@ impl Ext {
 struct State {
     url: String,
     all: BTreeMap<String, Ext>,
-    /// connections waiting for the person's answer to an install
-    installing: HashSet<u64>,
+    /// apps with an install under way: one at a time, each is a copy on disk and a question to the person
+    installing: HashSet<String>,
     stopped: bool,
 }
 
@@ -226,6 +226,17 @@ impl Extensions {
         }
         // before copying: whether it is an extension at all
         folder::manifest(from)?;
+        if !self.lock().installing.insert(who.app.clone()) {
+            let message = "another install of this app isn't done yet";
+            return Err(Failure::new(ErrorKind::Exists, message));
+        }
+        let done = self.copied(who, from);
+        self.lock().installing.remove(&who.app);
+        done
+    }
+
+    /// Copies the folder, and goes on with the copy.
+    fn copied(&self, who: &Caller, from: &Path) -> Result<Value, Failure> {
         std::fs::create_dir_all(&self.dir).map_err(Failure::internal)?;
         let new = self.dir.join(format!(".new-{}", safe::id()));
         let done = folder::copy(from, &new, LIMIT).and_then(|()| self.agreed(who, from, &new));
@@ -281,17 +292,12 @@ impl Extensions {
             },
             safe::visible(&from.display().to_string())
         );
-        self.lock().installing.insert(who.conn);
-        let still = || {
-            let st = self.lock();
-            !st.stopped && st.installing.contains(&who.conn)
-        };
+        let still = || !self.lock().stopped && self.ctx.out.is_open(who.conn);
         let yes = self
             .ctx
             .consent
             .ask(&Question { app, text, detail }, &still)
             && still();
-        self.lock().installing.remove(&who.conn);
         if !yes {
             return Err(Failure::new(ErrorKind::ConsentDenied, "the user said no"));
         }
@@ -754,7 +760,6 @@ impl Module for Extensions {
 
     fn gone(&self, who: &Caller) {
         let mut st = self.lock();
-        st.installing.remove(&who.conn);
         if let Kind::Extension(name) = &who.kind
             && let Some(ext) = st.all.get_mut(name)
             && ext.conns.contains(&who.conn)

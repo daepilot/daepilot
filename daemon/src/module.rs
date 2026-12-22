@@ -63,6 +63,10 @@ pub trait Outbox: Send + Sync {
     ) -> Result<Value, Failure>;
     /// Ends a connection (its device was removed, its extension stopped).
     fn close(&self, conn: u64);
+    /// Whether a connection is still there. A call that waits for long asks this: `gone` comes only after it.
+    fn is_open(&self, _conn: u64) -> bool {
+        true
+    }
     /// Open connections of `app`.
     fn connections(&self, app: &str) -> usize;
     /// A registered app as the user knows it, and what it may do. None: not registered (an extension isn't).

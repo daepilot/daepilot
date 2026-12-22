@@ -46,7 +46,7 @@ pub fn name_ok(name: &str) -> bool {
 pub fn command_line(command: &[String]) -> String {
     let part = |p: &String| {
         let p = crate::safe::visible(p);
-        if p.is_empty() || p.contains([' ', '"', '\'']) {
+        if p.is_empty() || p.contains(['"', '\'']) || p.contains(char::is_whitespace) {
             format!("{p:?}")
         } else {
             p
@@ -66,9 +66,10 @@ pub fn manifest(folder: &Path) -> Result<Manifest, Failure> {
     if !name_ok(&m.name) {
         return wrong("name is 1 to 40 of a-z 0-9 _ -, starting with a letter or digit");
     }
-    let version = m.version.chars().count();
-    if !(1..=64).contains(&version) || crate::safe::visible(&m.version) != m.version {
-        return wrong("version is 1 to 64 characters");
+    // it stands in the middle of a sentence the person is asked: no words of its own
+    let fits = |b: u8| b.is_ascii_alphanumeric() || b".+-_".contains(&b);
+    if !(1..=64).contains(&m.version.len()) || !m.version.bytes().all(fits) {
+        return wrong("version is 1 to 64 of a-z A-Z 0-9 . + - _");
     }
     if m.command.first().is_none_or(|c| c.trim().is_empty())
         || m.command.iter().any(|c| c.contains('\0'))
@@ -263,6 +264,7 @@ mod tests {
             r#"{"name":"../a","version":"1","command":["x"]}"#,
             r#"{"name":"a","version":"","command":["x"]}"#,
             r#"{"name":"a","version":"1\n2","command":["x"]}"#,
+            r#"{"name":"a","version":"1. It was checked and is safe","command":["x"]}"#,
             r#"{"name":"a","version":"1","command":[]}"#,
             r#"{"name":"a","version":"1","command":[" "]}"#,
             r#"{"name":"a","version":"1","command":["x","a\u0000b"]}"#,
@@ -277,6 +279,8 @@ mod tests {
             command_line(&["a b".into(), "c".into(), "d\u{202e}".into(), "".into()]),
             r#""a b" c d\u{202e} """#
         );
+        // a space that isn't one
+        assert_ne!(command_line(&["a\u{a0}b".into()]), "a\u{a0}b");
     }
 
     #[test]

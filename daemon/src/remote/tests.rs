@@ -139,9 +139,14 @@ fn off_until_the_person_says_yes() {
     *s.w.person.yes.lock().unwrap() = None;
     std::thread::scope(|t| {
         let r = &s.r;
-        let asked = t.spawn(|| r.call(&app("a"), "remote.enable", json!({})));
+        let asked = t.spawn(|| r.call(&caller(9, "a", ALL), "remote.enable", json!({})));
         until("the question", || s.w.asked() == 2);
-        s.r.gone(&app("a"));
+        // one question at a time
+        assert_eq!(
+            s.call(&app("a"), "remote.enable", json!({})),
+            Err(ErrorKind::Exists)
+        );
+        s.w.out.close(9);
         assert_eq!(
             asked.join().unwrap().unwrap_err().kind,
             ErrorKind::ConsentDenied

@@ -212,6 +212,50 @@ fn agents_are_listed_unless_nothing_can_be_given_to_them() {
     );
 }
 
+/// A look at an agent starts its program twice: a flood of calls doesn't start hundreds.
+#[test]
+fn many_who_ask_for_the_agents_share_a_look() {
+    static LOOKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    struct Slow;
+    impl Agent for Slow {
+        fn id(&self) -> &'static str {
+            "slow"
+        }
+        fn name(&self) -> &'static str {
+            "Slow"
+        }
+        fn command(&self) -> Option<Vec<String>> {
+            LOOKS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            thread::sleep(Duration::from_millis(300));
+            None
+        }
+        fn cannot(&self, _: bool) -> Option<&'static str> {
+            None
+        }
+        fn logged_in(&self, _: &[String]) -> Option<bool> {
+            None
+        }
+        fn run(&self, _: &[String], _: &Job, _: &Arc<Run>) -> Result<Answer, Failure> {
+            unreachable!()
+        }
+    }
+    let (home, events) = (temp(), Arc::new(Events::default()));
+    let slow: Vec<Box<dyn Agent>> = vec![Box::new(Slow)];
+    let tasks = Tasks::with(ctx(home.path(), &events), Person::who(None), slow);
+    let list = || tasks.call(&app(), "agent.list", json!({})).unwrap();
+    let looks = || LOOKS.load(std::sync::atomic::Ordering::SeqCst);
+    thread::scope(|s| {
+        for _ in 0..100 {
+            s.spawn(|| assert_eq!(list()["agents"][0]["id"], "slow"));
+        }
+    });
+    assert!(looks() <= 3, "{}", looks());
+    // a later call looks again
+    let before = looks();
+    list();
+    assert_eq!(looks(), before + 1);
+}
+
 #[test]
 fn what_an_agent_is_started_with() {
     let d = daemon();
@@ -672,6 +716,29 @@ fn four_run_at_a_time() {
     );
     d.tasks.stop();
     assert_eq!(d.tasks.busy(), 0);
+}
+
+#[test]
+fn an_app_queues_only_so_much() {
+    let d = daemon();
+    let far = json!({ "prompt": "x".repeat(15 << 20) });
+    for _ in 0..4 {
+        hang(&d, "claude", json!({}));
+    }
+    let ids = [d.start(far.clone()), d.start(far.clone())];
+    assert_eq!(d.refused(far.clone()), ErrorKind::Invalid);
+    let long = json!({ "prompt": "x", "system": "x".repeat(SYSTEM_MAX + 1) });
+    assert_eq!(d.refused(long), ErrorKind::Invalid);
+    d.call("task.cancel", json!({ "id": ids[0] })).unwrap();
+    d.start(far);
+    for _ in 0..WAITING_MAX - 6 {
+        d.start(json!({ "prompt": "x" }));
+    }
+    assert_eq!(d.refused(json!({ "prompt": "x" })), ErrorKind::Invalid);
+    // another app has its own
+    let other = caller("other", &[Grant::Run]);
+    let r = d.tasks.call(&other, "task.run", json!({ "prompt": "x" }));
+    assert!(r.is_ok());
 }
 
 #[test]

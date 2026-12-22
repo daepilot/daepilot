@@ -22,6 +22,8 @@ type Answer = Result<Value, Failure>;
 const SLOW_MAX: usize = 256;
 /// What a queued frame costs besides its bytes.
 const FRAME_COST: usize = 64;
+/// Bytes that may wait for a connection before its `hello`.
+const STRANGER_QUEUE: usize = 1024 * 1024;
 
 #[derive(Default)]
 struct Out {
@@ -32,6 +34,8 @@ struct Out {
     held: Option<Vec<Frame>>,
     /// Some: nothing more is taken; what waits is written, then this code
     closing: Option<u16>,
+    /// and only until then: it may read too slowly on purpose
+    until: Option<Instant>,
 }
 
 pub struct Conn {
@@ -43,6 +47,8 @@ pub struct Conn {
     out: Mutex<Out>,
     wake: Condvar,
     queue_max: usize,
+    /// for what waits once it ends
+    write: Duration,
     /// requests of the daemon waiting for this connection's answer
     asked: Mutex<HashMap<u64, Sender<Answer>>>,
     /// a register of it waits for the person at the computer
@@ -95,7 +101,8 @@ impl Conn {
             return false;
         }
         o.bytes += f.len() + FRAME_COST;
-        if o.bytes > self.queue_max {
+        let stranger = self.caller.get().is_none();
+        if o.bytes > self.queue_max || (stranger && o.bytes > STRANGER_QUEUE) {
             // it doesn't read
             self.cut(o);
             return false;
@@ -124,6 +131,7 @@ impl Conn {
         let mut o = lock(&self.out);
         if o.closing.is_none() {
             o.closing = Some(code);
+            o.until = Some(Instant::now() + self.write);
             let held = o.held.take().unwrap_or_default();
             o.frames.extend(held);
             self.wake.notify_one();
@@ -176,9 +184,10 @@ impl Conn {
                 let _ = self.socket.shutdown(Shutdown::Both);
                 return;
             };
+            let late = o.until.is_some_and(|u| Instant::now() > u);
             // not held while it's sent
             drop(o);
-            let sent = (&self.socket).write_all(&f).is_ok();
+            let sent = !late && (&self.socket).write_all(&f).is_ok();
             let mut o = lock(&self.out);
             if !sent {
                 return self.cut(&mut o);
@@ -281,6 +290,7 @@ impl Hub {
             out: Mutex::default(),
             wake: Condvar::new(),
             queue_max: self.limits.queue,
+            write: self.limits.write,
             asked: Mutex::default(),
             asking: AtomicBool::new(false),
             slow: Mutex::default(),
@@ -440,6 +450,10 @@ impl Outbox for Hub {
         if let Some(c) = self.get(conn) {
             c.close(1000);
         }
+    }
+
+    fn is_open(&self, conn: u64) -> bool {
+        self.get(conn).is_some_and(|c| c.open())
     }
 
     fn connections(&self, app: &str) -> usize {

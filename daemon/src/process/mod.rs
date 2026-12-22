@@ -21,6 +21,8 @@ use std::time::Duration;
 
 /// How long a killed tree may take to be gone.
 const KILL_MAX: Duration = Duration::from_secs(5);
+/// What an app's ended processes may hold together: the oldest go first.
+const ENDED_MAX: usize = 64 * 1024 * 1024;
 
 type Key = (String, String);
 
@@ -133,6 +135,7 @@ impl Processes {
             before.forget();
         }
         drop(t);
+        self.trim(&who.app);
         let (p, out, times, me) = (
             proc.clone(),
             self.ctx.out.clone(),
@@ -147,6 +150,20 @@ impl Processes {
             }
         });
         Ok(proc.info())
+    }
+
+    /// Forgets an app's oldest ended processes while they hold too much.
+    fn trim(&self, app: &str) {
+        let all = self.of(app);
+        let mut ended: Vec<_> = all.iter().filter_map(|p| Some((p.ended()?, p))).collect();
+        ended.sort_by_key(|((at, _), _)| std::cmp::Reverse(*at));
+        let mut held = 0;
+        for ((_, holds), p) in ended {
+            held += holds;
+            if held > ENDED_MAX {
+                self.forget(p);
+            }
+        }
     }
 
     /// Takes `proc` off the list, unless its name has another process by now.

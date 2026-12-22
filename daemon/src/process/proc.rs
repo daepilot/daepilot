@@ -514,6 +514,15 @@ impl Proc {
         self.feed.lock().ended.is_none()
     }
 
+    /// Since when it has ended, and roughly the bytes it holds: its output, its words, its thread.
+    pub fn ended(&self) -> Option<(Instant, usize)> {
+        let st = self.feed.lock();
+        let (at, _) = st.ended?;
+        let output: usize = st.streams.iter().map(|s| s.data.len()).sum();
+        let words: usize = self.command.iter().map(String::len).sum();
+        Some((at, output + words + self.name.len() + 64 * 1024))
+    }
+
     /// Kills whatever is left of its tree, without waiting for it.
     pub fn end_tree(&self) {
         if let Some(t) = &self.tree {

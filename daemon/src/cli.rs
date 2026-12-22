@@ -163,7 +163,7 @@ fn apps(list: &Value) -> String {
             text("app"),
             text("name"),
             grants.join(", "),
-            text("exe")
+            safe::visible(&text("exe"))
         )
     };
     let lines: Vec<String> = list["apps"]
@@ -289,6 +289,12 @@ mod tests {
             );
         }
         assert!(!HELP.contains("--consent"));
+    }
+
+    #[test]
+    fn a_path_is_listed_as_it_is() {
+        let list = json!({ "apps": [{ "app": "a", "name": "A", "exe": "/x\u{1b}[2J\u{202e}y", "grants": [] }] });
+        assert!(apps(&list).ends_with(r"/x\u{1b}[2J\u{202e}y"));
     }
 
     #[test]

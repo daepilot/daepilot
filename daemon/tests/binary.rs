@@ -279,6 +279,27 @@ fn a_second_daemon_and_lost_files() {
     assert!(output(&d.home, &["daemon", "status"]).0);
 }
 
+/// The daemon crashed, and another user's program took its port.
+#[test]
+fn a_crash_leaves_no_way_to_the_token() {
+    let home = Home::new();
+    let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    other.set_nonblocking(true).unwrap();
+    let info = files::Info {
+        pid: 1,
+        port: other.local_addr().unwrap().port(),
+        version: "0".into(),
+        protocol: 1,
+        started_at: 0,
+    };
+    let json = serde_json::to_vec(&info).unwrap();
+    std::fs::write(files::info_file(&home.0), json).unwrap();
+    std::fs::write(files::token_file(&home.0), "secret").unwrap();
+    let (ok, text) = output(&home, &["apps"]);
+    assert!(!ok && text.contains("running"), "{text}");
+    assert!(other.accept().is_err(), "it was called");
+}
+
 #[test]
 fn two_starts_give_one_daemon_that_holds_nobody_up() {
     let home = Home::new();
