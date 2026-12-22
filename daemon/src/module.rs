@@ -98,6 +98,9 @@ pub trait Consent: Send + Sync {
 /// Puts an approval prompt up for an app's task and waits for the answer (approvals.rs).
 pub trait Approver: Send + Sync {
     fn ask(&self, app: &str, task: &str, ask: ApprovalAsk, still: &dyn Fn() -> bool) -> Choice;
+    /// `task` goes on with the conversation of the earlier task `before`: what the user always allows there holds
+    /// here too. Called before `task` asks for anything.
+    fn continues(&self, _app: &str, _task: &str, _before: &str) {}
 }
 
 /// What every module is given.

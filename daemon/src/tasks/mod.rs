@@ -1,1 +1,586 @@
-//! See docs/protocol.md.
+//! `agent.list` and `task.*`: an app's tasks, given to the agent its user already has. See docs/protocol.md.
+
+mod agent;
+mod child;
+mod claude;
+mod codex;
+#[cfg(test)]
+mod fake;
+mod find;
+mod pi;
+mod schema;
+#[cfg(test)]
+mod scripted;
+mod store;
+#[cfg(test)]
+mod tests;
+
+use crate::module::{Approver, Caller, Ctx, Method, Module, Outbox};
+use agent::{Agent, Answer, Job, Run};
+use daepilot_protocol::{AgentInfo, ErrorKind, Failure, Grant, Task, TaskRun, TaskState};
+use schema::Schema;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use store::{Record, Store, Talk};
+
+/// Tasks that run at a time, over all apps.
+const RUNNING_MAX: usize = 4;
+/// Ended tasks kept per app, and for how long.
+const KEPT_MAX: usize = 200;
+const KEPT_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+const WAIT_MAX_MS: u64 = 60_000;
+
+const METHODS: &[Method] = &[
+    ("agent.list", Some(Grant::Run)),
+    ("task.run", Some(Grant::Run)),
+    ("task.get", Some(Grant::Run)),
+    ("task.list", Some(Grant::Run)),
+    ("task.cancel", Some(Grant::Run)),
+];
+
+pub struct Tasks {
+    me: Weak<Tasks>,
+    out: Arc<dyn Outbox>,
+    approver: Arc<dyn Approver>,
+    /// in the order in which one is picked when the app names none
+    agents: Vec<Box<dyn Agent>>,
+    store: Store,
+    state: Mutex<State>,
+    /// a task ended, went away, or the daemon stops
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct State {
+    entries: HashMap<String, Entry>,
+    queue: VecDeque<String>,
+    /// tasks whose runner is still at work, cancelled ones included
+    running: HashSet<String>,
+    /// the order they came in
+    count: u64,
+    stopping: bool,
+}
+
+struct Entry {
+    record: Record,
+    order: u64,
+    /// while it is queued
+    job: Option<Box<Job>>,
+    run: Arc<Run>,
+}
+
+impl Entry {
+    fn ended(&self) -> bool {
+        self.record.task.state.ended()
+    }
+
+    /// The task as an app sees it: a running one has the text that is written so far.
+    fn task(&self) -> Task {
+        let mut t = self.record.task.clone();
+        if t.state == TaskState::Running {
+            t.text = self.run.written();
+        }
+        t
+    }
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+fn not_found() -> Failure {
+    Failure::new(ErrorKind::NotFound, "no such task")
+}
+
+fn interrupted() -> Failure {
+    Failure::new(
+        ErrorKind::Interrupted,
+        "the daemon stopped before this task was done",
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Get {
+    id: String,
+    wait_ms: Option<u64>,
+}
+
+fn read<T: serde::de::DeserializeOwned>(params: Value) -> Result<T, Failure> {
+    serde_json::from_value(params).map_err(Failure::invalid)
+}
+
+impl Tasks {
+    pub fn new(ctx: Ctx, approver: Arc<dyn Approver>) -> Arc<Tasks> {
+        Tasks::with(
+            ctx,
+            approver,
+            vec![
+                Box::new(claude::Claude),
+                Box::new(codex::Codex),
+                Box::new(pi::Pi),
+            ],
+        )
+    }
+
+    fn with(ctx: Ctx, approver: Arc<dyn Approver>, agents: Vec<Box<dyn Agent>>) -> Arc<Tasks> {
+        let store = Store::new(&ctx.home);
+        let mut state = State::default();
+        let mut apps = HashSet::new();
+        for mut record in store.load() {
+            if !record.task.state.ended() {
+                record.task.state = TaskState::Failed;
+                record.task.ended_at = Some(now());
+                record.task.error = Some(interrupted());
+                store.save(&record);
+            }
+            apps.insert(record.app.clone());
+            let run = Run::new(
+                &record.app,
+                &record.task.id,
+                ctx.out.clone(),
+                approver.clone(),
+            );
+            state.count += 1;
+            let entry = Entry {
+                record,
+                order: state.count,
+                job: None,
+                run,
+            };
+            state.entries.insert(entry.record.task.id.clone(), entry);
+        }
+        let tasks = Arc::new_cyclic(|me| Tasks {
+            me: me.clone(),
+            out: ctx.out,
+            approver,
+            agents,
+            store,
+            state: Mutex::new(state),
+            changed: Condvar::new(),
+        });
+        let mut st = tasks.lock();
+        apps.iter().for_each(|a| tasks.prune(&mut st, a));
+        drop(st);
+        tasks
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The agents an app can give something to: one that can take no task at all isn't one of them.
+    fn agents(&self) -> Vec<AgentInfo> {
+        let look = |a: &dyn Agent| {
+            let command = a.command();
+            AgentInfo {
+                id: a.id().into(),
+                name: a.name().into(),
+                installed: command.is_some(),
+                version: command.as_ref().and_then(|c| a.version(c)),
+                logged_in: command.as_ref().and_then(|c| a.logged_in(c)),
+            }
+        };
+        thread::scope(|s| {
+            let offered = self
+                .agents
+                .iter()
+                .filter(|a| a.cannot(false).is_none() || a.cannot(true).is_none());
+            let all: Vec<_> = offered.map(|a| s.spawn(move || look(a.as_ref()))).collect();
+            all.into_iter().filter_map(|j| j.join().ok()).collect()
+        })
+    }
+
+    /// The agent for a task: the one that is named, else the first installed one that can take it.
+    fn pick(&self, named: Option<&str>, folder: bool) -> Result<&dyn Agent, Failure> {
+        let missing = |words: String| Failure::new(ErrorKind::AgentMissing, words);
+        if let Some(id) = named {
+            let agent = self.agents.iter().find(|a| a.id() == id);
+            let agent = agent.ok_or_else(|| Failure::invalid(format!("agent: unknown: {id}")))?;
+            if let Some(why) = agent.cannot(folder) {
+                return Err(Failure::new(ErrorKind::Unsupported, why));
+            }
+            return match agent.command() {
+                Some(_) => Ok(agent.as_ref()),
+                None => Err(missing(format!("{} isn't installed", agent.name()))),
+            };
+        }
+        let able: Vec<&dyn Agent> = self
+            .agents
+            .iter()
+            .map(|a| a.as_ref())
+            .filter(|a| a.cannot(folder).is_none())
+            .collect();
+        able.iter()
+            .find(|a| a.command().is_some())
+            .copied()
+            .ok_or_else(|| {
+                let names: Vec<_> = able.iter().map(|a| a.name()).collect();
+                missing(format!(
+                    "no agent for this is installed ({})",
+                    names.join(", ")
+                ))
+            })
+    }
+
+    fn start(&self, who: &Caller, ask: TaskRun) -> Result<Task, Failure> {
+        if ask.prompt.trim().is_empty() {
+            return Err(Failure::invalid("prompt: empty"));
+        }
+        let folder = match &ask.folder {
+            Some(_) if !who.can(Grant::Folder) => {
+                return Err(Failure::new(
+                    ErrorKind::Forbidden,
+                    "a task with a folder needs the folder grant",
+                ));
+            }
+            Some(f) => Some(real_folder(f)?),
+            None => None,
+        };
+        if let Some(m) = &ask.model {
+            check_model(m)?;
+        }
+        let schema = ask
+            .schema
+            .map(Schema::new)
+            .transpose()
+            .map_err(Failure::invalid)?;
+        let earlier = match &ask.continues {
+            Some(id) => Some(self.earlier(&who.app, id, folder.as_deref())?),
+            None => None,
+        };
+        let mut named = ask.agent;
+        if let Some((agent, _)) = &earlier
+            && named.get_or_insert_with(|| agent.clone()) != agent
+        {
+            return Err(Failure::invalid(format!(
+                "agent: this conversation is with {agent}"
+            )));
+        }
+        let agent = self.pick(named.as_deref(), folder.is_some())?.id();
+        let talk = earlier.map(|(_, t)| t);
+        let id = store::new_id();
+        let job = Box::new(Job {
+            prompt: ask.prompt,
+            system: ask.system.or_else(|| talk.as_ref()?.system.clone()),
+            model: ask.model.or_else(|| talk.as_ref()?.model.clone()),
+            schema,
+            folder,
+            empty: self.store.empty(&who.app).map_err(Failure::internal)?,
+            files: self.store.files(&who.app, &id).map_err(Failure::internal)?,
+            resume: talk.map(|t| t.session),
+        });
+        if let Some(before) = &ask.continues {
+            self.approver.continues(&who.app, &id, before);
+        }
+
+        let mut st = self.lock();
+        if st.stopping {
+            return Err(Failure::new(ErrorKind::Draining, "the daemon is stopping"));
+        }
+        st.count += 1;
+        let task = Task {
+            id: id.clone(),
+            agent: agent.into(),
+            state: TaskState::Queued,
+            created_at: now(),
+            ended_at: None,
+            text: None,
+            data: None,
+            error: None,
+        };
+        let entry = Entry {
+            record: Record {
+                app: who.app.clone(),
+                task,
+                talk: None,
+            },
+            order: st.count,
+            job: Some(job),
+            run: Run::new(&who.app, &id, self.out.clone(), self.approver.clone()),
+        };
+        self.tell(&entry);
+        st.entries.insert(id.clone(), entry);
+        st.queue.push_back(id.clone());
+        self.pump(&mut st);
+        self.prune(&mut st, &who.app);
+        Ok(st.entries[&id].task())
+    }
+
+    /// The task whose conversation goes on: its agent and what it needs.
+    fn earlier(
+        &self,
+        app: &str,
+        id: &str,
+        folder: Option<&Path>,
+    ) -> Result<(String, Talk), Failure> {
+        let st = self.lock();
+        let r = &own(&st, app, id)?.record;
+        let Some(talk) = &r.talk else {
+            return Err(Failure::invalid(
+                "continue: only a task that is done can be continued",
+            ));
+        };
+        if talk.folder.as_deref() != folder {
+            return Err(Failure::invalid(match &talk.folder {
+                Some(f) => format!("folder: this conversation is in {}", f.display()),
+                None => "folder: this conversation has none".into(),
+            }));
+        }
+        Ok((r.task.agent.clone(), talk.clone()))
+    }
+
+    /// Saves a task as it is now and tells its app.
+    fn tell(&self, e: &Entry) {
+        self.store.save(&e.record);
+        self.out.to_app(
+            &e.record.app,
+            Some(Grant::Run),
+            "task.changed",
+            json!({ "task": e.record.task }),
+        );
+    }
+
+    /// Starts what is queued while there is room.
+    fn pump(&self, st: &mut State) {
+        while st.running.len() < RUNNING_MAX && !st.stopping {
+            let Some(id) = st.queue.pop_front() else {
+                return;
+            };
+            let Some(e) = st.entries.get_mut(&id) else {
+                continue;
+            };
+            let Some(job) = e.job.take() else { continue };
+            e.record.task.state = TaskState::Running;
+            self.tell(e);
+            let (me, agent, run) = (self.me.clone(), e.record.task.agent.clone(), e.run.clone());
+            st.running.insert(id);
+            thread::spawn(move || {
+                let Some(me) = me.upgrade() else { return };
+                let work = std::panic::AssertUnwindSafe(|| me.work(&agent, &job, &run));
+                let out = std::panic::catch_unwind(work).unwrap_or_else(|_| {
+                    Err(Failure::new(
+                        ErrorKind::AgentFailed,
+                        "the daemon failed at this task",
+                    ))
+                });
+                me.ended(&run, &job, out);
+            });
+        }
+    }
+
+    fn work(&self, agent: &str, job: &Job, run: &Arc<Run>) -> Result<Answer, Failure> {
+        let agent = self.pick(Some(agent), job.folder.is_some())?;
+        let gone = || {
+            Failure::new(
+                ErrorKind::AgentMissing,
+                format!("{} isn't installed", agent.name()),
+            )
+        };
+        agent.run(&agent.command().ok_or_else(gone)?, job, run)
+    }
+
+    fn ended(&self, run: &Run, job: &Job, out: Result<Answer, Failure>) {
+        run.let_go();
+        let mut st = self.lock();
+        st.running.remove(&run.task);
+        // (cancelled meanwhile: it has its end; its app removed: it is gone)
+        if let Some(e) = st.entries.get_mut(&run.task).filter(|e| !e.ended()) {
+            let t = &mut e.record.task;
+            t.ended_at = Some(now());
+            match out {
+                Ok(a) => {
+                    t.state = TaskState::Done;
+                    (t.text, t.data) = (Some(a.text), a.data);
+                    let (folder, system, model) =
+                        (job.folder.clone(), job.system.clone(), job.model.clone());
+                    e.record.talk = Some(Talk {
+                        session: a.session,
+                        folder,
+                        system,
+                        model,
+                    });
+                }
+                Err(f) => {
+                    t.state = TaskState::Failed;
+                    t.error = Some(f);
+                }
+            }
+            self.tell(e);
+        }
+        self.prune(&mut st, &run.app);
+        self.pump(&mut st);
+        self.changed.notify_all();
+    }
+
+    /// Ends a task that hasn't ended, whatever its runner is doing.
+    fn end(&self, e: &mut Entry, state: TaskState, error: Option<Failure>) {
+        if e.ended() {
+            return;
+        }
+        e.run.cancel();
+        e.job = None;
+        e.record.task.state = state;
+        e.record.task.ended_at = Some(now());
+        e.record.task.error = error;
+        self.tell(e);
+    }
+
+    fn cancel(&self, app: &str, id: &str) -> Result<Task, Failure> {
+        let mut st = self.lock();
+        own(&st, app, id)?;
+        st.queue.retain(|q| q != id);
+        let e = st.entries.get_mut(id).ok_or_else(not_found)?;
+        self.end(e, TaskState::Cancelled, None);
+        let task = e.task();
+        self.changed.notify_all();
+        Ok(task)
+    }
+
+    fn get(&self, app: &str, id: &str, wait: Duration) -> Result<Task, Failure> {
+        let until = Instant::now() + wait;
+        let mut st = self.lock();
+        loop {
+            let e = own(&st, app, id)?;
+            let left = until.saturating_duration_since(Instant::now());
+            if e.ended() || left.is_zero() || st.stopping {
+                return Ok(e.task());
+            }
+            st = self
+                .changed
+                .wait_timeout(st, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+
+    fn list(&self, app: &str) -> Vec<Task> {
+        let mut st = self.lock();
+        self.prune(&mut st, app);
+        let mut own: Vec<&Entry> = st
+            .entries
+            .values()
+            .filter(|e| e.record.app == app)
+            .collect();
+        own.sort_by_key(|e| std::cmp::Reverse(e.order));
+        own.into_iter().map(Entry::task).collect()
+    }
+
+    /// Drops an app's ended tasks that are too many or too old.
+    fn prune(&self, st: &mut State, app: &str) {
+        let mut ended: Vec<_> = st
+            .entries
+            .values()
+            .filter(|e| e.record.app == app && e.ended())
+            .collect();
+        ended.sort_by_key(|e| std::cmp::Reverse(e.order));
+        let old = now().saturating_sub(KEPT_MS);
+        let gone = ended
+            .iter()
+            .enumerate()
+            .filter(|(i, e)| *i >= KEPT_MAX || e.record.task.ended_at < Some(old));
+        let gone: Vec<String> = gone.map(|(_, e)| e.record.task.id.clone()).collect();
+        for id in gone {
+            st.entries.remove(&id);
+            self.store.delete(app, &id);
+        }
+    }
+}
+
+/// An app's own task. Another app's doesn't exist for it.
+fn own<'a>(st: &'a State, app: &str, id: &str) -> Result<&'a Entry, Failure> {
+    st.entries
+        .get(id)
+        .filter(|e| e.record.app == app)
+        .ok_or_else(not_found)
+}
+
+/// A folder an app names: absolute, there, with its links followed.
+fn real_folder(path: &str) -> Result<PathBuf, Failure> {
+    let p = Path::new(path);
+    if !p.is_absolute() {
+        return Err(Failure::invalid("folder: not an absolute path"));
+    }
+    match p.canonicalize() {
+        Ok(real) if real.is_dir() => Ok(claude::plain(&real)),
+        _ => Err(Failure::invalid(format!(
+            "folder: there is no folder {path}"
+        ))),
+    }
+}
+
+/// A model goes on a command line: nothing that could be an option.
+fn check_model(m: &str) -> Result<(), Failure> {
+    let ok = |c: char| c.is_ascii_alphanumeric() || "-._:/@[]".contains(c);
+    if m.is_empty() || m.len() > 200 || m.starts_with('-') || !m.chars().all(ok) {
+        return Err(Failure::invalid("model: not a model name"));
+    }
+    Ok(())
+}
+
+impl Module for Tasks {
+    fn methods(&self) -> &'static [Method] {
+        METHODS
+    }
+
+    fn slow(&self, method: &str) -> bool {
+        matches!(method, "agent.list" | "task.run" | "task.get")
+    }
+
+    fn call(&self, who: &Caller, method: &str, params: Value) -> Result<Value, Failure> {
+        let task = |t: Task| json!({ "task": t });
+        match method {
+            "agent.list" => Ok(json!({ "agents": self.agents() })),
+            "task.run" => self.start(who, read(params)?).map(task),
+            "task.get" => {
+                let p: Get = read(params)?;
+                let wait = Duration::from_millis(p.wait_ms.unwrap_or(0).min(WAIT_MAX_MS));
+                self.get(&who.app, &p.id, wait).map(task)
+            }
+            "task.list" => Ok(json!({ "tasks": self.list(&who.app) })),
+            "task.cancel" => self.cancel(&who.app, &read::<Get>(params)?.id).map(task),
+            _ => Err(Failure::new(ErrorKind::UnknownMethod, method)),
+        }
+    }
+
+    fn removed(&self, app: &str) {
+        let mut st = self.lock();
+        let own = st.entries.iter().filter(|(_, e)| e.record.app == app);
+        let ids: HashSet<String> = own.map(|(id, _)| id.clone()).collect();
+        for e in ids.iter().filter_map(|id| st.entries.remove(id)) {
+            e.run.cancel();
+        }
+        st.queue.retain(|q| !ids.contains(q));
+        self.changed.notify_all();
+        // an agent that is still there holds its folder
+        let still = |st: &mut State| !st.running.is_disjoint(&ids);
+        drop(
+            self.changed
+                .wait_timeout_while(st, Duration::from_secs(10), still),
+        );
+        if let Err(e) = self.store.delete_app(app) {
+            eprintln!("tasks: {app}: {e}");
+        }
+    }
+
+    fn busy(&self) -> usize {
+        self.lock().entries.values().filter(|e| !e.ended()).count()
+    }
+
+    fn stop(&self) {
+        let mut st = self.lock();
+        st.stopping = true;
+        st.queue.clear();
+        for e in st.entries.values_mut() {
+            self.end(e, TaskState::Failed, Some(interrupted()));
+        }
+        self.changed.notify_all();
+    }
+}
