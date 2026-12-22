@@ -386,6 +386,21 @@ fn two_starts_give_one_daemon_that_holds_nobody_up() {
     assert_eq!(home.log().matches("started: pid").count(), 1);
 }
 
+/// It has more to end than a new one waits for.
+#[test]
+fn a_start_while_the_last_daemon_still_stops() {
+    let home = Home::new();
+    let _stop = Stopped(&home);
+    let stopping = files::take_lock(&home.0).unwrap();
+    let (ok, text) = std::thread::scope(|s| {
+        let start = s.spawn(|| output(&home, &["daemon", "start"]));
+        std::thread::sleep(Duration::from_secs(3));
+        drop(stopping);
+        start.join().unwrap()
+    });
+    assert!(ok, "{text}");
+}
+
 #[test]
 fn a_file_answers_only_in_a_home_of_its_own() {
     let mut c = Command::new(env!("CARGO_BIN_EXE_daepilot"));
