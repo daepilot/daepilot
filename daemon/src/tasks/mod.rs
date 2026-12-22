@@ -54,6 +54,8 @@ pub struct Tasks {
     approver: Arc<dyn Approver>,
     /// in the order in which one is picked when the app names none
     agents: Vec<Box<dyn Agent>>,
+    /// what the last look at the agents found, and when it began
+    looked: Mutex<Option<(Instant, Vec<AgentInfo>)>>,
     store: Store,
     state: Mutex<State>,
     /// a task ended, went away, or the daemon stops
@@ -170,6 +172,7 @@ impl Tasks {
             out: ctx.out,
             approver,
             agents,
+            looked: Mutex::default(),
             store,
             state: Mutex::new(state),
             changed: Condvar::new(),
@@ -185,7 +188,20 @@ impl Tasks {
     }
 
     /// The agents an app can give something to: one that can take no task at all isn't one of them.
+    /// Each look starts programs: calls that come during one share the next.
     fn agents(&self) -> Vec<AgentInfo> {
+        let came = Instant::now();
+        let mut looked = self.looked.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, found)) = looked.as_ref().filter(|(at, _)| *at >= came) {
+            return found.clone();
+        }
+        let at = Instant::now();
+        let found = self.look();
+        *looked = Some((at, found.clone()));
+        found
+    }
+
+    fn look(&self) -> Vec<AgentInfo> {
         let look = |a: &dyn Agent| {
             let command = a.command();
             AgentInfo {

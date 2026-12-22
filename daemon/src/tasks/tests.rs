@@ -212,6 +212,50 @@ fn agents_are_listed_unless_nothing_can_be_given_to_them() {
     );
 }
 
+/// A look at an agent starts its program twice: a flood of calls doesn't start hundreds.
+#[test]
+fn many_who_ask_for_the_agents_share_a_look() {
+    static LOOKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    struct Slow;
+    impl Agent for Slow {
+        fn id(&self) -> &'static str {
+            "slow"
+        }
+        fn name(&self) -> &'static str {
+            "Slow"
+        }
+        fn command(&self) -> Option<Vec<String>> {
+            LOOKS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            thread::sleep(Duration::from_millis(300));
+            None
+        }
+        fn cannot(&self, _: bool) -> Option<&'static str> {
+            None
+        }
+        fn logged_in(&self, _: &[String]) -> Option<bool> {
+            None
+        }
+        fn run(&self, _: &[String], _: &Job, _: &Arc<Run>) -> Result<Answer, Failure> {
+            unreachable!()
+        }
+    }
+    let (home, events) = (temp(), Arc::new(Events::default()));
+    let slow: Vec<Box<dyn Agent>> = vec![Box::new(Slow)];
+    let tasks = Tasks::with(ctx(home.path(), &events), Person::who(None), slow);
+    let list = || tasks.call(&app(), "agent.list", json!({})).unwrap();
+    let looks = || LOOKS.load(std::sync::atomic::Ordering::SeqCst);
+    thread::scope(|s| {
+        for _ in 0..100 {
+            s.spawn(|| assert_eq!(list()["agents"][0]["id"], "slow"));
+        }
+    });
+    assert!(looks() <= 3, "{}", looks());
+    // a later call looks again
+    let before = looks();
+    list();
+    assert_eq!(looks(), before + 1);
+}
+
 #[test]
 fn what_an_agent_is_started_with() {
     let d = daemon();
