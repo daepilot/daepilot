@@ -197,7 +197,7 @@ pub struct Task {
     pub state: TaskState,
     pub created_at: u64,
     pub ended_at: Option<u64>,
-    /// the answer as text, once done
+    /// the answer; while it runs, what is written so far
     pub text: Option<String>,
     /// the answer as data, when a schema was given
     pub data: Option<Value>,
