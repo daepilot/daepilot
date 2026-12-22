@@ -970,3 +970,24 @@ fn a_child_inherits_only_its_pipes() {
         d.app(1, "process.kill", json!({ "name": "a" }));
     }
 }
+
+#[test]
+fn what_ended_processes_hold_has_an_end() {
+    let d = Daemon::new(LONG);
+    for i in 0..9 {
+        d.start(1, &format!("p{i}"), "count", json!({}));
+        d.wait_exit(1);
+    }
+    // 8 MB each: with the ninth there is one too many
+    let names = || -> Vec<String> {
+        let all = d.app(1, "process.list", json!({}));
+        let all = all["processes"].as_array().unwrap();
+        all.iter()
+            .map(|p| p["name"].as_str().unwrap().into())
+            .collect()
+    };
+    d.start(1, "running", "sleep", json!({}));
+    let left = names();
+    assert_eq!(left.len(), 8, "{left:?}");
+    assert!(!left.contains(&"p0".into()) && !left.contains(&"p1".into()));
+}
