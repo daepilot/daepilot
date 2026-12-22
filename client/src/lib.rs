@@ -390,9 +390,13 @@ impl Proc {
             .notify("process.closeInput", json!({ "name": self.name() }))
     }
 
-    /// Ends it and all it started.
+    /// Ends it and all it started. When the daemon can't be told now (or from a callback), it is as soon as it can.
     pub fn kill(&self) -> Result<(), Error> {
-        self.client.kill(self.name())
+        let done = self.client.kill(self.name());
+        if done.as_ref().is_err_and(|e| e.kind().is_none()) {
+            self.client.inner.doom(self.name());
+        }
+        done
     }
 
     /// As it is now.

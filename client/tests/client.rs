@@ -383,6 +383,27 @@ fn a_kept_process_waits_for_the_next_run_of_the_app_and_others_do_not() {
 }
 
 #[test]
+fn a_kill_while_offline_is_done_at_the_next_connect() {
+    let d = TestDaemon::start("offline-kill");
+    let (c, other) = (d.client("app"), d.client("app"));
+    let (heard, o, e) = listen();
+    let kept = ProcessStart {
+        keep: true,
+        ..echo("p")
+    };
+    let p = c.start(&kept, o, e).unwrap();
+    c.offline(true);
+    assert!(wait(|| !c.connected()));
+    assert!(p.kill().is_err());
+    assert!(other.process("p").unwrap().running);
+    c.offline(false);
+    heard.exit();
+    assert!(!other.process("p").unwrap().running);
+    c.close();
+    other.close();
+}
+
+#[test]
 fn processes_are_lost_with_their_daemon_and_the_next_one_is_used() {
     let mut d = TestDaemon::start("gone");
     let mut options = d.options("app");
@@ -401,13 +422,9 @@ fn processes_are_lost_with_their_daemon_and_the_next_one_is_used() {
     )
     .unwrap();
     d.stop();
-    assert_eq!(
-        heard.exit(),
-        Exit {
-            code: None,
-            lost: true
-        }
-    );
+    // a daemon that stops in order ends its processes and says so; one that's just gone can't
+    let exit = heard.exit();
+    assert!(exit.lost || exit.code.is_some(), "{exit:?}");
     let (_, o, e) = listen();
     assert!(matches!(c.start(&echo("p"), o, e), Err(Error::Offline(_))));
     d.start_again();

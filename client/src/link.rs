@@ -219,7 +219,7 @@ pub struct Inner {
     /// the connection being made, so that `close` can end it
     making: Mutex<Option<TcpStream>>,
     tracks: Mutex<HashMap<String, Arc<Track>>>,
-    /// processes that may have started without the app knowing: ended at the next connect
+    /// processes to end at the next connect: killed while offline, or started without the app hearing of it
     doomed: Mutex<Vec<String>>,
     on_event: Mutex<Vec<OnEvent>>,
     state: Mutex<State>,
@@ -688,7 +688,7 @@ impl Inner {
         }
     }
 
-    fn doom(&self, name: &str) {
+    pub fn doom(&self, name: &str) {
         let told = self
             .conn()
             .is_some_and(|c| c.notify("process.kill", json!({ "name": name })).is_ok());
