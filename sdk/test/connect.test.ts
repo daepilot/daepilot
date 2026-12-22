@@ -1,0 +1,235 @@
+import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
+import { readFileSync, statSync, writeFileSync } from "node:fs";
+import { createServer, type AddressInfo } from "node:net";
+import { join } from "node:path";
+import { afterEach, beforeEach, test } from "node:test";
+import { connect, VERSION } from "../src/index.ts";
+import { FakeDaemon, waitFor } from "./fake-daemon.ts";
+
+const quiz = { app: "word-quiz", name: "Word Quiz" };
+let daemon: FakeDaemon;
+beforeEach(async () => void (daemon = await FakeDaemon.create()));
+afterEach(() => daemon.remove());
+
+test("the first connect starts the daemon and asks the user, the second does neither", async () => {
+  const first = await connect(quiz);
+  assert.equal(daemon.starts, 1);
+  assert.deepEqual(daemon.asked, [{ app: "word-quiz", grants: ["run"] }]);
+  assert.equal((await first.agents())[0]?.id, "claude");
+  await first.close();
+
+  const second = await connect(quiz);
+  assert.equal(daemon.starts, 1);
+  assert.equal(daemon.asked.length, 1);
+  await second.close();
+});
+
+test("only the user can read the token", async () => {
+  const daepilot = await connect(quiz);
+  await daepilot.close();
+  const file = join(daemon.home, "clients", "word-quiz.token");
+  if (process.platform === "win32") {
+    const rules = execFileSync("icacls", [file], { encoding: "latin1" }).match(/:\(/g);
+    assert.equal(rules?.length, 1);
+  } else {
+    assert.equal(statSync(file).mode & 0o777, 0o600);
+  }
+});
+
+test("a no from the user", async () => {
+  daemon.consent = "no";
+  await assert.rejects(connect(quiz), { name: "DaepilotError", kind: "consent_denied", message: "the user said no" });
+  assert.ok(!daemon.hasFile("clients", "word-quiz.token"));
+  await waitFor(() => daemon.connections === 0);
+});
+
+test("an app id that can't be one", async () => {
+  for (const app of ["", "Word Quiz", "../x", "..", "a".repeat(65)]) {
+    await assert.rejects(connect({ app, name: "x" }), { kind: "invalid" });
+  }
+  assert.equal(daemon.starts, 0);
+});
+
+test("a refused token: registers again", async () => {
+  await (await connect(quiz)).close();
+  daemon.apps.clear();
+  await (await connect(quiz)).close();
+  assert.equal(daemon.asked.length, 2);
+});
+
+test("a token replaced by another process of the app is used, without asking", async () => {
+  await (await connect(quiz)).close();
+  const file = join(daemon.home, "clients", "word-quiz.token");
+  const newer = readFileSync(file, "utf8");
+  writeFileSync(file, "old");
+  daemon.onRequest = (_, params) => params.token === "old" && writeFileSync(file, newer);
+  await (await connect(quiz)).close();
+  assert.equal(daemon.asked.length, 1);
+});
+
+test("an app that wants more asks again", async () => {
+  await (await connect({ ...quiz, grants: ["run", "process"] })).close();
+  await (await connect({ ...quiz, grants: ["process"] })).close();
+  assert.equal(daemon.asked.length, 1);
+  await (await connect({ ...quiz, grants: ["run", "folder"] })).close();
+  assert.deepEqual(daemon.asked[1]!.grants, ["run", "process", "folder"]);
+  assert.equal(daemon.asked.length, 2);
+});
+
+test("copies of one app don't register each other out", async () => {
+  const one = await connect({ ...quiz, grants: ["run", "process"] });
+  const task = await one.run("hi");
+  const result = task.result();
+  const two = await connect({ ...quiz, grants: ["run", "folder"] });
+  await waitFor(() => daemon.connections === 2);
+  daemon.finishTask(task.id, { text: "still connected" });
+  assert.equal(await result, "still connected");
+  await one.process.list();
+  await two.agents();
+  assert.equal(daemon.asked.length, 2);
+  await Promise.all([one.close(), two.close()]);
+});
+
+test("what isn't granted is forbidden", async () => {
+  const daepilot = await connect(quiz);
+  await assert.rejects(daepilot.process.list(), { kind: "forbidden" });
+  await daepilot.close();
+});
+
+test("daepilot isn't installed", async () => {
+  delete process.env.DAEPILOT_BIN;
+  const path = process.env.PATH;
+  process.env.PATH = "";
+  try {
+    await assert.rejects(connect(quiz), { kind: "daemon_missing", message: "daepilot is not installed on this computer" });
+    process.env.DAEPILOT_BIN = join(daemon.home, "nothing-here");
+    await assert.rejects(connect(quiz), { kind: "daemon_missing" });
+  } finally {
+    process.env.PATH = path;
+  }
+});
+
+test("a daemon that doesn't start says why", async () => {
+  daemon.startFails = "the port is taken";
+  await assert.rejects(connect(quiz), (error: any) => error.kind === "daemon_missing" && /the port is taken/.test(error.message));
+});
+
+test("something else on the port of a daemon that is gone", async () => {
+  const other = createServer((socket) => socket.on("error", () => {}).end("HTTP/1.1 404 Not Found\r\n\r\n"));
+  await once(other.listen(0, "127.0.0.1"), "listening");
+  writeFileSync(join(daemon.home, "daemon.json"), JSON.stringify({ port: (other.address() as AddressInfo).port }));
+  await (await connect(quiz)).close();
+  assert.equal(daemon.starts, 1);
+  other.close();
+});
+
+test("two apps at once are strangers", async () => {
+  const [a, b] = await Promise.all([
+    connect({ app: "a", name: "A", grants: ["run", "process"] }),
+    connect({ app: "b", name: "B", grants: ["run", "process"] }),
+  ]);
+  const mine = await a.process.start({ name: "server", command: ["x"] });
+  const theirs = await b.process.start({ name: "server", command: ["y"] });
+  assert.notEqual(mine.id, theirs.id);
+  assert.deepEqual((await a.process.list()).map((p) => p.command), [["x"]]);
+  const task = await a.run("hi");
+  await assert.rejects(b.task(task.id).result(), { kind: "not_found" });
+  await a.close();
+  assert.equal((await b.process.list()).length, 1);
+  await b.close();
+});
+
+test("calls wait while the daemon restarts", async () => {
+  const daepilot = await connect(quiz);
+  await daemon.stop();
+  const agents = daepilot.agents();
+  assert.equal((await agents).length, 1);
+  assert.equal(daemon.starts, 2);
+  assert.equal(daemon.asked.length, 1);
+  await daepilot.close();
+});
+
+test("a lost answer: asked again when that does no harm, else an error", async () => {
+  const daepilot = await connect(quiz);
+  daemon.cutOn.add("agent.list");
+  assert.equal((await daepilot.agents()).length, 1);
+  daemon.cutOn.add("task.run");
+  await assert.rejects(daepilot.run("hi"), { kind: "disconnected" });
+  assert.equal(daemon.seen.filter((s) => s.method === "task.run").length, 1);
+  await daepilot.close();
+});
+
+test("a no while coming back ends everything, without asking twice", async () => {
+  const daepilot = await connect(quiz);
+  const result = (await daepilot.run("hi")).result();
+  daemon.apps.clear();
+  daemon.consent = "no";
+  daemon.drop();
+  await assert.rejects(result, { kind: "consent_denied" });
+  await assert.rejects(daepilot.agents(), { kind: "consent_denied" });
+  assert.equal(daemon.asked.length, 2);
+  await daepilot.close();
+});
+
+test("close ends what waits", async () => {
+  const daepilot = await connect(quiz);
+  const result = assert.rejects((await daepilot.run("hi")).result(), { kind: "closed" });
+  await daepilot.close();
+  await result;
+  await assert.rejects(daepilot.agents(), { kind: "closed" });
+  await waitFor(() => daemon.connections === 0);
+});
+
+test("a connection that went silent is replaced", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const daepilot = await connect(quiz);
+  t.mock.timers.tick(30_000);
+  await daepilot.status();
+  daemon.freeze();
+  const agents = daepilot.agents();
+  t.mock.timers.tick(30_000);
+  t.mock.timers.tick(30_000);
+  assert.equal(daemon.seen.filter((s) => s.method === "hello").length, 1);
+  t.mock.timers.tick(30_000);
+  assert.equal((await agents).length, 1);
+  assert.equal(daemon.seen.filter((s) => s.method === "hello").length, 2);
+  await daepilot.close();
+});
+
+test("close doesn't wait for a daemon that hangs", async () => {
+  const daepilot = await connect(quiz);
+  daemon.freeze();
+  await daepilot.close();
+  assert.equal(daemon.connections, 1);
+});
+
+test("close while the daemon is away", async () => {
+  const daepilot = await connect(quiz);
+  daemon.startFails = "no";
+  await daemon.stop();
+  const agents = assert.rejects(daepilot.agents(), { kind: "closed" });
+  await daepilot.close();
+  await agents;
+});
+
+test("after close the program ends by itself", async () => {
+  await (await connect(quiz)).close();
+  const program = `
+    import { connect } from ${JSON.stringify(new URL("../src/index.ts", import.meta.url).href)};
+    const daepilot = await connect({ app: "word-quiz", name: "Word Quiz" });
+    const task = await daepilot.run("hi");
+    task.onText(() => {});
+    await daepilot.close();
+    console.log("closed");`;
+  const child = spawn(process.execPath, ["--input-type=module", "-e", program], { stdio: ["ignore", "pipe", "inherit"] });
+  let said = "";
+  child.stdout.on("data", (data) => (said += data));
+  const [code] = await once(child, "close");
+  assert.deepEqual([code, said], [0, "closed\n"]);
+});
+
+test("the version is the package's", () => {
+  assert.equal(VERSION, JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version);
+});
