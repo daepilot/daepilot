@@ -22,13 +22,6 @@ pub const OWN: [&str; 4] = ["daemon.status", "daemon.stop", "app.list", "app.rem
 const BEFORE_HELLO: [&str; 3] = ["hello", "app.register", "device.pair"];
 /// Refused while draining, as `app.register` is.
 const NEW_WORK: [&str; 3] = ["process.start", "task.run", "extension.start"];
-const ALL: [Grant; 5] = [
-    Grant::Run,
-    Grant::Folder,
-    Grant::Process,
-    Grant::Extension,
-    Grant::Remote,
-];
 
 /// Connections from the network waiting for their `hello`, and the largest message of one.
 const STRANGERS_MAX: usize = 32;
