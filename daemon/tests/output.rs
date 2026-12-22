@@ -125,3 +125,50 @@ fn who_does_not_read_is_dropped_and_the_other_goes_on() {
     let s = other.call("daemon.status", json!({})).unwrap();
     assert_eq!(s["connections"], 1);
 }
+
+const EVENTS: usize = 600; // 64 KB each: many times what may wait for a connection here
+
+/// Not a test: what the installed extension runs.
+#[test]
+fn events() {
+    let Ok(url) = std::env::var("DAEPILOT_URL") else {
+        return;
+    };
+    let port = url.split(&[':', '/'][..]).nth(4).unwrap().parse().unwrap();
+    let mut c = Client::to(port, "").unwrap();
+    let token = std::env::var("DAEPILOT_TOKEN").unwrap();
+    let hello = json!({ "protocol": 1, "extension": "x", "token": token });
+    c.call("hello", hello).unwrap();
+    let fill = "x".repeat(64 * 1024);
+    for i in 0..EVENTS {
+        let params = json!({ "event": "e", "params": { "i": i, "fill": fill } });
+        c.call("extension.emit", params).unwrap();
+    }
+    // until the daemon ends it
+    std::thread::sleep(Duration::from_secs(60));
+}
+
+#[test]
+fn an_extension_that_emits_fast_loses_nothing() {
+    let (daemon, home) = start();
+    let mut c = home.app("one", json!(["extension"]));
+    let dir = home.0.join("source");
+    std::fs::create_dir_all(&dir).unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let m = json!({ "name": "x", "version": "1", "command": [exe, "--exact", "events", "--nocapture"] });
+    std::fs::write(dir.join("daepilot.json"), m.to_string()).unwrap();
+    c.call("extension.install", json!({ "path": dir })).unwrap();
+    c.call("extension.start", json!({ "name": "x" })).unwrap();
+    // busy with something else, for less than the daemon gives it
+    std::thread::sleep(Duration::from_millis(1500));
+    let mut next = 0;
+    while next < EVENTS {
+        let e = c.event();
+        if e["method"] == "extension.event" {
+            assert_eq!(e["params"]["params"]["i"], next);
+            next += 1;
+        }
+    }
+    // the extension runs in the home, which can't go before it
+    drop(daemon);
+}

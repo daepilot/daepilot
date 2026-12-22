@@ -51,7 +51,7 @@ Only these are answered on a new connection. The rest get `unauthorized`. A conn
 | `app.register` | `{daemonToken, app, name, grants}` | `{token, grants}` |
 | `device.pair` | `{code, name}` | `{device, token, app, grants}` |
 
-- `daemon.prove` shows that this is the daemon that wrote `daemon.token`. `nonce`: 32 random bytes, new for every connection. `proof`: HMAC-SHA256 with the text of `daemon.token` as the key over the text `daepilot-daemon-v1:` followed by `nonce` as it was sent. Both are base64url without padding. Answered once per connection, and not over the network; another length is `invalid`.
+- `daemon.prove` shows that this is the daemon that wrote `daemon.token`. `nonce`: 32 random bytes, new for every connection. `proof`: HMAC-SHA256 with the text of `daemon.token` as the key over the text `daepilot-daemon-v1:<port>:<nonce>`, with the port the daemon listens on and `nonce` as it was sent. Both are base64url without padding. Answered once per connection, and not over the network; another length is `invalid`.
 - `app` is the app's id: 1 to 64 of `a-z 0-9 . _ -`, with a letter or digit first and last, and no device name of Windows (`con`, `com1`). `name` is what the user sees, at most 60 characters, without `“` and `”`, and not `daepilot`.
 - `app.register` asks the person at the computer in a system dialog, outside the app, naming the app, its executable and what it asks for, and the app it takes the place of when the id was registered with another name or executable. No: `consent_denied`. Registering again asks again and replaces the token. That, and removing the app, closes the connections of the app and its devices; its running extensions start again with the grants it has now.
 - The daemon asks the OS which executable is at the other end of a local connection and keeps it with the app. A later `hello` from another executable is `unauthorized`: the client registers again. When the OS can't tell, `hello` is refused.
@@ -186,7 +186,7 @@ A program of its own that the daemon keeps running, so it works while the app is
 - One that ends by itself is started again after 1, 2, 4… up to 60 s. After 5 ends within 5 minutes it is `failed`.
 - One whose last connection is gone has 30 s to say `hello` again.
 - The daemon asks it `extension.invoke {app, method, params}`; it answers within 60 s. When it has no connection, `extension.call` is `unsupported`.
-- It sends `extension.emit {event, params}`; the owning app gets `extension.event {name, event, params}`.
+- It sends `extension.emit {event, params}`; the owning app gets `extension.event {name, event, params}`. An extension that emits faster than the app reads waits for its answers.
 
 ## Devices: `remote`
 

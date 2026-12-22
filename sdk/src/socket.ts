@@ -114,7 +114,7 @@ export class Socket {
   async #prove(key: string): Promise<void> {
     const nonce = randomBytes(32).toString("base64url");
     const { proof } = await this.request("daemon.prove", { nonce });
-    const right = createHmac("sha256", key).update(`daepilot-daemon-v1:${nonce}`).digest();
+    const right = createHmac("sha256", key).update(`daepilot-daemon-v1:${new URL(this.#ws.url).port}:${nonce}`).digest();
     const given = Buffer.from(String(proof), "base64url");
     if (given.length !== right.length || !timingSafeEqual(given, right)) throw new Error("not the daemon");
   }

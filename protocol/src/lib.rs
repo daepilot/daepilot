@@ -1,6 +1,9 @@
 //! The messages between an app and the daemon. `docs/protocol.md` says what each one means; the TypeScript SDK mirrors
 //! these types by hand.
 
+mod proof;
+pub use proof::{proof, same};
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;

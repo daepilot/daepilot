@@ -6,7 +6,7 @@ use crate::ws;
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use daepilot_protocol::{
     Approval, ApprovalAsk, Choice, ErrorKind, Failure, Grant, PROTOCOL, Process, ProcessStart,
-    Terminal,
+    Terminal, proof,
 };
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde_json::{Value, json};
@@ -256,6 +256,13 @@ impl Shared {
 
     fn before_hello(&self, peer: &Peer, method: &str, p: &Value, home: &Path) -> Answer {
         match method {
+            "daemon.prove" => {
+                let port = peer.stream.local_addr().map_err(Failure::internal)?.port();
+                let nonce = p["nonce"].as_str().unwrap_or("");
+                let proof =
+                    proof(&self.daemon_token, port, nonce).ok_or_else(|| no(ErrorKind::Invalid))?;
+                Ok(json!({ "proof": proof }))
+            }
             "hello" => {
                 let app = p["app"].as_str().unwrap_or("").to_string();
                 let tokens = self.tokens.lock().unwrap();

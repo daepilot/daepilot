@@ -4,7 +4,7 @@ use daepilot_client::protocol::{ApprovalAsk, Choice, ErrorKind, ProcessStart, Te
 use daepilot_client::testing::{TestDaemon, refused, wait};
 use daepilot_client::{Client, Error, Exit, From, Link, OnExit, OnOutput, Options, Output};
 use serde_json::{Value, json};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -576,30 +576,79 @@ fn a_callback_that_asks_for_an_answer_fails_instead_of_hanging() {
     c.close();
 }
 
-/// A program that isn't the daemon but wrote `daemon.json`: with a check, it hears nothing, not even a hello.
+/// After a crash `daemon.json` stays, and another program may have the port: it hears neither token nor name.
 #[test]
-fn a_program_the_check_refuses_is_told_nothing() {
-    let home = std::env::temp_dir().join(format!("daepilot-check-{}", std::process::id()));
+fn whoever_took_the_port_of_a_daemon_that_crashed_is_told_nothing() {
+    let home = std::env::temp_dir().join(format!("daepilot-false-{}", std::process::id()));
     std::fs::create_dir_all(home.join("clients")).unwrap();
     std::fs::write(home.join("clients/app.token"), "secret").unwrap();
+    std::fs::write(home.join("daemon.token"), "secret").unwrap();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let info = json!({ "pid": 1, "port": port, "version": "9", "protocol": 1, "startedAt": 0 });
     std::fs::write(home.join("daemon.json"), info.to_string()).unwrap();
     let heard = std::thread::spawn(move || {
-        let mut got = vec![];
-        let _ = listener.accept().unwrap().0.read_to_end(&mut got);
-        got
+        let mut s = listener.accept().unwrap().0;
+        let mut got = [0; 4096];
+        let mut n = 0;
+        while !got[..n].ends_with(b"\r\n\r\n") {
+            n += s.read(&mut got[n..]).unwrap();
+        }
+        let hi = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
+        s.write_all(hi).unwrap();
+        // a frame of its own, masked
+        let frame = |s: &mut std::net::TcpStream| {
+            let mut head = [0; 2];
+            s.read_exact(&mut head).ok()?;
+            let mut len = [0; 2];
+            if head[1] & 127 == 126 {
+                s.read_exact(&mut len).ok()?;
+            } else {
+                len[1] = head[1] & 127;
+            }
+            let mut mask = [0; 4];
+            s.read_exact(&mut mask).ok()?;
+            let mut data = vec![0; u16::from_be_bytes(len) as usize];
+            s.read_exact(&mut data).ok()?;
+            data.iter_mut()
+                .zip(mask.iter().cycle())
+                .for_each(|(d, m)| *d ^= m);
+            serde_json::from_slice::<Value>(&data).ok()
+        };
+        let asked = frame(&mut s).unwrap();
+        let answer = json!({ "jsonrpc": "2.0", "id": asked["id"], "result": { "proof": "x" } });
+        let answer = answer.to_string();
+        s.write_all(&[0x81, answer.len() as u8]).unwrap();
+        s.write_all(answer.as_bytes()).unwrap();
+        (asked, frame(&mut s))
     });
     let options = Options {
         home: home.clone(),
         start: false,
-        check: Some(Arc::new(|_| Err("not the daemon".into()))),
         ..Options::new("app", "App", "1", &[])
     };
     let c = Client::new(options, |_, _| {});
-    assert_eq!(c.wait(SOON), Err(Error::Untrusted("not the daemon".into())));
+    assert!(matches!(c.wait(SOON), Err(Error::NoDaemon(_))));
     c.close();
-    assert_eq!(heard.join().unwrap(), b"");
+    let (asked, more) = heard.join().unwrap();
+    assert_eq!(asked["method"], "daemon.prove");
+    assert_eq!(more, None);
     std::fs::remove_dir_all(home).unwrap();
+}
+
+/// The daemon, but not a program the app takes for it: no hello, and the user isn't asked.
+#[test]
+fn a_daemon_the_check_refuses_is_not_used() {
+    let d = TestDaemon::start("check");
+    let options = Options {
+        check: Some(Arc::new(|_| Err("another program".into()))),
+        ..d.options("app")
+    };
+    let c = Client::new(options, |_, _| {});
+    assert_eq!(
+        c.wait(SOON),
+        Err(Error::Untrusted("another program".into()))
+    );
+    c.close();
+    assert_eq!(d.asked(), 0);
 }

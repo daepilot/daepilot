@@ -348,7 +348,7 @@ fn a_daemon_proves_itself_once_per_connection() {
     let short = json!({ "nonce": &nonce[2..] });
     assert_eq!(c.call("daemon.prove", short), kind("invalid"));
     let ask = json!({ "nonce": nonce });
-    let proof = daepilot::safe::proof(&d.home.token(), &nonce);
+    let proof = daepilot::safe::proof(&d.home.token(), d.home.port(), &nonce);
     assert_eq!(
         c.call("daemon.prove", ask.clone()),
         Ok(json!({ "proof": proof }))

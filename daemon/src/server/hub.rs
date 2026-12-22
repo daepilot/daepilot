@@ -403,6 +403,14 @@ impl Outbox for Hub {
         })
     }
 
+    fn waiting_app(&self, app: &str, needs: Option<Grant>) -> usize {
+        let to = self.of(app).into_iter();
+        to.filter(|c| needs.is_none_or(|g| c.caller().is_some_and(|w| w.can(g))))
+            .map(|c| self.waiting(c.id))
+            .max()
+            .unwrap_or(0)
+    }
+
     fn to_app(&self, app: &str, needs: Option<Grant>, event: &str, params: Value) -> usize {
         let mut to = self.of(app);
         to.retain(|c| needs.is_none_or(|g| c.caller().is_some_and(|w| w.can(g))));

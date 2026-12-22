@@ -299,7 +299,7 @@ struct Prove {
 
 fn prove(server: &Server, conn: &Conn, params: Value) -> Answer {
     let p: Prove = read(params)?;
-    let proof = safe::proof(&server.token, &p.nonce)
+    let proof = safe::proof(&server.token, server.info.port, &p.nonce)
         .ok_or_else(|| Failure::invalid("nonce: not 32 bytes as base64url"))?;
     if conn.proved.swap(true, Ordering::SeqCst) {
         return Err(Failure::invalid("proved already"));

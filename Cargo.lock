@@ -168,8 +168,10 @@ dependencies = [
 name = "daepilot-protocol"
 version = "0.0.0"
 dependencies = [
+ "base64",
  "serde",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]

@@ -45,7 +45,7 @@ impl Link {
         let nonce = safe::token();
         let answer = link.call("daemon.prove", json!({ "nonce": nonce }));
         let answer = answer.map_err(|_| NOT_RUNNING)?;
-        let proof = safe::proof(&token, &nonce).unwrap_or_default();
+        let proof = safe::proof(&token, info.port, &nonce).unwrap_or_default();
         if !safe::same(answer["proof"].as_str().unwrap_or(""), &proof) {
             return Err(NOT_RUNNING.into());
         }

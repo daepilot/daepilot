@@ -30,6 +30,10 @@ const LIMIT: folder::Limit = folder::Limit {
     files: 50_000,
 };
 const ANSWER: Duration = Duration::from_secs(60);
+/// An extension that emits faster than its app reads is held up while this much is on its way to the app, but not for
+/// longer than that: an app that doesn't read at all is dropped by the server.
+const ON_ITS_WAY: usize = 4 * 1024 * 1024;
+const HELD_UP: Duration = Duration::from_secs(10);
 /// This many ends within `Times::window`: it is failed.
 const ENDS: usize = 5;
 /// The end of what it wrote to stderr, kept to say why it ended.
@@ -673,16 +677,23 @@ impl Module for Extensions {
                 ));
             };
             let p: Emit = serde_json::from_value(params).map_err(Failure::invalid)?;
-            let owner = {
-                let st = self.lock();
-                let ext = st.all.get(name).filter(|e| e.conns.contains(&who.conn));
-                ext.map(|e| e.record.app.clone()).ok_or_else(not_found)?
+            let out = &self.ctx.out;
+            let needs = Some(Grant::Extension);
+            let until = Instant::now() + HELD_UP;
+            let owner = loop {
+                let owner = {
+                    let st = self.lock();
+                    let ext = st.all.get(name).filter(|e| e.conns.contains(&who.conn));
+                    ext.map(|e| e.record.app.clone()).ok_or_else(not_found)?
+                };
+                if out.waiting_app(&owner, needs) < ON_ITS_WAY || Instant::now() > until {
+                    break owner;
+                }
+                std::thread::sleep(Duration::from_millis(5));
             };
             // not to the app's devices: they never hold `extension`
             let event = json!({ "name": name, "event": p.event, "params": p.params });
-            self.ctx
-                .out
-                .to_app(&owner, Some(Grant::Extension), "extension.event", event);
+            out.to_app(&owner, needs, "extension.event", event);
             return Ok(json!({}));
         }
         if !matches!(who.kind, Kind::App | Kind::Cli) {

@@ -2,8 +2,11 @@
 
 use crate::home::{self, DaemonInfo};
 use crate::{Error, Exit, Link, OnExit, OnOutput, Options, Output, ws};
-use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
-use daepilot_protocol::{ErrorKind, Failure, Grant, PROTOCOL, Process};
+use base64::{
+    Engine as _,
+    engine::general_purpose::{STANDARD as B64, URL_SAFE_NO_PAD},
+};
+use daepilot_protocol::{ErrorKind, Failure, Grant, PROTOCOL, Process, proof, same};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{BufReader, Write};
@@ -17,6 +20,8 @@ use std::time::{Duration, Instant};
 /// The daemon pings every 30 s: this long without a word and the connection is dead.
 const SILENCE: Duration = Duration::from_secs(90);
 const HELLO_MAX: Duration = Duration::from_secs(10);
+/// How long the daemon may take to show that it is the daemon.
+const PROOF_MAX: Duration = Duration::from_secs(5);
 const WRITE_MAX: Duration = Duration::from_secs(10);
 const START_WAIT: Duration = Duration::from_secs(60);
 /// Registering closes the connections of the app's other copies a moment before the new token is written.
@@ -147,6 +152,28 @@ impl Early {
                 _ => {}
             }
         }
+    }
+}
+
+impl Early {
+    /// Whether the other end is the daemon that wrote `token`. After a crash `daemon.json` stays, and anybody may have
+    /// taken the port since. Nothing else it says counts before that.
+    fn proves(&mut self, token: &str, port: u16) -> bool {
+        let nonce: Vec<u8> = (0..4).flat_map(|_| ws::random().to_le_bytes()).collect();
+        let nonce = URL_SAFE_NO_PAD.encode(nonce);
+        let ask = json!({ "jsonrpc": "2.0", "id": 0, "method": "daemon.prove", "params": { "nonce": nonce } });
+        let mask = Some((ws::random() as u32).to_le_bytes());
+        let frame = ws::frame(ws::TEXT, ask.to_string().as_bytes(), mask);
+        let timeout = self.reader.get_ref().set_read_timeout(Some(PROOF_MAX));
+        if timeout.is_err() || self.stream.write_all(&frame).is_err() {
+            return false;
+        }
+        let Ok((ws::TEXT, data)) = ws::read(&mut self.reader, &mut self.kept) else {
+            return false;
+        };
+        let v: Value = serde_json::from_slice(&data).unwrap_or_default();
+        let given = v["result"]["proof"].as_str().unwrap_or("");
+        proof(token, port, &nonce).is_some_and(|right| same(given, &right))
     }
 }
 
@@ -440,44 +467,57 @@ impl Inner {
     /// A WebSocket to the daemon, started if none answers.
     fn reach(&self) -> Result<(Early, DaemonInfo), Error> {
         let o = &self.options;
-        let knock = || {
-            let info = home::info(&o.home)?;
-            let at = SocketAddr::from(([127, 0, 0, 1], info.port));
-            TcpStream::connect_timeout(&at, Duration::from_secs(2))
-                .ok()
-                .map(|s| (s, info))
-        };
-        let (mut stream, daemon) = match knock() {
+        let (early, daemon) = match self.knock()? {
             Some(found) => found,
             None if !o.start => return Err(Error::NoDaemon("no daepilot daemon runs".into())),
             None => {
                 home::start(&o.home)?;
-                knock()
+                self.knock()?
                     .ok_or_else(|| Error::Offline("the daemon started but doesn't answer".into()))?
             }
         };
         if let Some(check) = &o.check {
-            check(&stream).map_err(Error::Untrusted)?;
+            check(&early.stream).map_err(Error::Untrusted)?;
         }
+        Ok((early, daemon))
+    }
+
+    /// A WebSocket to the daemon the files in `home` tell of. None: it isn't there, whoever else may be.
+    fn knock(&self) -> Result<Option<(Early, DaemonInfo)>, Error> {
+        let home = &self.options.home;
+        // written in this order
+        let token = home::read_token(&home.join("daemon.token"));
+        let (Some(token), Some(info)) = (token, home::info(home)) else {
+            return Ok(None);
+        };
+        let at = SocketAddr::from(([127, 0, 0, 1], info.port));
+        let Ok(mut stream) = TcpStream::connect_timeout(&at, Duration::from_secs(2)) else {
+            return Ok(None);
+        };
         let offline = |e: std::io::Error| Error::Offline(e.to_string());
         *lock(&self.making) = Some(stream.try_clone().map_err(offline)?);
-        {
-            let s = lock(&self.state);
-            if s.closed || s.away {
-                return Err(Error::Offline("closed".into()));
-            }
-        }
+        self.wanted()?;
         stream.set_nodelay(true).map_err(offline)?;
         stream.set_write_timeout(Some(WRITE_MAX)).map_err(offline)?;
-        let reader = ws::handshake(&mut stream, daemon.port).map_err(offline)?;
-        Ok((
-            Early {
+        let early = ws::handshake(&mut stream, info.port)
+            .map(|reader| Early {
                 stream,
                 reader,
                 kept: vec![],
-            },
-            daemon,
-        ))
+            })
+            .ok()
+            .and_then(|mut e| e.proves(&token, info.port).then_some(e));
+        // hung up by `close` meanwhile: no reason to start a daemon
+        self.wanted()?;
+        Ok(early.map(|e| (e, info)))
+    }
+
+    fn wanted(&self) -> Result<(), Error> {
+        let s = lock(&self.state);
+        if s.closed || s.away {
+            return Err(Error::Offline("closed".into()));
+        }
+        Ok(())
     }
 
     // ---- while it's open ----

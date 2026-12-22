@@ -249,7 +249,7 @@ export class FakeDaemon {
     if (method === "daemon.prove") {
       if (conn.proved || Buffer.from(params.nonce, "base64url").length !== 32) throw new Refusal("invalid");
       conn.proved = true;
-      return { proof: createHmac("sha256", "daemon-token").update(`daepilot-daemon-v1:${params.nonce}`).digest("base64url") };
+      return { proof: createHmac("sha256", "daemon-token").update(`daepilot-daemon-v1:${new URL(this.url).port}:${params.nonce}`).digest("base64url") };
     }
     if (method === "app.register") return this.#register(conn, params);
     if (method === "hello") return this.#hello(conn, params);
