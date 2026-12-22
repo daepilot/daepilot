@@ -14,7 +14,7 @@ use portable_pty::{MasterPty, PtySize};
 use serde_json::json;
 use std::collections::VecDeque;
 use std::io::Read;
-use std::sync::mpsc::{Sender, channel};
+use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -26,10 +26,15 @@ pub const KEEP_PIPE: usize = 8 * 1024 * 1024;
 const WINDOW: Duration = Duration::from_millis(16);
 pub const PIECE: usize = 64 * 1024;
 /// A stream isn't read further while an attached connection has more than this still to be sent: what it is due is
-/// never cut off. Far below what is kept. Sending never blocks, so this is short.
+/// never cut off. Far below what is kept.
 const LAG: u64 = 256 * 1024;
+/// A connection gets nothing more while this much is on its way to it: one that reads slower than the process writes
+/// slows the process down. One that doesn't read at all is dropped by the server.
+const ON_ITS_WAY: usize = 4 * 1024 * 1024;
 /// How long the last output may take once the process has ended: something it started may hold its output open.
 const DRAIN: Duration = Duration::from_secs(2);
+/// More than a pipe or a terminal holds of what a process wrote before it ended.
+const LAST: u64 = 1024 * 1024;
 
 /// How long things last once nobody needs them.
 #[derive(Clone, Copy)]
@@ -126,13 +131,20 @@ impl State {
             .unwrap_or(0)
     }
 
-    fn unsent(&self) -> bool {
-        (0..self.streams.len()).any(|s| self.lag(s) > 0)
+    /// Whether a stream isn't read further because a connection has too much of it still to get.
+    fn held_back(&self) -> bool {
+        (0..self.streams.len()).any(|s| self.lag(s) > LAG)
     }
 
-    /// The next event, and who gets it: what lies before `until`, or a full piece. Its place moves on.
-    fn next(&mut self, until: &[u64]) -> Option<(u64, Event)> {
-        for a in self.attached.iter_mut().filter(|a| a.live) {
+    fn unsent(&self) -> bool {
+        let exit = self.ended.is_some() && self.attached.iter().any(|a| a.live && !a.told_exit);
+        exit || (0..self.streams.len()).any(|s| self.lag(s) > 0)
+    }
+
+    /// The next event, and who gets it: what lies before `until`, or a full piece. Its place moves on. Connections
+    /// that have no `room` are passed over.
+    fn next(&mut self, until: &[u64], room: impl Fn(u64) -> bool) -> Option<(u64, Event)> {
+        for a in self.attached.iter_mut().filter(|a| a.live && room(a.conn)) {
             for (stream, s) in self.streams.iter().enumerate() {
                 let at = a.next[stream].max(s.start);
                 let unsent = (s.end() - at) as usize;
@@ -328,7 +340,20 @@ impl Proc {
             // ConPTY keeps the output open after the process: closing it brings the last of it, then the end
             p.sizes.lock().unwrap().take();
             // the senders are only ever dropped, by the readers at the end of their streams
-            let _ = drained.recv_timeout(DRAIN);
+            let written = |st: &State| st.ends().iter().sum::<u64>();
+            let (before, mut held) = {
+                let st = p.feed.lock();
+                (written(&st), st.held_back())
+            };
+            while let Err(RecvTimeoutError::Timeout) = drained.recv_timeout(DRAIN) {
+                let st = p.feed.lock();
+                // held back by a connection without room. Not forever: what still writes may be something it started
+                let still = st.held_back();
+                if !(held || still) || written(&st) - before > LAST {
+                    break;
+                }
+                held = still;
+            }
             p.input.close();
             p.feed.lock().ended = Some((Instant::now(), code));
             p.feed.changed.notify_all();
@@ -349,7 +374,8 @@ impl Proc {
             if due <= now && st.unsent() {
                 (until, last) = (st.ends(), Some(now));
             }
-            if let Some((conn, event)) = st.next(&until) {
+            // without room for what is unsent it is tried again after `WINDOW`
+            if let Some((conn, event)) = st.next(&until, |c| out.waiting(c) < ON_ITS_WAY) {
                 st.sending = Some(conn);
                 drop(st);
                 let there = self.send(out, conn, event);
@@ -361,7 +387,7 @@ impl Proc {
                 self.feed.changed.notify_all();
                 continue;
             }
-            if st.forgotten {
+            if st.forgotten && !st.unsent() {
                 return false;
             }
             let end = match (st.ended, st.alone) {
@@ -486,6 +512,15 @@ impl Proc {
 
     pub fn running(&self) -> bool {
         self.feed.lock().ended.is_none()
+    }
+
+    /// Since when it has ended, and roughly the bytes it holds: its output, its words, its thread.
+    pub fn ended(&self) -> Option<(Instant, usize)> {
+        let st = self.feed.lock();
+        let (at, _) = st.ended?;
+        let output: usize = st.streams.iter().map(|s| s.data.len()).sum();
+        let words: usize = self.command.iter().map(String::len).sum();
+        Some((at, output + words + self.name.len() + 64 * 1024))
     }
 
     /// Kills whatever is left of its tree, without waiting for it.

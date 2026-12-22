@@ -25,7 +25,8 @@ pub fn start(home: &Path) -> Result<Info, String> {
     }
     safe::create_dir(home).map_err(|e| format!("{}: {e}", home.display()))?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let mut child = Child::start(&exe, home).map_err(|e| format!("can't start the daemon: {e}"))?;
+    let launch = || Child::start(&exe, home).map_err(|e| format!("can't start the daemon: {e}"));
+    let mut child = launch()?;
     let see = || format!("see {}", files::log_file(home).display());
     let until = Instant::now() + Duration::from_secs(20);
     while Instant::now() < until {
@@ -37,6 +38,10 @@ pub fn start(home: &Path) -> Result<Info, String> {
             return Ok(info);
         }
         match child.ended() {
+            // the one that ran was about to end, and took longer than ours waits
+            Some(code) if code == ALREADY_RUNNING as i64 && !files::lock_held(home) => {
+                child = launch()?;
+            }
             Some(code) if code != ALREADY_RUNNING as i64 => {
                 return Err(format!("the daemon ended with code {code}, {}", see()));
             }

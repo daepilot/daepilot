@@ -1,6 +1,7 @@
 //! The command's connection to the running daemon.
 
 use super::NOT_RUNNING;
+use crate::safe;
 use crate::server::{VERSION, files, ws};
 use daepilot_protocol::PROTOCOL;
 use serde_json::{Value, json};
@@ -21,8 +22,13 @@ impl Link {
     /// Connects to the daemon of this home and says who it is.
     pub fn open(home: &Path) -> Result<Link, String> {
         let none = |_| NOT_RUNNING.to_string();
-        let info = files::read_info(home).ok_or(NOT_RUNNING)?;
+        // after a crash daemon.json stays, and somebody else may have taken its port since
+        if !files::lock_held(home) {
+            return Err(NOT_RUNNING.into());
+        }
+        // written in this order
         let token = files::read_token(home).ok_or(NOT_RUNNING)?;
+        let info = files::read_info(home).ok_or(NOT_RUNNING)?;
         let to = SocketAddr::from((Ipv4Addr::LOCALHOST, info.port));
         let socket = TcpStream::connect_timeout(&to, Duration::from_secs(2)).map_err(none)?;
         let rest = ws::connect(&socket, MAX, "").map_err(none)?;
@@ -36,6 +42,13 @@ impl Link {
             from: ws::Reader::new(BufReader::new(from), ws::MESSAGE_MAX, false),
             next: 0,
         };
+        let nonce = safe::token();
+        let answer = link.call("daemon.prove", json!({ "nonce": nonce }));
+        let answer = answer.map_err(|_| NOT_RUNNING)?;
+        let proof = safe::proof(&token, &nonce).unwrap_or_default();
+        if !safe::same(answer["proof"].as_str().unwrap_or(""), &proof) {
+            return Err(NOT_RUNNING.into());
+        }
         let client = json!({ "name": "daepilot", "version": VERSION });
         link.call(
             "hello",

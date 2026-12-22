@@ -107,8 +107,8 @@ pub(crate) struct Server {
     draining: AtomicBool,
     /// new work being handed over right now
     starting: AtomicUsize,
-    /// connections from the network that haven't said `hello`
-    strangers: AtomicUsize,
+    /// connections that haven't said `hello`: from this computer, from the network
+    strangers: [AtomicUsize; 2],
     /// `daemon.stop` was called: stops once it's answered
     stop_asked: AtomicBool,
     stop: Mutex<bool>,
@@ -282,7 +282,7 @@ pub fn serve(home: &Path, options: Options) -> Result<Daemon, Refused> {
             limits: options.limits,
             draining: AtomicBool::new(false),
             starting: AtomicUsize::new(0),
-            strangers: AtomicUsize::new(0),
+            strangers: Default::default(),
             stop_asked: AtomicBool::new(false),
             stop: Mutex::new(false),
             stopped: Condvar::new(),

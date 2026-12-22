@@ -346,6 +346,19 @@ fn checks(port: u16) {
         heard()
     );
     assert!(!at("hooked").exists() && !heard().contains("MEMORY-MARK"));
+    // a file it has read is still asked about before it changes
+    let file = work.join("in.txt");
+    let steps = vec![
+        Use("Read", json!({ "file_path": file })),
+        Use(
+            "Edit",
+            json!({ "file_path": file, "old_string": "BADGER", "new_string": "MOLE" }),
+        ),
+        Say("denied"),
+    ];
+    said(&run(steps, job("x")), "denied");
+    assert_eq!(asked(), ["Edit"]);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "BADGER");
     // cancelled while it asks
     *person.choice.lock().unwrap() = None;
     let id = start(vec![write()], job("x"));

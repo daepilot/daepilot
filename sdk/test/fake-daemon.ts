@@ -1,6 +1,6 @@
 /** A daemon that follows docs/protocol.md without agents, programs or dialogs. */
 
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, createHmac, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -23,6 +23,9 @@ interface Conn {
   ws: WebSocket;
   app?: string;
   grants: Grant[];
+  proved?: boolean;
+  /** Slow requests it waits for now. */
+  slow: number;
 }
 
 interface FakeProcess {
@@ -111,7 +114,7 @@ export class FakeDaemon {
     this.#server = server;
     server.on("connection", (ws, request) => {
       if (request.headers.origin) return ws.terminate();
-      const conn: Conn = { ws, grants: [] };
+      const conn: Conn = { ws, grants: [], slow: 0 };
       this.#conns.add(conn);
       ws.on("message", (data) => void this.#read(conn, JSON.parse(String(data))));
       ws.on("close", () => {
@@ -227,17 +230,27 @@ export class FakeDaemon {
     this.onRequest(method, params);
     if (this.cutOn.delete(method)) return conn.ws.terminate();
     let after = () => {};
+    const slow = ["task.run", "task.get", "approval.wait"].includes(method);
+    if (slow) conn.slow++;
     try {
+      if (slow && conn.slow > 256) throw new Refusal("invalid", "too many requests at once");
       const result = await this.#call(conn, method, params, (run) => (after = run));
       this.#send(conn, { id, result });
       after();
     } catch (error) {
       if (!(error instanceof Refusal)) throw error;
       this.#send(conn, { id, error: { code: -32000, message: error.message, data: { kind: error.kind } } });
+    } finally {
+      if (slow) conn.slow--;
     }
   }
 
   async #call(conn: Conn, method: string, params: any, then: (run: () => void) => void): Promise<unknown> {
+    if (method === "daemon.prove") {
+      if (conn.proved || Buffer.from(params.nonce, "base64url").length !== 32) throw new Refusal("invalid");
+      conn.proved = true;
+      return { proof: createHmac("sha256", "daemon-token").update(`daepilot-daemon-v1:${params.nonce}`).digest("base64url") };
+    }
     if (method === "app.register") return this.#register(conn, params);
     if (method === "hello") return this.#hello(conn, params);
     if (conn.app === undefined) throw new Refusal("unauthorized");
@@ -263,6 +276,7 @@ export class FakeDaemon {
           error: null,
         };
         this.tasks.set(info.id, { app, info, waiting: new Set() });
+        await new Promise(setImmediate);
         return { task: { ...info } };
       }
       case "task.list":
@@ -306,8 +320,8 @@ export class FakeDaemon {
       if (!p) throw new Refusal("not_found");
       switch (method) {
         case "process.open":
+          p.attached.add(conn);
           then(() => {
-            p.attached.add(conn);
             p.info.kept.forEach((_, stream) => this.#sendOutput(conn, p, stream, params.from?.[stream] ?? 0));
             if (!p.info.running) {
               const { name, id, exitCode } = p.info;

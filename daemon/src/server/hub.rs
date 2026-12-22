@@ -22,16 +22,20 @@ type Answer = Result<Value, Failure>;
 const SLOW_MAX: usize = 256;
 /// What a queued frame costs besides its bytes.
 const FRAME_COST: usize = 64;
+/// Bytes that may wait for a connection before its `hello`.
+const STRANGER_QUEUE: usize = 1024 * 1024;
 
 #[derive(Default)]
 struct Out {
     frames: VecDeque<Frame>,
-    /// waiting, `held` included
+    /// waiting, `held` and the frame being written included
     bytes: usize,
     /// While a request is worked on in order, everything else waits here, to go out after its answer.
     held: Option<Vec<Frame>>,
     /// Some: nothing more is taken; what waits is written, then this code
     closing: Option<u16>,
+    /// and only until then: it may read too slowly on purpose
+    until: Option<Instant>,
 }
 
 pub struct Conn {
@@ -43,8 +47,12 @@ pub struct Conn {
     out: Mutex<Out>,
     wake: Condvar,
     queue_max: usize,
+    /// for what waits once it ends
+    write: Duration,
     /// requests of the daemon waiting for this connection's answer
     asked: Mutex<HashMap<u64, Sender<Answer>>>,
+    /// `daemon.prove` was answered
+    pub proved: AtomicBool,
     /// a register of it waits for the person at the computer
     pub asking: AtomicBool,
     /// calls on threads of their own: the module of each
@@ -95,7 +103,8 @@ impl Conn {
             return false;
         }
         o.bytes += f.len() + FRAME_COST;
-        if o.bytes > self.queue_max {
+        let stranger = self.caller.get().is_none();
+        if o.bytes > self.queue_max || (stranger && o.bytes > STRANGER_QUEUE) {
             // it doesn't read
             self.cut(o);
             return false;
@@ -124,6 +133,7 @@ impl Conn {
         let mut o = lock(&self.out);
         if o.closing.is_none() {
             o.closing = Some(code);
+            o.until = Some(Instant::now() + self.write);
             let held = o.held.take().unwrap_or_default();
             o.frames.extend(held);
             self.wake.notify_one();
@@ -176,11 +186,15 @@ impl Conn {
                 let _ = self.socket.shutdown(Shutdown::Both);
                 return;
             };
-            o.bytes = o.bytes.saturating_sub(f.len() + FRAME_COST);
+            let late = o.until.is_some_and(|u| Instant::now() > u);
+            // not held while it's sent
             drop(o);
-            if (&self.socket).write_all(&f).is_err() {
-                return self.cut(&mut lock(&self.out));
+            let sent = !late && (&self.socket).write_all(&f).is_ok();
+            let mut o = lock(&self.out);
+            if !sent {
+                return self.cut(&mut o);
             }
+            o.bytes = o.bytes.saturating_sub(f.len() + FRAME_COST);
         }
     }
 
@@ -278,7 +292,9 @@ impl Hub {
             out: Mutex::default(),
             wake: Condvar::new(),
             queue_max: self.limits.queue,
+            write: self.limits.write,
             asked: Mutex::default(),
+            proved: AtomicBool::new(false),
             asking: AtomicBool::new(false),
             slow: Mutex::default(),
             slow_done: Condvar::new(),
@@ -380,6 +396,13 @@ impl Outbox for Hub {
         self.event(event, &params).is_some_and(|f| c.push(f))
     }
 
+    fn waiting(&self, conn: u64) -> usize {
+        self.get(conn).map_or(0, |c| {
+            let o = lock(&c.out);
+            if o.closing.is_some() { 0 } else { o.bytes }
+        })
+    }
+
     fn to_app(&self, app: &str, needs: Option<Grant>, event: &str, params: Value) -> usize {
         let mut to = self.of(app);
         to.retain(|c| needs.is_none_or(|g| c.caller().is_some_and(|w| w.can(g))));
@@ -430,6 +453,10 @@ impl Outbox for Hub {
         if let Some(c) = self.get(conn) {
             c.close(1000);
         }
+    }
+
+    fn is_open(&self, conn: u64) -> bool {
+        self.get(conn).is_some_and(|c| c.open())
     }
 
     fn connections(&self, app: &str) -> usize {

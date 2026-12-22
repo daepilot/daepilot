@@ -143,6 +143,26 @@ test("opening a later part doesn't take from who is behind", async () => {
   await waitFor(() => behind.bytes.length === 11);
 });
 
+test("one view opens a process while another lets go of it", async () => {
+  const before = await shell();
+  const opening = daepilot.process.open("shell");
+  await before.detach();
+  const got = collect(await opening);
+  daemon.output("shell", "still here");
+  await waitFor(() => got.bytes.toString() === "still here");
+  assert.equal(daemon.process("shell").attached.size, 1);
+});
+
+test("an offset from an earlier, longer process of the name", async () => {
+  await shell();
+  daemon.output("shell", "short");
+  const p = await daepilot.process.open("shell", { from: [1000] });
+  let text = "";
+  p.onText((piece) => (text += piece));
+  daemon.output("shell", " and new");
+  await waitFor(() => text === " and new");
+});
+
 test("the app restarts and opens its process", async () => {
   await shell();
   daemon.output("shell", "before");

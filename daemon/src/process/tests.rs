@@ -4,13 +4,16 @@ use super::*;
 use crate::module::{Consent, Kind, Outbox, Question};
 use std::io::{Read as _, Write as _};
 use std::sync::Condvar;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 const CHILD: &str = "DAEPILOT_TEST_CHILD";
 /// a variable the daemon has
 const OWN: &str = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
 const LINES: usize = 1_200_000; // 9 bytes each: more than a pipe keeps
+
+/// a little more than is read while a connection has no room: the last of it stays in the pipe
+const HELD: usize = 30_000;
 
 fn sleeper() -> std::process::Command {
     let mut c = std::process::Command::new(std::env::current_exe().unwrap());
@@ -48,6 +51,9 @@ fn child() {
                 .chunks(50_000)
                 .for_each(|c| std::io::stdout().write_all(c).unwrap());
             sleep();
+        }
+        "count what waits" => {
+            std::io::stdout().write_all(&counted(HELD)).unwrap();
         }
         "count a little" => {
             for i in 0..3000 {
@@ -112,6 +118,8 @@ struct Sent {
     dead: AtomicU64,
     /// how long a send takes
     slow: Duration,
+    /// what is on its way to every connection
+    waiting: AtomicUsize,
 }
 
 impl Sent {
@@ -129,6 +137,9 @@ impl Outbox for Sent {
         }
         self.push(conn, event, params);
         true
+    }
+    fn waiting(&self, _: u64) -> usize {
+        self.waiting.load(Ordering::SeqCst)
     }
     fn to_app(&self, _: &str, _: Option<Grant>, _: &str, _: Value) -> usize {
         unreachable!("output goes to attached connections only")
@@ -969,4 +980,41 @@ fn a_child_inherits_only_its_pipes() {
         assert!(still.is_err(), "the child holds our socket");
         d.app(1, "process.kill", json!({ "name": "a" }));
     }
+}
+
+#[test]
+fn the_last_output_waits_for_a_connection_without_room() {
+    let d = Daemon::new(LONG);
+    d.sent.waiting.store(usize::MAX, Ordering::SeqCst);
+    let pid = d.start(1, "a", "count what waits", json!({}))["pid"].clone();
+    wait_for("its end", || {
+        (!alive(pid.as_u64().unwrap() as u32)).then_some(())
+    });
+    // longer than what holds a pipe open is waited for
+    thread::sleep(Duration::from_millis(2500));
+    assert!(d.got(1).0[0].1.is_empty());
+    d.sent.waiting.store(0, Ordering::SeqCst);
+    assert_eq!(d.wait_exit(1), 0);
+    assert!(d.got(1).0[0].1.ends_with(&counted(HELD)));
+}
+
+#[test]
+fn what_ended_processes_hold_has_an_end() {
+    let d = Daemon::new(LONG);
+    for i in 0..9 {
+        d.start(1, &format!("p{i}"), "count", json!({}));
+        d.wait_exit(1);
+    }
+    // 8 MB each: with the ninth there is one too many
+    let names = || -> Vec<String> {
+        let all = d.app(1, "process.list", json!({}));
+        let all = all["processes"].as_array().unwrap();
+        all.iter()
+            .map(|p| p["name"].as_str().unwrap().into())
+            .collect()
+    };
+    d.start(1, "running", "sleep", json!({}));
+    let left = names();
+    assert_eq!(left.len(), 8, "{left:?}");
+    assert!(!left.contains(&"p0".into()) && !left.contains(&"p1".into()));
 }

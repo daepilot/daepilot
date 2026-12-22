@@ -83,8 +83,8 @@ struct State {
     invites: Vec<Invite>,
     /// a device's open connections
     conns: HashMap<u64, String>,
-    /// connections waiting for the person's answer
-    asking: HashSet<u64>,
+    /// apps waiting for the person's answer
+    asking: HashSet<String>,
     /// counts how often it was turned on or off: a thread of an earlier turn ends
     turn: u64,
     stopped: bool,
@@ -283,13 +283,12 @@ impl Remote {
             text: "It wants to open daepilot to your other devices over Tailscale. A device still needs a code from this computer to get in.".into(),
             detail: format!("Listens on: {}", ips.iter().map(IpAddr::to_string).collect::<Vec<_>>().join(", ")),
         };
-        self.lock().asking.insert(who.conn);
-        let still = || {
-            let st = self.lock();
-            !st.stopped && st.asking.contains(&who.conn)
-        };
+        if !self.lock().asking.insert(who.app.clone()) {
+            return Err(Failure::new(ErrorKind::Exists, "already asking"));
+        }
+        let still = || !self.lock().stopped && self.ctx.out.is_open(who.conn);
         let yes = self.ctx.consent.ask(&q, &still) && still();
-        self.lock().asking.remove(&who.conn);
+        self.lock().asking.remove(&who.app);
         if !yes {
             return Err(Failure::new(ErrorKind::ConsentDenied, "the user said no"));
         }
@@ -598,7 +597,6 @@ impl Module for Remote {
 
     fn gone(&self, who: &Caller) {
         let mut st = self.lock();
-        st.asking.remove(&who.conn);
         if let Some(id) = st.conns.remove(&who.conn)
             && let Some(d) = st.saved.devices.iter_mut().find(|d| d.id == id)
         {

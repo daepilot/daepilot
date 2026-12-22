@@ -3,8 +3,9 @@
 mod common;
 
 use common::{Client, Home, MAX, kind, wait_for};
-use daepilot::server::files;
+use daepilot::server::{files, ws};
 use serde_json::json;
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -279,6 +280,86 @@ fn a_second_daemon_and_lost_files() {
     assert!(output(&d.home, &["daemon", "status"]).0);
 }
 
+/// The daemon crashed, and another user's program took its port.
+#[test]
+fn a_crash_leaves_no_way_to_the_token() {
+    let home = Home::new();
+    let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    other.set_nonblocking(true).unwrap();
+    let info = files::Info {
+        pid: 1,
+        port: other.local_addr().unwrap().port(),
+        version: "0".into(),
+        protocol: 1,
+        started_at: 0,
+    };
+    let json = serde_json::to_vec(&info).unwrap();
+    std::fs::write(files::info_file(&home.0), json).unwrap();
+    std::fs::write(files::token_file(&home.0), "secret").unwrap();
+    let (ok, text) = output(&home, &["apps"]);
+    assert!(!ok && text.contains("running"), "{text}");
+    assert!(other.accept().is_err(), "it was called");
+}
+
+/// The same, while a daemon holds the lock that hasn't written its files yet.
+#[test]
+fn who_cant_prove_it_is_the_daemon_is_told_nothing() {
+    let home = Home::new();
+    let _starting = files::take_lock(&home.0).unwrap().unwrap();
+    let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let info = files::Info {
+        pid: 1,
+        port: other.local_addr().unwrap().port(),
+        version: "0".into(),
+        protocol: 1,
+        started_at: 0,
+    };
+    let json = serde_json::to_vec(&info).unwrap();
+    std::fs::write(files::info_file(&home.0), json).unwrap();
+    std::fs::write(files::token_file(&home.0), "secret").unwrap();
+    let hears = std::thread::spawn(move || {
+        let (s, _) = other.accept().unwrap();
+        let rest = ws::accept(&s, MAX).unwrap();
+        let from = std::io::Read::chain(&rest[..], &s);
+        let mut from = ws::Reader::new(std::io::BufReader::new(from), ws::MESSAGE_MAX, true);
+        let mut got = vec![];
+        while let Ok(ws::Message::Text(t)) = from.read() {
+            let ask: serde_json::Value = serde_json::from_str(&t).unwrap();
+            let proof = daepilot::safe::token();
+            let answer = json!({ "jsonrpc": "2.0", "id": ask["id"], "result": { "proof": proof } });
+            (&s).write_all(&ws::text(&answer.to_string())).unwrap();
+            got.push(ask);
+        }
+        got
+    });
+    let (ok, text) = output(&home, &["apps"]);
+    assert!(!ok && text.contains("isn't running"), "{text}");
+    let got = hears.join().unwrap();
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0]["method"], "daemon.prove");
+    assert!(!json!(got).to_string().contains("secret"));
+}
+
+#[test]
+fn a_daemon_proves_itself_once_per_connection() {
+    let d = run();
+    let mut c = d.home.connect();
+    let nonce = daepilot::safe::token();
+    let short = json!({ "nonce": &nonce[2..] });
+    assert_eq!(c.call("daemon.prove", short), kind("invalid"));
+    let ask = json!({ "nonce": nonce });
+    let proof = daepilot::safe::proof(&d.home.token(), &nonce);
+    assert_eq!(
+        c.call("daemon.prove", ask.clone()),
+        Ok(json!({ "proof": proof }))
+    );
+    assert_eq!(c.call("daemon.prove", ask.clone()), kind("invalid"));
+    let register = d.home.register_params("one", json!([]));
+    let token = c.call("app.register", register).unwrap()["token"].clone();
+    c.hello("one", token.as_str().unwrap()).unwrap();
+    assert_eq!(c.call("daemon.prove", ask), kind("invalid"));
+}
+
 #[test]
 fn two_starts_give_one_daemon_that_holds_nobody_up() {
     let home = Home::new();
@@ -303,6 +384,21 @@ fn two_starts_give_one_daemon_that_holds_nobody_up() {
     assert!(!files::lock_held(&home.0));
     // the slower start left no daemon waiting for its turn
     assert_eq!(home.log().matches("started: pid").count(), 1);
+}
+
+/// It has more to end than a new one waits for.
+#[test]
+fn a_start_while_the_last_daemon_still_stops() {
+    let home = Home::new();
+    let _stop = Stopped(&home);
+    let stopping = files::take_lock(&home.0).unwrap();
+    let (ok, text) = std::thread::scope(|s| {
+        let start = s.spawn(|| output(&home, &["daemon", "start"]));
+        std::thread::sleep(Duration::from_secs(3));
+        drop(stopping);
+        start.join().unwrap()
+    });
+    assert!(ok, "{text}");
 }
 
 #[test]

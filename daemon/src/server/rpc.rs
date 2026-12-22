@@ -19,13 +19,16 @@ use std::time::Instant;
 
 /// The server's own methods after `hello`.
 pub const OWN: [&str; 4] = ["daemon.status", "daemon.stop", "app.list", "app.remove"];
-const BEFORE_HELLO: [&str; 3] = ["hello", "app.register", "device.pair"];
+const BEFORE_HELLO: [&str; 4] = ["daemon.prove", "hello", "app.register", "device.pair"];
 /// Refused while draining, as `app.register` is.
 const NEW_WORK: [&str; 3] = ["process.start", "task.run", "extension.start"];
 
-/// Connections from the network waiting for their `hello`, and the largest message of one.
-const STRANGERS_MAX: usize = 32;
+/// Connections waiting for their `hello`, from this computer (any user's) and from the network, and the largest
+/// message of one.
+const STRANGERS_MAX: [usize; 2] = [256, 32];
 const STRANGER_MESSAGE_MAX: usize = 64 * 1024;
+/// Connections of one app, one device, one extension: each has threads and a queue.
+const CONNECTIONS_MAX: usize = 64;
 
 type Answer = Result<Value, Failure>;
 
@@ -56,12 +59,10 @@ impl Read for From<'_> {
 
 /// Serves a connection until it ends. `network`: it came from another computer.
 pub fn speak(server: &Arc<Server>, socket: TcpStream, network: bool) {
-    let mut stranger = None;
-    if network {
-        stranger = Count::of(&server.strangers, STRANGERS_MAX);
-        if stranger.is_none() {
-            return;
-        }
+    let from = usize::from(network);
+    let mut stranger = Count::of(&server.strangers[from], STRANGERS_MAX[from]);
+    if stranger.is_none() {
+        return;
     }
     let Ok(rest) = ws::accept(&socket, server.limits.write) else {
         return;
@@ -72,14 +73,9 @@ pub fn speak(server: &Arc<Server>, socket: TcpStream, network: bool) {
     if server.stopping() {
         conn.close(1001);
     }
-    let max = if network {
-        STRANGER_MESSAGE_MAX
-    } else {
-        ws::MESSAGE_MAX
-    };
     let mut from = ws::Reader::new(
         BufReader::new(Cursor::new(rest).chain(From(&conn))),
-        max,
+        STRANGER_MESSAGE_MAX,
         true,
     );
     let code = loop {
@@ -221,7 +217,7 @@ fn route(server: &Server, conn: &Conn, method: &str) -> Result<(Option<usize>, b
     let before = BEFORE_HELLO.contains(&method);
     let Some(who) = conn.caller() else {
         // over the network an app can't register, and which methods there are is nobody's business
-        let known = before && !(conn.network && method == "app.register");
+        let known = before && !(conn.network && ["app.register", "daemon.prove"].contains(&method));
         return if known {
             Ok((None, method == "app.register"))
         } else {
@@ -271,6 +267,7 @@ fn run(
             server.modules[i].call(who, method, params)
         }
         _ => match method {
+            "daemon.prove" => prove(server, conn, params),
             "hello" => hello(server, conn, params),
             "app.register" => register(server, conn, params),
             "device.pair" => pair(server, params),
@@ -294,6 +291,21 @@ fn unauthorized(message: &str) -> Failure {
 }
 
 // ---- before hello ---------------------------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct Prove {
+    nonce: String,
+}
+
+fn prove(server: &Server, conn: &Conn, params: Value) -> Answer {
+    let p: Prove = read(params)?;
+    let proof = safe::proof(&server.token, &p.nonce)
+        .ok_or_else(|| Failure::invalid("nonce: not 32 bytes as base64url"))?;
+    if conn.proved.swap(true, Ordering::SeqCst) {
+        return Err(Failure::invalid("proved already"));
+    }
+    Ok(json!({ "proof": proof }))
+}
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -328,6 +340,10 @@ fn hello(server: &Server, conn: &Conn, params: Value) -> Answer {
     let before = server.hub.apps.changes();
     match who(server, conn, &h) {
         Ok(w) => {
+            let same = |c: &Arc<Conn>| c.caller().is_some_and(|o| o.kind == w.kind);
+            if server.hub.of(&w.app).into_iter().filter(same).count() >= CONNECTIONS_MAX {
+                return Err(Failure::invalid("too many connections"));
+            }
             files::log(
                 &server.home,
                 &format!("connection {}: {:?} {} ({client})", conn.id, w.kind, w.app),
@@ -452,7 +468,11 @@ fn register(server: &Server, conn: &Conn, params: Value) -> Answer {
         let what = "app is 1 to 64 of a-z 0-9 . _ - and starts and ends with a letter or digit";
         return Err(Failure::invalid(what));
     }
-    let what = || Failure::invalid(format!("name is 1 to {NAME_MAX} visible characters"));
+    let what = || {
+        Failure::invalid(format!(
+            "name is 1 to {NAME_MAX} visible characters, none of \u{201c}\u{201d}, and not daepilot"
+        ))
+    };
     let name = valid_name(&r.name).ok_or_else(what)?;
     r.grants.sort();
     r.grants.dedup();
@@ -467,10 +487,21 @@ fn register(server: &Server, conn: &Conn, params: Value) -> Answer {
     if conn.asking.swap(true, Ordering::SeqCst) {
         return Err(Failure::new(ErrorKind::Exists, "already asking"));
     }
+    let mut detail = safe::visible(&exe);
+    // an id is not shown: another program could ask for this one under a harmless name
+    if let Some(old) = server.hub.apps.get(&r.app)
+        && !(old.name == name && peer::same_exe(&old.exe, &exe))
+    {
+        detail.push_str(&format!(
+            "\n\nIt comes in place of \u{201c}{}\u{201d} and gets all that app has here: its tasks and their answers, programs, extensions and devices. That one is\n{}",
+            old.name,
+            safe::visible(&old.exe)
+        ));
+    }
     let q = Question {
         app: name.into(),
         text: wants(&r.grants),
-        detail: safe::visible(&exe),
+        detail,
     };
     let still = || conn.open() && !server.stopping();
     let yes = catch_unwind(AssertUnwindSafe(|| server.consent.ask(&q, &still))).unwrap_or(false);
@@ -507,7 +538,11 @@ struct Pair {
 
 fn pair(server: &Server, params: Value) -> Answer {
     let p: Pair = read(params)?;
-    let what = || Failure::invalid(format!("name is 1 to {NAME_MAX} visible characters"));
+    let what = || {
+        Failure::invalid(format!(
+            "name is 1 to {NAME_MAX} visible characters, none of \u{201c}\u{201d}, and not daepilot"
+        ))
+    };
     let name = valid_name(&p.name).ok_or_else(what)?;
     let gate = server
         .devices

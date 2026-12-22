@@ -46,6 +46,11 @@ impl Caller {
 pub trait Outbox: Send + Sync {
     /// An event to one connection. False: it's gone.
     fn to_conn(&self, conn: u64, event: &str, params: Value) -> bool;
+    /// Bytes on their way to a connection that it hasn't taken yet. 0 too when it's gone. Who has much to send holds
+    /// back while this is high: too much of it, and the server drops the connection.
+    fn waiting(&self, _conn: u64) -> usize {
+        0
+    }
     /// An event to every connection of `app` (its devices included) that holds `needs`. How many got it.
     fn to_app(&self, app: &str, needs: Option<Grant>, event: &str, params: Value) -> usize;
     /// A request from the daemon to a connection, waiting for its answer.
@@ -58,6 +63,10 @@ pub trait Outbox: Send + Sync {
     ) -> Result<Value, Failure>;
     /// Ends a connection (its device was removed, its extension stopped).
     fn close(&self, conn: u64);
+    /// Whether a connection is still there. A call that waits for long asks this: `gone` comes only after it.
+    fn is_open(&self, _conn: u64) -> bool {
+        true
+    }
     /// Open connections of `app`.
     fn connections(&self, app: &str) -> usize;
     /// A registered app as the user knows it, and what it may do. None: not registered (an extension isn't).

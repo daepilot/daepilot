@@ -27,6 +27,8 @@ export async function reach(start: boolean, handlers: Handlers, signal: AbortSig
 
 async function openRunning(handlers: Handlers, signal: AbortSignal): Promise<Socket> {
   const file = join(daepilotHome(), "daemon.json");
+  // Written in this order.
+  const key = await daemonToken().catch(() => "");
   const text = await readFile(file, "utf8").catch(() => "");
   let port: unknown;
   try {
@@ -34,8 +36,8 @@ async function openRunning(handlers: Handlers, signal: AbortSignal): Promise<Soc
   } catch {
     // none, or half written: the same as no daemon
   }
-  if (typeof port !== "number") throw new DaepilotError("disconnected", `no running daemon in ${file}`);
-  return Socket.open(`ws://127.0.0.1:${port}/v1`, handlers, signal);
+  if (typeof port !== "number" || !key) throw new DaepilotError("disconnected", `no running daemon in ${file}`);
+  return Socket.open(`ws://127.0.0.1:${port}/v1`, handlers, signal, key);
 }
 
 function findBinary(): string {

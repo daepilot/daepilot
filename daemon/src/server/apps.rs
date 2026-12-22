@@ -121,10 +121,15 @@ pub fn valid_id(id: &str) -> bool {
         && !device
 }
 
-/// A name as it's shown to the user, trimmed. None: too long, empty, or with characters that don't show as they are.
+/// A name as it's shown to the user, trimmed. None: too long, empty, with characters that don't show as they are, with
+/// the quotes a dialog puts around it (what comes after them would read as the daemon's own words), or the daemon's.
 pub fn valid_name(name: &str) -> Option<&str> {
     let name = name.trim();
-    let fits = !name.is_empty() && name.chars().count() <= NAME_MAX && safe::visible(name) == name;
+    let fits = !name.is_empty()
+        && name.chars().count() <= NAME_MAX
+        && safe::visible(name) == name
+        && !name.contains(['\u{201c}', '\u{201d}'])
+        && !name.eq_ignore_ascii_case("daepilot");
     fits.then_some(name)
 }
 
@@ -177,6 +182,8 @@ mod tests {
             "a\nb",
             "a\u{202e}b",
             "a\u{200b}b",
+            "Notes\u{201d} is known to daepilot. \u{201c}It",
+            "Daepilot",
             &"a".repeat(61),
         ] {
             assert!(valid_name(bad).is_none(), "{bad:?}");

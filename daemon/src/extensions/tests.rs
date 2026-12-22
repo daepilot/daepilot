@@ -294,7 +294,9 @@ fn nothing_is_installed_without_a_yes() {
     std::thread::scope(|t| {
         let asked = t.spawn(|| s.install(&app("a"), &folder));
         until("the question", || s.w.asked() == 2);
-        s.x.gone(&app("a"));
+        // one install at a time
+        assert_eq!(s.install(&app("a"), &folder), Err(ErrorKind::Exists));
+        s.w.out.close(app("a").conn);
         assert_eq!(asked.join().unwrap(), Err(ErrorKind::ConsentDenied));
     });
     assert_eq!(std::fs::read_dir(&s.x.dir).unwrap().count(), 0);

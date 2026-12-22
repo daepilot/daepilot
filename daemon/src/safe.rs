@@ -31,6 +31,27 @@ pub fn hash(token: &str) -> String {
     hex(&Sha256::digest(token.as_bytes()))
 }
 
+/// What a daemon answers to `nonce` to show that it knows `token`, without telling it: whoever has the port of a
+/// daemon that crashed can't. None: not 32 bytes as base64url.
+pub fn proof(token: &str, nonce: &str) -> Option<String> {
+    let bytes = URL_SAFE_NO_PAD.decode(nonce).ok()?;
+    let said = format!("daepilot-daemon-v1:{nonce}");
+    (bytes.len() == 32)
+        .then(|| URL_SAFE_NO_PAD.encode(hmac_sha256(token.as_bytes(), said.as_bytes())))
+}
+
+/// RFC 2104.
+fn hmac_sha256(key: &[u8], text: &[u8]) -> [u8; 32] {
+    let mut block = [0; 64];
+    if key.len() > block.len() {
+        block[..32].copy_from_slice(&Sha256::digest(key));
+    } else {
+        block[..key.len()].copy_from_slice(key);
+    }
+    let inner = Sha256::digest([&block.map(|b| b ^ 0x36), text].concat());
+    Sha256::digest([&block.map(|b| b ^ 0x5c), &inner[..]].concat()).into()
+}
+
 fn hex(b: &[u8]) -> String {
     b.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -391,6 +412,9 @@ pub mod fakes {
         fn close(&self, conn: u64) {
             self.closed.lock().unwrap().push(conn);
         }
+        fn is_open(&self, conn: u64) -> bool {
+            !self.closed.lock().unwrap().contains(&conn)
+        }
         fn connections(&self, _: &str) -> usize {
             0
         }
@@ -512,6 +536,35 @@ mod tests {
             hash("abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    /// RFC 4231, cases 2 and 6.
+    #[test]
+    fn a_proof_is_an_hmac() {
+        for (key, text, mac) in [
+            (
+                &b"Jefe"[..],
+                "what do ya want for nothing?",
+                "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843",
+            ),
+            (
+                &[0xaa; 131],
+                "Test Using Larger Than Block-Size Key - Hash Key First",
+                "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54",
+            ),
+        ] {
+            assert_eq!(hex(&hmac_sha256(key, text.as_bytes())), mac);
+        }
+        let nonce = token();
+        assert!(proof("a", &nonce).is_some() && proof("a", &nonce) != proof("b", &nonce));
+        for bad in [
+            "",
+            &nonce[1..],
+            &format!("{nonce}AAAA"),
+            &format!("{nonce}="),
+        ] {
+            assert_eq!(proof("a", bad), None);
+        }
     }
 
     #[test]

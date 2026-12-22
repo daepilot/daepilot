@@ -150,6 +150,18 @@ test("an answer that starts over", async () => {
   assert.deepEqual(pieces, [["wrong", 0], ["ri", 0], ["ght", 2]]);
 });
 
+test("more tasks at once than the daemon works on requests", async () => {
+  const tasks = await Promise.all(Array.from({ length: 300 }, () => daepilot.run("hi")));
+  const results = tasks.map((task) => task.result());
+  const late = daepilot.task(tasks[1]!.id).result();
+  // the last ones first: their results don't wait for the earlier ones
+  for (const task of tasks.slice(200)) daemon.finishTask(task.id, { text: task.id });
+  assert.deepEqual(await Promise.all(results.slice(200)), tasks.slice(200).map((task) => task.id));
+  for (const task of tasks.slice(0, 200)) daemon.finishTask(task.id, { text: task.id });
+  await Promise.all(results);
+  assert.equal(await late, tasks[1]!.id);
+});
+
 test("a waiting result goes on after the daemon restarted", async () => {
   const task = await daepilot.run("hi");
   const result = task.result();

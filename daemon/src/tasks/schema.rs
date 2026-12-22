@@ -1,10 +1,20 @@
 //! An app's JSON Schema, and an agent's answer held against it.
 
 use serde_json::Value;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::channel;
+use std::thread;
+use std::time::Duration;
+
+/// A few lines of schema can take years to check (each step refers to the next one twice).
+const CHECK_MAX: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
 
 pub struct Schema {
     pub raw: Value,
-    check: jsonschema::Validator,
+    check: Arc<jsonschema::Validator>,
+    /// a check took too long: it can't be stopped, so there is no second one
+    stuck: AtomicBool,
 }
 
 impl Schema {
@@ -14,23 +24,37 @@ impl Schema {
             return Err("schema: not an object".into());
         }
         let check = jsonschema::validator_for(&raw).map_err(|e| format!("schema: {e}"))?;
-        Ok(Schema { raw, check })
+        Ok(Schema {
+            raw,
+            check: Arc::new(check),
+            stuck: AtomicBool::new(false),
+        })
     }
 
     /// The answer as data: `data` if the agent gave some, else the JSON in `text`. Err: what is wrong with it.
     pub fn check(&self, text: &str, data: Option<Value>) -> Result<Value, String> {
         let v = data.or_else(|| json_in(text)).ok_or("it isn't JSON")?;
-        let wrong: Vec<String> = self
-            .check
-            .iter_errors(&v)
-            .take(5)
-            .map(|e| format!("{}: {e}", e.instance_path()))
-            .collect();
-        if wrong.is_empty() {
-            Ok(v)
-        } else {
-            Err(wrong.join("; "))
+        let late = || Err("the schema takes too long to check".into());
+        if self.stuck.load(Ordering::SeqCst) {
+            return late();
         }
+        let ((tx, rx), check) = (channel(), self.check.clone());
+        thread::spawn(move || {
+            let wrong: Vec<String> = check
+                .iter_errors(&v)
+                .take(5)
+                .map(|e| format!("{}: {e}", e.instance_path()))
+                .collect();
+            let _ = tx.send(if wrong.is_empty() {
+                Ok(v)
+            } else {
+                Err(wrong.join("; "))
+            });
+        });
+        rx.recv_timeout(CHECK_MAX).unwrap_or_else(|_| {
+            self.stuck.store(true, Ordering::SeqCst);
+            late()
+        })
     }
 
     /// Put after a prompt for an agent that takes no schema.
@@ -76,6 +100,22 @@ mod tests {
         assert!(s.check("{\"n\": 0}", None).unwrap_err().contains("/n"));
         assert!(s.check("sorry", None).unwrap_err().contains("JSON"));
         assert!(s.check("} {", None).is_err());
+    }
+
+    /// Its task would run for ever, and hold one of the few places all apps share.
+    #[test]
+    fn a_schema_that_takes_years_is_given_up() {
+        let mut defs = json!({ "a40": { "type": "integer" } });
+        for i in 0..40 {
+            let next = json!({ "$ref": format!("#/$defs/a{}", i + 1) });
+            defs[format!("a{i}")] = json!({ "allOf": [next, next] });
+        }
+        let s = Schema::new(json!({ "$defs": defs, "$ref": "#/$defs/a0" })).unwrap();
+        let begun = std::time::Instant::now();
+        for _ in 0..2 {
+            assert!(s.check("[]", None).unwrap_err().contains("too long"));
+        }
+        assert!(begun.elapsed() < CHECK_MAX * 2);
     }
 
     #[test]

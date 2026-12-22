@@ -39,6 +39,7 @@ export class Process {
   readonly info: ProcessInfo;
   #link: Link;
   #live: Set<Process>;
+  #coming: Map<string, number>;
   /** Per stream: the offset of the next byte the app hasn't got. */
   #next: number[];
   #held: Piece[] = [];
@@ -48,11 +49,13 @@ export class Process {
   #onExit = new Listeners<[code: number | null]>();
 
   /** @internal */
-  constructor(link: Link, live: Set<Process>, info: ProcessInfo, from: number[]) {
+  constructor(link: Link, live: Set<Process>, coming: Map<string, number>, info: ProcessInfo, from: number[]) {
     this.#link = link;
     this.#live = live;
+    this.#coming = coming;
     this.info = info;
-    this.#next = info.kept.map(([oldest], stream) => from[stream] ?? oldest);
+    // an offset after the end is from an earlier process of this name
+    this.#next = info.kept.map(([oldest, end], stream) => Math.min(from[stream] ?? oldest, end));
     live.add(this);
   }
 
@@ -116,7 +119,8 @@ export class Process {
   /** Stops getting its output. Without `keep` it ends when nobody is left. */
   detach(): Promise<void> {
     this.#live.delete(this);
-    if (this.#exit || [...this.#live].some((other) => other.name === this.name)) return Promise.resolve();
+    const others = this.#coming.has(this.name) || [...this.#live].some((other) => other.name === this.name);
+    if (this.#exit || others) return Promise.resolve();
     return this.#ask("process.detach");
   }
 
@@ -170,6 +174,8 @@ export class Process {
 export class Processes {
   #link: Link;
   #live = new Set<Process>();
+  /** Names being started or opened, how often: `detach` would end what is about to arrive. */
+  #coming = new Map<string, number>();
 
   /** @internal */
   constructor(link: Link) {
@@ -178,13 +184,13 @@ export class Processes {
 
   start(options: StartOptions): Promise<Process> {
     const folder = options.folder === undefined ? undefined : resolve(options.folder);
-    return this.#link.request("process.start", { ...options, folder }, ({ process }) => this.#attach(process, []));
+    return this.#attach("process.start", { ...options, folder }, []);
   }
 
   /** Attaches to a process of this app. Its output comes from the oldest kept byte, or from these offsets, one per stream. */
   open(name: string, options: { from?: number[] } = {}): Promise<Process> {
     const from = options.from && this.#from(name, options.from);
-    return this.#link.request("process.open", { name, from }, ({ process }) => this.#attach(process, options.from ?? []));
+    return this.#attach("process.open", { name, from }, options.from ?? []);
   }
 
   get(name: string): Promise<ProcessInfo> {
@@ -200,8 +206,20 @@ export class Processes {
     return this.#link.request("process.forget", { name }, () => {});
   }
 
-  #attach(info: ProcessInfo, from: number[]): Process {
-    return new Process(this.#link, this.#live, info, from);
+  async #attach(method: string, params: { name: string; [key: string]: unknown }, from: number[]): Promise<Process> {
+    const { name } = params;
+    this.#coming.set(name, (this.#coming.get(name) ?? 0) + 1);
+    try {
+      return await this.#link.request(
+        method,
+        params,
+        ({ process }) => new Process(this.#link, this.#live, this.#coming, process, from),
+      );
+    } finally {
+      const left = this.#coming.get(name)! - 1;
+      if (left) this.#coming.set(name, left);
+      else this.#coming.delete(name);
+    }
   }
 
   /** The daemon sends one connection's output once: from the earliest offset anyone here still needs. */

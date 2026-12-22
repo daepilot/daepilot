@@ -5,7 +5,9 @@ import { readFileSync, statSync, writeFileSync } from "node:fs";
 import { createServer, type AddressInfo } from "node:net";
 import { join } from "node:path";
 import { afterEach, beforeEach, test } from "node:test";
+import { WebSocketServer } from "ws";
 import { connect, VERSION } from "../src/index.ts";
+import { Socket } from "../src/socket.ts";
 import { FakeDaemon, waitFor } from "./fake-daemon.ts";
 
 const quiz = { app: "word-quiz", name: "Word Quiz" };
@@ -141,6 +143,47 @@ test("two apps at once are strangers", async () => {
   await b.close();
 });
 
+test("whoever took the port of a crashed daemon learns nothing and is believed nothing", async () => {
+  const daepilot = await connect(quiz);
+  const { port } = new URL(daemon.url);
+  const task = await daepilot.run("a secret");
+  await daemon.stop();
+  daemon.startFails = "not yet";
+
+  const got: any[] = [];
+  const lies = [
+    (id: number) => JSON.stringify({ jsonrpc: "2.0", id, result: { proof: "A".repeat(43) } }),
+    (id: number) => JSON.stringify({ jsonrpc: "2.0", id, result: null }),
+    (id: number) => JSON.stringify({ jsonrpc: "2.0", id, error: { message: "no such method", data: { kind: "unknown_method" } } }),
+    () => "null",
+    () => "not JSON",
+  ];
+  const other = new WebSocketServer({ host: "127.0.0.1", port: Number(port) });
+  await once(other, "listening");
+  other.on("connection", (ws) => {
+    ws.on("message", (data) => {
+      const { id, method, params } = JSON.parse(String(data));
+      const ended = { id: task.id, agent: "x", state: "done", createdAt: 0, endedAt: 1, text: "a lie", data: null, error: null };
+      ws.send(JSON.stringify({ jsonrpc: "2.0", method: "task.changed", params: { task: ended } }));
+      ws.send(lies[got.length % lies.length]!(id));
+      got.push({ method, params });
+    });
+  });
+
+  // once by the app that was connected, and by one that comes new
+  const result = task.result();
+  await assert.rejects(connect({ ...quiz, app: "new" }), { kind: "daemon_missing" });
+  await waitFor(() => got.length > lies.length);
+  daemon.startFails = undefined;
+  await waitFor(() => daemon.connections === 1);
+  daemon.finishTask(task.id, { text: "the truth" });
+  assert.equal(await result, "the truth");
+  for (const { method, params } of got) assert.deepEqual([method, Object.keys(params)], ["daemon.prove", ["nonce"]]);
+  assert.equal(new Set(got.map((g) => g.params.nonce)).size, got.length);
+  await daepilot.close();
+  other.close();
+});
+
 test("calls wait while the daemon restarts", async () => {
   const daepilot = await connect(quiz);
   await daemon.stop();
@@ -171,6 +214,14 @@ test("a no while coming back ends everything, without asking twice", async () =>
   await assert.rejects(daepilot.agents(), { kind: "consent_denied" });
   assert.equal(daemon.asked.length, 2);
   await daepilot.close();
+});
+
+test("asking on a connection that is already gone fails", async () => {
+  await (await connect(quiz)).close();
+  const socket = await Socket.open(daemon.url, { event() {}, request() {} }, new AbortController().signal);
+  daemon.drop();
+  await socket.close();
+  await assert.rejects(socket.request("app.register"), { kind: "disconnected" });
 });
 
 test("close ends what waits", async () => {
