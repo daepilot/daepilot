@@ -1,6 +1,6 @@
 /** A daemon that follows docs/protocol.md without agents, programs or dialogs. */
 
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, createHmac, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -23,6 +23,7 @@ interface Conn {
   ws: WebSocket;
   app?: string;
   grants: Grant[];
+  proved?: boolean;
   /** Slow requests it waits for now. */
   slow: number;
 }
@@ -245,6 +246,11 @@ export class FakeDaemon {
   }
 
   async #call(conn: Conn, method: string, params: any, then: (run: () => void) => void): Promise<unknown> {
+    if (method === "daemon.prove") {
+      if (conn.proved || Buffer.from(params.nonce, "base64url").length !== 32) throw new Refusal("invalid");
+      conn.proved = true;
+      return { proof: createHmac("sha256", "daemon-token").update(`daepilot-daemon-v1:${params.nonce}`).digest("base64url") };
+    }
     if (method === "app.register") return this.#register(conn, params);
     if (method === "hello") return this.#hello(conn, params);
     if (conn.app === undefined) throw new Refusal("unauthorized");

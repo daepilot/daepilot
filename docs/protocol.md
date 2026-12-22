@@ -33,7 +33,9 @@ On unix files are `0600` and folders `0700`. On Windows the daemon creates its h
 
 ## Finding and starting the daemon
 
-A client reads `daemon.json` and connects. When there is none, or nothing answers, it runs `daepilot daemon start`, which returns once the daemon answers, and reads the file again. The binary: `DAEPILOT_BIN`, then `~/.daepilot/bin/daepilot[.exe]`, then `PATH`.
+A client reads `daemon.json` and connects. When there is none, or nothing answers, it runs `daepilot daemon start`, which returns once the daemon answers, and reads the files again. The binary: `DAEPILOT_BIN`, then `~/.daepilot/bin/daepilot[.exe]`, then `PATH`.
+
+After a crash `daemon.json` stays, and any program, another user's too, may listen on that port since. So a client that found the daemon this way reads `daemon.token`, asks for `daemon.prove`, and compares the proof in constant time before it sends anything else or believes anything it is sent. A wrong proof, or none within a few seconds, is the same as no daemon. An extension has its address and token from the daemon itself, and a device can't read the file: they start with `hello`.
 
 ## Before `hello`
 
@@ -41,6 +43,7 @@ Only these are answered on a new connection. The rest get `unauthorized`. A conn
 
 | Method | Params | Result |
 |---|---|---|
+| `daemon.prove` | `{nonce}` | `{proof}` |
 | `hello` | `{protocol, app, token, client: {name, version}}` | `{protocol, version, app, grants}` |
 | `hello` (extension) | `{protocol, extension, token, client}` | the same |
 | `hello` (device) | `{protocol, device, token, client}` | the same |
@@ -48,6 +51,7 @@ Only these are answered on a new connection. The rest get `unauthorized`. A conn
 | `app.register` | `{daemonToken, app, name, grants}` | `{token, grants}` |
 | `device.pair` | `{code, name}` | `{device, token, app, grants}` |
 
+- `daemon.prove` shows that this is the daemon that wrote `daemon.token`. `nonce`: 32 random bytes, new for every connection. `proof`: HMAC-SHA256 with the text of `daemon.token` as the key over the text `daepilot-daemon-v1:` followed by `nonce` as it was sent. Both are base64url without padding. Answered once per connection, and not over the network; another length is `invalid`.
 - `app` is the app's id: 1 to 64 of `a-z 0-9 . _ -`, with a letter or digit first and last, and no device name of Windows (`con`, `com1`). `name` is what the user sees, at most 60 characters, without `“` and `”`, and not `daepilot`.
 - `app.register` asks the person at the computer in a system dialog, outside the app, naming the app, its executable and what it asks for, and the app it takes the place of when the id was registered with another name or executable. No: `consent_denied`. Registering again asks again and replaces the token. That, and removing the app, closes the connections of the app and its devices; its running extensions start again with the grants it has now.
 - The daemon asks the OS which executable is at the other end of a local connection and keeps it with the app. A later `hello` from another executable is `unauthorized`: the client registers again. When the OS can't tell, `hello` is refused.

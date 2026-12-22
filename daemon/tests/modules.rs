@@ -485,7 +485,9 @@ fn an_extension_and_a_device() {
     // its app isn't there
     assert_eq!(c.call("hello", device.clone()), kind("unauthorized"));
     let token = t.home.register("one", json!(["process", "remote"]));
-    // over the network: no app, no command line, no registering, even with the right tokens
+    // over the network: no proof, no app, no command line, no registering, even with the right tokens
+    let nonce = json!({ "nonce": daepilot::safe::token() });
+    assert_eq!(c.call("daemon.prove", nonce), kind("unauthorized"));
     assert_eq!(c.hello("one", &token), kind("unauthorized"));
     assert_eq!(
         c.call(

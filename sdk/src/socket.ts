@@ -1,3 +1,4 @@
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { DaepilotError, type ErrorKind } from "./error.ts";
 
 const MAX_FRAME = 16 * 1024 * 1024;
@@ -59,25 +60,39 @@ export class Socket {
   #quietTicks = 0;
   #over = false;
   #whenOver: ((unanswered: Call[]) => void) | undefined;
+  /** Until then nothing it sends is passed on. */
+  #proven = false;
 
-  /** Fails with `disconnected` when nothing answers there. Aborting `signal` ends the connection, open or not. */
-  static open(url: string, handlers: Handlers, signal: AbortSignal): Promise<Socket> {
+  /**
+   * Fails with `disconnected` when nothing answers there, or something that doesn't know the daemon's `key`, which
+   * then has been told nothing. Aborting `signal` ends the connection, open or not.
+   */
+  static open(url: string, handlers: Handlers, signal: AbortSignal, key?: string): Promise<Socket> {
     return new Promise((resolve, reject) => {
       const ws = new WebSocket(url);
+      let socket: Socket | undefined;
       const failed = () => {
         clearTimeout(timer);
         signal.removeEventListener("abort", failed);
-        ws.onopen = ws.onerror = ws.onclose = null;
+        ws.onopen = ws.onerror = null;
+        if (!socket) ws.onclose = null;
         ws.close();
         reject(new DaepilotError("disconnected", `nothing answers at ${url}`));
       };
       const timer = setTimeout(failed, OPEN_MS);
       signal.addEventListener("abort", failed);
       ws.onerror = ws.onclose = failed;
-      ws.onopen = () => {
+      ws.onopen = async () => {
+        const opened = (socket = new Socket(ws, handlers, signal));
+        try {
+          if (key !== undefined) await opened.#prove(key);
+        } catch {
+          return failed();
+        }
+        opened.#proven = true;
         clearTimeout(timer);
         signal.removeEventListener("abort", failed);
-        resolve(new Socket(ws, handlers, signal));
+        resolve(opened);
       };
       if (signal.aborted) failed();
     });
@@ -94,6 +109,14 @@ export class Socket {
       signal.removeEventListener("abort", abort);
       this.#end();
     };
+  }
+
+  async #prove(key: string): Promise<void> {
+    const nonce = randomBytes(32).toString("base64url");
+    const { proof } = await this.request("daemon.prove", { nonce });
+    const right = createHmac("sha256", key).update(`daepilot-daemon-v1:${nonce}`).digest();
+    const given = Buffer.from(String(proof), "base64url");
+    if (given.length !== right.length || !timingSafeEqual(given, right)) throw new Error("not the daemon");
   }
 
   /** To be called after `hello`. `whenOver` runs once, with the calls that got no answer. */
@@ -132,8 +155,15 @@ export class Socket {
 
   #read(data: string): void {
     this.#quietTicks = 0;
-    const message = JSON.parse(data);
+    let message: any;
+    try {
+      message = JSON.parse(data);
+    } catch {
+      // not a daemon
+    }
+    if (typeof message !== "object" || message === null) return this.#ws.close();
     if (message.method !== undefined) {
+      if (!this.#proven) return;
       if (message.id === undefined) this.#handlers.event(message.method, message.params);
       else void this.#answer(message);
       return;

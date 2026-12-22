@@ -19,7 +19,7 @@ use std::time::Instant;
 
 /// The server's own methods after `hello`.
 pub const OWN: [&str; 4] = ["daemon.status", "daemon.stop", "app.list", "app.remove"];
-const BEFORE_HELLO: [&str; 3] = ["hello", "app.register", "device.pair"];
+const BEFORE_HELLO: [&str; 4] = ["daemon.prove", "hello", "app.register", "device.pair"];
 /// Refused while draining, as `app.register` is.
 const NEW_WORK: [&str; 3] = ["process.start", "task.run", "extension.start"];
 
@@ -217,7 +217,7 @@ fn route(server: &Server, conn: &Conn, method: &str) -> Result<(Option<usize>, b
     let before = BEFORE_HELLO.contains(&method);
     let Some(who) = conn.caller() else {
         // over the network an app can't register, and which methods there are is nobody's business
-        let known = before && !(conn.network && method == "app.register");
+        let known = before && !(conn.network && ["app.register", "daemon.prove"].contains(&method));
         return if known {
             Ok((None, method == "app.register"))
         } else {
@@ -267,6 +267,7 @@ fn run(
             server.modules[i].call(who, method, params)
         }
         _ => match method {
+            "daemon.prove" => prove(server, conn, params),
             "hello" => hello(server, conn, params),
             "app.register" => register(server, conn, params),
             "device.pair" => pair(server, params),
@@ -290,6 +291,21 @@ fn unauthorized(message: &str) -> Failure {
 }
 
 // ---- before hello ---------------------------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct Prove {
+    nonce: String,
+}
+
+fn prove(server: &Server, conn: &Conn, params: Value) -> Answer {
+    let p: Prove = read(params)?;
+    let proof = safe::proof(&server.token, &p.nonce)
+        .ok_or_else(|| Failure::invalid("nonce: not 32 bytes as base64url"))?;
+    if conn.proved.swap(true, Ordering::SeqCst) {
+        return Err(Failure::invalid("proved already"));
+    }
+    Ok(json!({ "proof": proof }))
+}
 
 #[derive(Default, Deserialize)]
 #[serde(default)]

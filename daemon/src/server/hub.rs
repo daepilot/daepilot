@@ -51,6 +51,8 @@ pub struct Conn {
     write: Duration,
     /// requests of the daemon waiting for this connection's answer
     asked: Mutex<HashMap<u64, Sender<Answer>>>,
+    /// `daemon.prove` was answered
+    pub proved: AtomicBool,
     /// a register of it waits for the person at the computer
     pub asking: AtomicBool,
     /// calls on threads of their own: the module of each
@@ -292,6 +294,7 @@ impl Hub {
             queue_max: self.limits.queue,
             write: self.limits.write,
             asked: Mutex::default(),
+            proved: AtomicBool::new(false),
             asking: AtomicBool::new(false),
             slow: Mutex::default(),
             slow_done: Condvar::new(),
