@@ -51,7 +51,10 @@ pub struct Failure {
 
 impl Failure {
     pub fn new(kind: ErrorKind, message: impl Into<String>) -> Failure {
-        Failure { kind, message: message.into() }
+        Failure {
+            kind,
+            message: message.into(),
+        }
     }
     pub fn invalid(message: impl std::fmt::Display) -> Failure {
         Failure::new(ErrorKind::Invalid, message.to_string())
@@ -156,7 +159,10 @@ pub enum TaskState {
 
 impl TaskState {
     pub fn ended(self) -> bool {
-        matches!(self, TaskState::Done | TaskState::Failed | TaskState::Cancelled)
+        matches!(
+            self,
+            TaskState::Done | TaskState::Failed | TaskState::Cancelled
+        )
     }
 }
 
@@ -256,9 +262,13 @@ mod tests {
 
     #[test]
     fn a_start_with_only_what_is_needed() {
-        let s: ProcessStart = serde_json::from_value(json!({ "name": "a", "command": ["x"], "env": { "A": "1", "B": null } })).unwrap();
+        let s: ProcessStart = serde_json::from_value(
+            json!({ "name": "a", "command": ["x"], "env": { "A": "1", "B": null } }),
+        )
+        .unwrap();
         assert!(!s.keep && s.terminal.is_none() && s.env["B"].is_none());
-        let t: TaskRun = serde_json::from_value(json!({ "prompt": "p", "continue": "t1" })).unwrap();
+        let t: TaskRun =
+            serde_json::from_value(json!({ "prompt": "p", "continue": "t1" })).unwrap();
         assert_eq!(t.continues.as_deref(), Some("t1"));
     }
 }

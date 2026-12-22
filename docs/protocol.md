@@ -10,6 +10,7 @@ Version 1. The types are in `protocol/src/lib.rs`; this file says what they mean
 - An error carries `data.kind` (`ErrorKind`, snake_case). Clients decide by `kind`, never by the message.
 - Requests of one connection are handled in order, except slow ones, which answer when they are done.
 - A handshake with an `Origin` header is refused: web pages can't talk to the daemon.
+- A close frame is answered with one, then the socket is closed.
 - The daemon pings every 30 s. A client that hears nothing for 90 s reconnects. A client that doesn't read is dropped.
 - A frame is at most 16 MB.
 
@@ -28,6 +29,8 @@ Version 1. The types are in `protocol/src/lib.rs`; this file says what they mean
 | `extensions/<name>/` | installed extensions |
 | `devices.json` | paired devices, SHA-256 of their tokens |
 
+On unix files are `0600` and folders `0700`. On Windows the daemon creates its home and its files with access for the user, SYSTEM and administrators only, nothing inherited. A home that was there keeps its own access.
+
 ## Finding and starting the daemon
 
 A client reads `daemon.json` and connects. When there is none, or nothing answers, it runs `daepilot daemon start`, which returns once the daemon answers, and reads the file again. The binary: `DAEPILOT_BIN`, then `~/.daepilot/bin/daepilot[.exe]`, then `PATH`.
@@ -45,8 +48,8 @@ Only these are answered on a new connection. The rest get `unauthorized`. A conn
 | `app.register` | `{daemonToken, app, name, grants}` | `{token, grants}` |
 | `device.pair` | `{code, name}` | `{device, token, app, grants}` |
 
-- `app` is the app's id: 1 to 64 of `a-z 0-9 . _ -`. `name` is what the user sees, at most 60 characters.
-- `app.register` asks the person at the computer in a system dialog, outside the app, naming the app, its executable and what it asks for. No: `consent_denied`. Registering again asks again and replaces the token.
+- `app` is the app's id: 1 to 64 of `a-z 0-9 . _ -`, with a letter or digit first and last, and no device name of Windows (`con`, `com1`). `name` is what the user sees, at most 60 characters.
+- `app.register` asks the person at the computer in a system dialog, outside the app, naming the app, its executable and what it asks for. No: `consent_denied`. Registering again asks again and replaces the token. That, and removing the app, closes the connections of the app and its devices.
 - The daemon asks the OS which executable is at the other end of a local connection and keeps it with the app. A later `hello` from another executable is `unauthorized`: the client registers again. When the OS can't tell, `hello` is refused.
 - After `app.register` or `device.pair` the connection still has to say `hello`.
 - `hello` and `device.pair` never say which part was wrong.
