@@ -23,6 +23,8 @@ interface Conn {
   ws: WebSocket;
   app?: string;
   grants: Grant[];
+  /** Slow requests it waits for now. */
+  slow: number;
 }
 
 interface FakeProcess {
@@ -111,7 +113,7 @@ export class FakeDaemon {
     this.#server = server;
     server.on("connection", (ws, request) => {
       if (request.headers.origin) return ws.terminate();
-      const conn: Conn = { ws, grants: [] };
+      const conn: Conn = { ws, grants: [], slow: 0 };
       this.#conns.add(conn);
       ws.on("message", (data) => void this.#read(conn, JSON.parse(String(data))));
       ws.on("close", () => {
@@ -227,13 +229,18 @@ export class FakeDaemon {
     this.onRequest(method, params);
     if (this.cutOn.delete(method)) return conn.ws.terminate();
     let after = () => {};
+    const slow = ["task.run", "task.get", "approval.wait"].includes(method);
+    if (slow) conn.slow++;
     try {
+      if (slow && conn.slow > 256) throw new Refusal("invalid", "too many requests at once");
       const result = await this.#call(conn, method, params, (run) => (after = run));
       this.#send(conn, { id, result });
       after();
     } catch (error) {
       if (!(error instanceof Refusal)) throw error;
       this.#send(conn, { id, error: { code: -32000, message: error.message, data: { kind: error.kind } } });
+    } finally {
+      if (slow) conn.slow--;
     }
   }
 
@@ -263,6 +270,7 @@ export class FakeDaemon {
           error: null,
         };
         this.tasks.set(info.id, { app, info, waiting: new Set() });
+        await new Promise(setImmediate);
         return { task: { ...info } };
       }
       case "task.list":
