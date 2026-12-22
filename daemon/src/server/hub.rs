@@ -26,7 +26,7 @@ const FRAME_COST: usize = 64;
 #[derive(Default)]
 struct Out {
     frames: VecDeque<Frame>,
-    /// waiting, `held` included
+    /// waiting, `held` and the frame being written included
     bytes: usize,
     /// While a request is worked on in order, everything else waits here, to go out after its answer.
     held: Option<Vec<Frame>>,
@@ -176,11 +176,14 @@ impl Conn {
                 let _ = self.socket.shutdown(Shutdown::Both);
                 return;
             };
-            o.bytes = o.bytes.saturating_sub(f.len() + FRAME_COST);
+            // not held while it's sent
             drop(o);
-            if (&self.socket).write_all(&f).is_err() {
-                return self.cut(&mut lock(&self.out));
+            let sent = (&self.socket).write_all(&f).is_ok();
+            let mut o = lock(&self.out);
+            if !sent {
+                return self.cut(&mut o);
             }
+            o.bytes = o.bytes.saturating_sub(f.len() + FRAME_COST);
         }
     }
 
@@ -378,6 +381,13 @@ impl Outbox for Hub {
             return false;
         };
         self.event(event, &params).is_some_and(|f| c.push(f))
+    }
+
+    fn waiting(&self, conn: u64) -> usize {
+        self.get(conn).map_or(0, |c| {
+            let o = lock(&c.out);
+            if o.closing.is_some() { 0 } else { o.bytes }
+        })
     }
 
     fn to_app(&self, app: &str, needs: Option<Grant>, event: &str, params: Value) -> usize {
