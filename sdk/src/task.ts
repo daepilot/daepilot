@@ -61,6 +61,8 @@ export class Task<T = string> {
   #text = "";
   #readers = new Set<Reader>();
   #over = false;
+  #looking = false;
+  #lookAgain = false;
 
   /** @internal */
   constructor(link: Link, live: Map<string, Set<Task<any>>>, id: string, schema?: AnySchema) {
@@ -83,8 +85,8 @@ export class Task<T = string> {
   }
 
   /**
-   * The answer from its beginning, as it is written. What an agent or a lost connection keeps back comes at the end.
-   * `at` counts what came before; it goes back when the agent starts its answer over.
+   * The answer from its beginning, as it is written. `at` counts what came before; it goes back when the agent starts
+   * its answer over.
    */
   onText(listener: (text: string, at: number) => void): () => void {
     const reader = { read: listener, at: 0 };
@@ -92,6 +94,7 @@ export class Task<T = string> {
     queueMicrotask(() => this.#deliver());
     if (!this.#over) {
       this._follow();
+      this._look();
       this.#wait().catch(() => {});
     }
     return () => void this.#readers.delete(reader);
@@ -132,7 +135,9 @@ export class Task<T = string> {
 
   /** @internal */
   _changed(task: TaskInfo): void {
-    if (task.text?.startsWith(this.#text)) this.#text = task.text;
+    // an answer from just before the last piece we heard says nothing new
+    const old = !hasEnded(task) && this.#text.startsWith(task.text ?? "");
+    if (task.text != null && !old) this.#replace(task.text);
     this.#deliver();
     if (!hasEnded(task)) return;
     this.#over = true;
@@ -140,11 +145,36 @@ export class Task<T = string> {
     if (!this.#live.get(this.id)?.size) this.#live.delete(this.id);
   }
 
+  /** @internal Asks for what is written so far, if somebody reads it. */
+  _look(): void {
+    if (this.#over || !this.#readers.size) return;
+    this.#lookAgain = this.#looking;
+    if (this.#looking) return;
+    this.#looking = true;
+    this.info()
+      .then((task) => this._changed(task))
+      .catch(() => {})
+      .finally(() => {
+        this.#looking = false;
+        if (this.#lookAgain) this._look();
+      });
+  }
+
+  #replace(text: string): void {
+    const known = this.#text;
+    let same = 0;
+    while (same < known.length && same < text.length && known[same] === text[same]) same++;
+    // not between the halves of one character
+    if (same < known.length && /[\ud800-\udbff]/.test(known[same - 1] ?? "")) same--;
+    this.#text = text;
+    for (const reader of this.#readers) reader.at = Math.min(reader.at, same);
+  }
+
   /** @internal */
   _wrote(at: number, text: string): void {
     const known = this.#text;
-    // A gap: the whole text comes with the end.
-    if (at > known.length) return;
+    // a gap: something was written while there was no connection
+    if (at > known.length) return this._look();
     const overlap = Math.min(known.length - at, text.length);
     if (known.slice(at, at + overlap) !== text.slice(0, overlap)) {
       this.#text = known.slice(0, at) + text;
@@ -195,6 +225,11 @@ export class Tasks {
 
   changed({ task }: { task: TaskInfo }): void {
     for (const t of [...(this.#live.get(task.id) ?? [])]) t._changed(task);
+  }
+
+  /** Connected again. */
+  back(): void {
+    for (const same of this.#live.values()) for (const task of same) task._look();
   }
 
   wrote({ id, at, text }: { id: string; at: number; text: string }): void {

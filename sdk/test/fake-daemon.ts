@@ -183,7 +183,9 @@ export class FakeDaemon {
   }
 
   writeText(id: string, at: number, text: string): void {
-    this.event(this.tasks.get(id)!.app, "task.text", { id, at, text });
+    const task = this.tasks.get(id)!;
+    task.info.text = (task.info.text ?? "").slice(0, at) + text;
+    this.event(task.app, "task.text", { id, at, text });
   }
 
   process(name: string): FakeProcess {

@@ -133,7 +133,10 @@ export class Daepilot {
     this.approvals = new Approvals(link);
     this.extensions = new Extensions(link);
     this.remote = new Remote(link);
-    link.onBack = () => this.process._back();
+    link.onBack = () => {
+      this.process._back();
+      this.#tasks.back();
+    };
     link.onEvent = (method, params) => {
       switch (method) {
         case "process.output":

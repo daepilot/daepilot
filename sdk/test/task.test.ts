@@ -111,6 +111,33 @@ test("no text is lost or repeated over a lost connection", async () => {
   assert.equal(text, "abcdefghi");
 });
 
+test("what was written while the app was away is there at once", async () => {
+  const { id } = await daepilot.run("hi");
+  daemon.writeText(id, 0, "abc");
+  await daepilot.close();
+  daemon.writeText(id, 3, "def");
+  daepilot = await connect(options);
+  let text = "";
+  daepilot.task(id).onText((piece) => (text += piece));
+  await waitFor(() => text === "abcdef");
+  daemon.drop();
+  await waitFor(() => daemon.connections === 0);
+  daemon.writeText(id, 6, "ghi");
+  await waitFor(() => text === "abcdefghi");
+  daemon.writeText(id, 9, "jkl");
+  await waitFor(() => text === "abcdefghijkl");
+});
+
+test("a final answer that differs from what was written", async () => {
+  const task = await daepilot.run("hi");
+  const pieces: [string, number][] = [];
+  task.onText((text, at) => pieces.push([text, at]));
+  daemon.writeText(task.id, 0, "one two");
+  daemon.finishTask(task.id, { text: "one three" });
+  assert.equal(await task.result(), "one three");
+  assert.deepEqual(pieces, [["one two", 0], ["hree", 5]]);
+});
+
 test("an answer that starts over", async () => {
   const task = await daepilot.run("hi");
   const pieces: [string, number][] = [];
