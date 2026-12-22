@@ -1,0 +1,117 @@
+/** The messages of docs/protocol.md, mirrored by hand from protocol/src/lib.rs. */
+
+export const PROTOCOL = 1;
+
+/** What the user lets an app do. Asked once, in a system dialog. */
+export type Grant = "run" | "folder" | "process" | "extension" | "remote";
+
+export interface Hello {
+  protocol: number;
+  version: string;
+  app: string;
+  grants: Grant[];
+}
+
+export interface DaemonStatus {
+  version: string;
+  protocol: number;
+  pid: number;
+  startedAt: number;
+  connections: number;
+  busy: number;
+  draining: boolean;
+}
+
+export interface TerminalSize {
+  cols: number;
+  rows: number;
+}
+
+export interface ProcessInfo {
+  name: string;
+  /** This run of it: a later process of the same name has another id. */
+  id: string;
+  pid: number | null;
+  command: string[];
+  folder: string | null;
+  terminal: TerminalSize | null;
+  keep: boolean;
+  startedAt: number;
+  running: boolean;
+  exitCode: number | null;
+  /** Nothing it started is left either; null: can't tell. */
+  treeGone: boolean | null;
+  attached: number;
+  /** Per stream: the offset of the oldest byte still kept, and of the next byte. */
+  kept: [oldest: number, next: number][];
+}
+
+export type TaskState = "queued" | "running" | "done" | "failed" | "cancelled";
+
+export interface TaskInfo {
+  id: string;
+  agent: string;
+  state: TaskState;
+  createdAt: number;
+  endedAt: number | null;
+  text: string | null;
+  data: unknown;
+  error: { kind: string; message: string } | null;
+}
+
+export interface AgentInfo {
+  id: string;
+  name: string;
+  installed: boolean;
+  version: string | null;
+  /** null: can't tell without running it. */
+  loggedIn: boolean | null;
+}
+
+export interface ApprovalAsk {
+  tool: string;
+  input: unknown;
+  canAlways?: boolean;
+  /** The asker's own data, given back untouched. */
+  context?: unknown;
+}
+
+export interface Approval extends ApprovalAsk {
+  id: string;
+  /** The task it belongs to, when the daemon asks for one. */
+  task: string | null;
+  askedAt: number;
+}
+
+export type Answer = "allow" | "always" | "deny";
+/** `withdrawn`: nobody waits for the answer any more. */
+export type Choice = Answer | "withdrawn";
+
+export interface ExtensionInfo {
+  name: string;
+  version: string;
+  app: string;
+  state: "stopped" | "starting" | "running" | "failed";
+  error: string | null;
+  grants: Grant[];
+}
+
+export interface RemoteInfo {
+  enabled: boolean;
+  urls: string[];
+}
+
+export interface Invite {
+  code: string;
+  expiresAt: number;
+  urls: string[];
+}
+
+export interface DeviceInfo {
+  id: string;
+  name: string;
+  grants: Grant[];
+  pairedAt: number;
+  seenAt: number | null;
+  connected: boolean;
+}
