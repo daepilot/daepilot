@@ -22,6 +22,8 @@ type Answer = Result<Value, Failure>;
 const SLOW_MAX: usize = 256;
 /// What a queued frame costs besides its bytes.
 const FRAME_COST: usize = 64;
+/// Bytes that may wait for a connection before its `hello`.
+const STRANGER_QUEUE: usize = 1024 * 1024;
 
 #[derive(Default)]
 struct Out {
@@ -95,7 +97,8 @@ impl Conn {
             return false;
         }
         o.bytes += f.len() + FRAME_COST;
-        if o.bytes > self.queue_max {
+        let stranger = self.caller.get().is_none();
+        if o.bytes > self.queue_max || (stranger && o.bytes > STRANGER_QUEUE) {
             // it doesn't read
             self.cut(o);
             return false;

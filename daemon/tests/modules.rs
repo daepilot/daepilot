@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{Client, Home, kind, wait_for};
+use common::{Client, Home, MAX, kind, wait_for};
 use daepilot::module::*;
 use daepilot::server::{Daemon, Limits, Modules, Options, serve};
 use daepilot_protocol::{ErrorKind, Failure, Grant};
@@ -519,21 +519,34 @@ fn an_extension_and_a_device() {
 }
 
 #[test]
-fn a_stranger_from_the_network_sends_little() {
+fn a_stranger_sends_little() {
+    use std::io::Write;
     let t = start(Limits::default());
-    let mut c = Client::to(t.network, "").unwrap();
-    c.send(
-        "device.pair",
-        json!({ "code": "x".repeat(100_000), "name": "p" }),
-    );
-    assert!(c.ended());
-    // too many of them: the next one isn't let in, until one leaves
-    let mut all: Vec<_> = (0..32)
-        .map(|_| Client::to(t.network, "").unwrap())
-        .collect();
-    assert!(Client::to(t.network, "").is_err());
-    all.pop();
-    wait_for("a free place", || Client::to(t.network, "").is_ok());
+    // from this computer it may be another user's
+    for (port, max) in [(t.network, 32), (t.home.port(), 256)] {
+        let mut c = Client::to(port, "").unwrap();
+        let begun = Instant::now();
+        c.send(
+            "device.pair",
+            json!({ "code": "x".repeat(100_000), "name": "p" }),
+        );
+        assert!(c.ended() && begun.elapsed() < Duration::from_secs(5));
+        // nor does much wait for one that asks and never reads
+        let c = Client::to(port, "").unwrap();
+        c.socket.set_write_timeout(Some(MAX)).unwrap();
+        let ping = [&[0x89, 0xFD, 0, 0, 0, 0][..], &[0; 125]].concat();
+        let pings = ping.repeat(1000);
+        assert!((0..200).any(|_| (&c.socket).write_all(&pings).is_err()));
+        // too many of them: the next one isn't let in, until one leaves
+        wait_for("those to go", || {
+            let mut all: Vec<_> = (0..max).map(|_| Client::to(port, "")).collect();
+            all.iter().all(Result::is_ok) && Client::to(port, "").is_err() && {
+                all.pop();
+                wait_for("a free place", || Client::to(port, "").is_ok());
+                true
+            }
+        });
+    }
 }
 
 #[test]

@@ -12,7 +12,7 @@ Version 1. The types are in `protocol/src/lib.rs`; this file says what they mean
 - A handshake with an `Origin` header is refused: web pages can't talk to the daemon.
 - A close frame is answered with one, then the socket is closed.
 - The daemon pings every 30 s. A client that hears nothing for 90 s reconnects. A client that doesn't read is dropped.
-- A frame is at most 16 MB.
+- A frame is at most 16 MB, and 64 KB before `hello`. At most 256 connections from this computer and 32 from the network may be waiting for their `hello`; the next one is hung up on.
 
 ## Files
 

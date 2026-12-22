@@ -23,8 +23,9 @@ const BEFORE_HELLO: [&str; 3] = ["hello", "app.register", "device.pair"];
 /// Refused while draining, as `app.register` is.
 const NEW_WORK: [&str; 3] = ["process.start", "task.run", "extension.start"];
 
-/// Connections from the network waiting for their `hello`, and the largest message of one.
-const STRANGERS_MAX: usize = 32;
+/// Connections waiting for their `hello`, from this computer (any user's) and from the network, and the largest
+/// message of one.
+const STRANGERS_MAX: [usize; 2] = [256, 32];
 const STRANGER_MESSAGE_MAX: usize = 64 * 1024;
 
 type Answer = Result<Value, Failure>;
@@ -56,12 +57,10 @@ impl Read for From<'_> {
 
 /// Serves a connection until it ends. `network`: it came from another computer.
 pub fn speak(server: &Arc<Server>, socket: TcpStream, network: bool) {
-    let mut stranger = None;
-    if network {
-        stranger = Count::of(&server.strangers, STRANGERS_MAX);
-        if stranger.is_none() {
-            return;
-        }
+    let from = usize::from(network);
+    let mut stranger = Count::of(&server.strangers[from], STRANGERS_MAX[from]);
+    if stranger.is_none() {
+        return;
     }
     let Ok(rest) = ws::accept(&socket, server.limits.write) else {
         return;
@@ -72,14 +71,9 @@ pub fn speak(server: &Arc<Server>, socket: TcpStream, network: bool) {
     if server.stopping() {
         conn.close(1001);
     }
-    let max = if network {
-        STRANGER_MESSAGE_MAX
-    } else {
-        ws::MESSAGE_MAX
-    };
     let mut from = ws::Reader::new(
         BufReader::new(Cursor::new(rest).chain(From(&conn))),
-        max,
+        STRANGER_MESSAGE_MAX,
         true,
     );
     let code = loop {
