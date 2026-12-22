@@ -23,12 +23,18 @@ const KEPT: Duration = Duration::from_secs(5 * 60);
 const WAIT_MAX: Duration = Duration::from_secs(60);
 /// How often a task that waits is asked whether it still does.
 const LOOK: Duration = Duration::from_millis(200);
+/// What one app may have waiting for an answer, and how many of its answers are kept.
+const WAITING_MAX: usize = 1000;
+const WAITING_BYTES: usize = 32 * 1024 * 1024;
+const ANSWERS_MAX: usize = 1000;
 /// The most a person is shown of a tool's input.
 const SHOWN: usize = 1500;
 
 struct Entry {
     app: String,
     approval: Approval,
+    /// of what the app put in it
+    bytes: usize,
     /// asked in a system dialog: no app answers it
     person: bool,
     /// since when its app has no connection
@@ -110,6 +116,7 @@ impl Approvals {
         app: &str,
         task: Option<&str>,
         ask: ApprovalAsk,
+        bytes: usize,
         person: bool,
     ) -> Option<Approval> {
         let approval = Approval {
@@ -130,6 +137,7 @@ impl Approvals {
                 Entry {
                     app: app.into(),
                     approval: approval.clone(),
+                    bytes,
                     person,
                     alone: None,
                     answer: None,
@@ -177,13 +185,20 @@ impl Approvals {
             }
             e.answer = Some((choice, Instant::now()));
             // the answer is all that's still needed of it
-            e.approval.ask.input = Value::Null;
+            e.bytes = 0;
+            let ask = &mut e.approval.ask;
+            (ask.input, ask.context) = (Value::Null, Value::Null);
+            let tool = std::mem::take(&mut ask.tool);
             if let (Choice::Always, Some(task)) = (choice, e.approval.task.clone()) {
-                let tool = e.approval.ask.tool.clone();
                 st.always
                     .entry((app.into(), task))
                     .or_default()
                     .insert(tool);
+            }
+            let old = |(n, e): (&u64, &Entry)| (e.app == app && e.answer.is_some()).then_some(*n);
+            let answered: Vec<u64> = st.prompts.iter().filter_map(old).collect();
+            if answered.len() > ANSWERS_MAX {
+                st.prompts.remove(&answered[0]);
             }
         }
         self.changed.notify_all();
@@ -337,7 +352,7 @@ impl Approver for Approvals {
             return Choice::Allow;
         }
         let (text, detail) = question(&ask);
-        let Some(Approval { id, .. }) = self.put(app, Some(task), ask, !own) else {
+        let Some(Approval { id, .. }) = self.put(app, Some(task), ask, 0, !own) else {
             return Choice::Withdrawn;
         };
         let end = |choice| {
@@ -393,8 +408,10 @@ impl Module for Approvals {
     fn call(&self, who: &Caller, method: &str, params: Value) -> Result<Value, Failure> {
         match method {
             "approval.ask" => {
+                let bytes = params.to_string().len();
                 let ask: ApprovalAsk = serde_json::from_value(params).map_err(Failure::invalid)?;
-                let approval = self.put(&who.app, None, ask, false);
+                self.room(&who.app, bytes)?;
+                let approval = self.put(&who.app, None, ask, bytes, false);
                 let approval = approval
                     .ok_or_else(|| Failure::new(ErrorKind::Draining, "the daemon is stopping"))?;
                 Ok(json!({ "approval": approval }))
@@ -457,6 +474,20 @@ impl Module for Approvals {
 }
 
 impl Approvals {
+    /// Whether `app` may put up one more, of `bytes`.
+    fn room(&self, app: &str, bytes: usize) -> Result<(), Failure> {
+        let st = self.lock();
+        let waiting = st
+            .prompts
+            .values()
+            .filter(|e| e.app == app && e.answer.is_none());
+        let (n, all) = waiting.fold((0, bytes), |(n, all), e| (n + 1, all + e.bytes));
+        if n >= WAITING_MAX || all > WAITING_BYTES {
+            return Err(Failure::invalid("too many prompts wait for an answer"));
+        }
+        Ok(())
+    }
+
     fn once(&self, who: &Caller, id: &str, choice: Choice) -> Result<Value, Failure> {
         match self.end(&who.app, id, choice, true)? {
             (_, true) => Ok(json!({})),
@@ -584,6 +615,41 @@ mod tests {
         );
         assert!(w.out.events.lock().unwrap().iter().all(|e| e.0 == "a"));
         assert_eq!(w.asked(), 0);
+    }
+
+    #[test]
+    fn prompts_and_answers_do_not_pile_up() {
+        let w = World::new(None);
+        let a = made(&w, GONE);
+        let me = caller(1, "a", P);
+        let ask = |who: &Caller, input: Value| {
+            let params = json!({ "tool": "x", "input": input, "context": "c".repeat(100) });
+            a.call(who, "approval.ask", params)
+                .map(|r| r["approval"]["id"].as_str().unwrap().to_string())
+                .map_err(|e| e.kind)
+        };
+        let big = json!("y".repeat(15 << 20));
+        let ids = [
+            ask(&me, big.clone()).unwrap(),
+            ask(&me, big.clone()).unwrap(),
+        ];
+        assert_eq!(ask(&me, big.clone()), Err(ErrorKind::Invalid));
+        // another app has room of its own, and an answer makes some
+        assert!(ask(&caller(2, "b", P), big.clone()).is_ok());
+        assert_eq!(answer(&a, &me, &ids[0], "deny"), Ok(json!({})));
+        assert!(ask(&me, big).is_ok());
+        for _ in 0..ANSWERS_MAX + 10 {
+            let id = ask(&me, json!(1)).unwrap();
+            assert_eq!(answer(&a, &me, &id, "deny"), Ok(json!({})));
+        }
+        let st = a.lock();
+        let answered = st.prompts.values().filter(|e| e.answer.is_some());
+        assert!(
+            answered
+                .clone()
+                .all(|e| e.approval.ask.context.is_null() && e.approval.ask.tool.is_empty())
+        );
+        assert_eq!(answered.count(), ANSWERS_MAX);
     }
 
     #[test]

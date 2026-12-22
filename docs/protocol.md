@@ -145,6 +145,7 @@ Events, to the app's connections that hold `run`:
 - A prompt is answered once: `allow`, `always` or `deny`. A second answer is `not_found`. `always` to a prompt without `canAlways` is `invalid`.
 - `wait` holds for at most 60000 ms. It gives the answer for 5 minutes after it was given; `withdrawn` counts as one.
 - An app that holds `process` answers its own prompts, from any of its connections or devices. For any other app the daemon asks in a system dialog, so an app can't say yes for the user.
+- An app may have 1000 prompts and 32 MB of them waiting for an answer; one more is `invalid`. Its last 1000 answers are kept.
 - A prompt ends when its asker has no connection for 30 s, or its task ends.
 - `always` holds for the same tool in the same task's conversation, until the daemon stops. For a prompt an app put up itself, the app remembers it.
 - A prompt asked in a system dialog is listed too, but `answer` and `withdraw` are `forbidden` for it.
