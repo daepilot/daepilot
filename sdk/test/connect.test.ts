@@ -6,6 +6,7 @@ import { createServer, type AddressInfo } from "node:net";
 import { join } from "node:path";
 import { afterEach, beforeEach, test } from "node:test";
 import { connect, VERSION } from "../src/index.ts";
+import { Socket } from "../src/socket.ts";
 import { FakeDaemon, waitFor } from "./fake-daemon.ts";
 
 const quiz = { app: "word-quiz", name: "Word Quiz" };
@@ -171,6 +172,14 @@ test("a no while coming back ends everything, without asking twice", async () =>
   await assert.rejects(daepilot.agents(), { kind: "consent_denied" });
   assert.equal(daemon.asked.length, 2);
   await daepilot.close();
+});
+
+test("asking on a connection that is already gone fails", async () => {
+  await (await connect(quiz)).close();
+  const socket = await Socket.open(daemon.url, { event() {}, request() {} }, new AbortController().signal);
+  daemon.drop();
+  await socket.close();
+  await assert.rejects(socket.request("app.register"), { kind: "disconnected" });
 });
 
 test("close ends what waits", async () => {

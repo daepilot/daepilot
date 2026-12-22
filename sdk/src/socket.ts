@@ -104,6 +104,7 @@ export class Socket {
   }
 
   send(call: Call): void {
+    if (this.#over) return call.fail(new DaepilotError("disconnected", `${call.method}: the connection was lost`));
     this.#calls.set(call.id, call);
     // A closing socket would drop it silently; it comes back unsent when it is over.
     if (this.#ws.readyState !== WebSocket.OPEN) return;
