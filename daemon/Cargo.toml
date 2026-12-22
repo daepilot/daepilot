@@ -1,0 +1,9 @@
+[package]
+name = "daepilot"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "pilot"
+path = "src/main.rs"
