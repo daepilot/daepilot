@@ -8,7 +8,7 @@ use daepilot_protocol::{
     Approval, ApprovalAsk, Choice, ErrorKind, Failure, Grant, PROTOCOL, Process, ProcessStart,
     Terminal,
 };
-use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
+use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -43,6 +43,7 @@ struct Running {
     input: Mutex<Option<Box<dyn Write + Send>>>,
     master: Option<Mutex<Box<dyn MasterPty + Send>>>,
     state: Mutex<Ran>,
+    killed: AtomicBool,
 }
 
 /// What changes while it runs. One lock, so that output, exit and attaching have one order.
@@ -534,7 +535,7 @@ impl Shared {
             if let Some(f) = &start.folder {
                 cmd.cwd(f);
             }
-            let mut child = pair.slave.spawn_command(cmd).map_err(Failure::invalid)?;
+            let child = pair.slave.spawn_command(cmd).map_err(Failure::invalid)?;
             drop(pair.slave);
             let out = pair.master.try_clone_reader().map_err(Failure::internal)?;
             let input = pair.master.take_writer().map_err(Failure::internal)?;
@@ -544,13 +545,14 @@ impl Shared {
                 input: Mutex::new(Some(input)),
                 master: Some(Mutex::new(pair.master)),
                 state: state(1),
+                killed: AtomicBool::new(false),
                 start,
             });
             // the pseudo terminal's output stays open after the exit: what is on its way gets a moment
             self.read(&r, 0, out);
             let (s, x) = (self.clone(), r.clone());
             thread::spawn(move || {
-                let code = child.wait().ok().map(|c| c.exit_code() as i32 as i64);
+                let code = x.reap(child);
                 thread::sleep(Duration::from_millis(200));
                 x.end(&s, code);
             });
@@ -578,6 +580,7 @@ impl Shared {
                 ),
                 master: None,
                 state: state(2),
+                killed: AtomicBool::new(false),
                 start,
             });
             let readers = [
@@ -586,7 +589,7 @@ impl Shared {
             ];
             let (s, x) = (self.clone(), r.clone());
             thread::spawn(move || {
-                let code = child.wait().ok().and_then(|c| c.code()).map(i64::from);
+                let code = x.reap(Box::new(child));
                 readers.into_iter().for_each(|t| drop(t.join()));
                 x.end(&s, code);
             });
@@ -746,31 +749,26 @@ impl Running {
         }
     }
 
-    /// The process this fake started, and what that started: whether it's gone.
+    /// Ends the process, not what that started: the tests' commands start nothing. Whether it's gone.
     fn kill(&self) -> bool {
-        let Some(pid) = self.pid.filter(|_| self.runs()) else {
-            return true;
-        };
-        let pid = pid.to_string();
-        // no pipes: another child made at the same moment could hold them open
-        let run = |program: &str, args: &[&str]| {
-            let mut cmd = Command::new(program);
-            cmd.args(args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            let _ = cmd.status();
-        };
-        if cfg!(windows) {
-            run("taskkill", &["/PID", &pid, "/T", "/F"]);
-        } else {
-            run("pkill", &["-KILL", "-P", &pid]);
-            run("kill", &["-KILL", &pid]);
-        }
+        self.killed.store(true, SeqCst);
         let began = Instant::now();
         while self.runs() && began.elapsed() < Duration::from_secs(5) {
             thread::sleep(Duration::from_millis(10));
         }
         !self.runs()
+    }
+
+    /// Its exit code, once it ended or was killed.
+    fn reap(&self, mut child: Box<dyn Child + Send + Sync>) -> Option<i64> {
+        loop {
+            if let Some(status) = child.try_wait().ok()? {
+                return Some(status.exit_code() as i32 as i64);
+            }
+            if self.killed.load(SeqCst) {
+                let _ = child.kill();
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 }
