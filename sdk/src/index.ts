@@ -1,2 +1,2 @@
-/** The daepilot SDK. The API isn't settled yet: see "첫 조각" in the README. */
+/** The daepilot SDK. The API isn't settled yet. */
 export const VERSION = "0.0.0";
