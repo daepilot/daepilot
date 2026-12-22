@@ -26,8 +26,11 @@ pub const KEEP_PIPE: usize = 8 * 1024 * 1024;
 const WINDOW: Duration = Duration::from_millis(16);
 pub const PIECE: usize = 64 * 1024;
 /// A stream isn't read further while an attached connection has more than this still to be sent: what it is due is
-/// never cut off. Far below what is kept. Sending never blocks, so this is short.
+/// never cut off. Far below what is kept.
 const LAG: u64 = 256 * 1024;
+/// A connection gets nothing more while this much is on its way to it: one that reads slower than the process writes
+/// slows the process down. One that doesn't read at all is dropped by the server.
+const ON_ITS_WAY: usize = 4 * 1024 * 1024;
 /// How long the last output may take once the process has ended: something it started may hold its output open.
 const DRAIN: Duration = Duration::from_secs(2);
 
@@ -127,12 +130,14 @@ impl State {
     }
 
     fn unsent(&self) -> bool {
-        (0..self.streams.len()).any(|s| self.lag(s) > 0)
+        let exit = self.ended.is_some() && self.attached.iter().any(|a| a.live && !a.told_exit);
+        exit || (0..self.streams.len()).any(|s| self.lag(s) > 0)
     }
 
-    /// The next event, and who gets it: what lies before `until`, or a full piece. Its place moves on.
-    fn next(&mut self, until: &[u64]) -> Option<(u64, Event)> {
-        for a in self.attached.iter_mut().filter(|a| a.live) {
+    /// The next event, and who gets it: what lies before `until`, or a full piece. Its place moves on. Connections
+    /// that have no `room` are passed over.
+    fn next(&mut self, until: &[u64], room: impl Fn(u64) -> bool) -> Option<(u64, Event)> {
+        for a in self.attached.iter_mut().filter(|a| a.live && room(a.conn)) {
             for (stream, s) in self.streams.iter().enumerate() {
                 let at = a.next[stream].max(s.start);
                 let unsent = (s.end() - at) as usize;
@@ -349,7 +354,8 @@ impl Proc {
             if due <= now && st.unsent() {
                 (until, last) = (st.ends(), Some(now));
             }
-            if let Some((conn, event)) = st.next(&until) {
+            // without room for what is unsent it is tried again after `WINDOW`
+            if let Some((conn, event)) = st.next(&until, |c| out.waiting(c) < ON_ITS_WAY) {
                 st.sending = Some(conn);
                 drop(st);
                 let there = self.send(out, conn, event);
@@ -361,7 +367,7 @@ impl Proc {
                 self.feed.changed.notify_all();
                 continue;
             }
-            if st.forgotten {
+            if st.forgotten && !st.unsent() {
                 return false;
             }
             let end = match (st.ended, st.alone) {
