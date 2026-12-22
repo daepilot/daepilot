@@ -48,7 +48,7 @@ Only these are answered on a new connection. The rest get `unauthorized`. A conn
 | `app.register` | `{daemonToken, app, name, grants}` | `{token, grants}` |
 | `device.pair` | `{code, name}` | `{device, token, app, grants}` |
 
-- `app` is the app's id: 1 to 64 of `a-z 0-9 . _ -`, with a letter or digit first and last, and no device name of Windows (`con`, `com1`). `name` is what the user sees, at most 60 characters.
+- `app` is the app's id: 1 to 64 of `a-z 0-9 . _ -`, with a letter or digit first and last, and no device name of Windows (`con`, `com1`). `name` is what the user sees, at most 60 characters, without `“` and `”`, and not `daepilot`.
 - `app.register` asks the person at the computer in a system dialog, outside the app, naming the app, its executable and what it asks for, and the app it takes the place of when the id was registered with another name or executable. No: `consent_denied`. Registering again asks again and replaces the token. That, and removing the app, closes the connections of the app and its devices; its running extensions start again with the grants it has now.
 - The daemon asks the OS which executable is at the other end of a local connection and keeps it with the app. A later `hello` from another executable is `unauthorized`: the client registers again. When the OS can't tell, `hello` is refused.
 - After `app.register` or `device.pair` the connection still has to say `hello`.
@@ -171,6 +171,7 @@ A program of its own that the daemon keeps running, so it works while the app is
 | `extension.call` | `{name, method, params}` | what the extension answers |
 
 - `name` is 1 to 40 of `a-z 0-9 _ -`, starting with a letter or digit, and unique over all apps: another app's is `exists`.
+- `version` is 1 to 64 of `a-z A-Z 0-9 . + - _`.
 - `command` is at most 500 characters. Its first part is looked for in `PATH`, or in the folder when it has a `/`.
 - An extension's grants are part of its app's, never `extension` or `remote`.
 - The folder is at most 256 MB and 50000 files, without links that lead out of it. Installing again replaces it.

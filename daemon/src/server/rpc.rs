@@ -452,7 +452,11 @@ fn register(server: &Server, conn: &Conn, params: Value) -> Answer {
         let what = "app is 1 to 64 of a-z 0-9 . _ - and starts and ends with a letter or digit";
         return Err(Failure::invalid(what));
     }
-    let what = || Failure::invalid(format!("name is 1 to {NAME_MAX} visible characters"));
+    let what = || {
+        Failure::invalid(format!(
+            "name is 1 to {NAME_MAX} visible characters, none of \u{201c}\u{201d}, and not daepilot"
+        ))
+    };
     let name = valid_name(&r.name).ok_or_else(what)?;
     r.grants.sort();
     r.grants.dedup();
@@ -518,7 +522,11 @@ struct Pair {
 
 fn pair(server: &Server, params: Value) -> Answer {
     let p: Pair = read(params)?;
-    let what = || Failure::invalid(format!("name is 1 to {NAME_MAX} visible characters"));
+    let what = || {
+        Failure::invalid(format!(
+            "name is 1 to {NAME_MAX} visible characters, none of \u{201c}\u{201d}, and not daepilot"
+        ))
+    };
     let name = valid_name(&p.name).ok_or_else(what)?;
     let gate = server
         .devices
