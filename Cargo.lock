@@ -57,7 +57,9 @@ name = "daepilot-client"
 version = "0.0.0"
 dependencies = [
  "base64",
+ "daepilot-client",
  "daepilot-protocol",
+ "portable-pty",
  "serde",
  "serde_json",
 ]

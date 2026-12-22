@@ -1,0 +1,744 @@
+//! The connection: made, kept, made again, and what goes over it.
+
+use crate::home::{self, DaemonInfo};
+use crate::{Error, Exit, Link, OnExit, OnOutput, Options, Output, ws};
+use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+use daepilot_protocol::{ErrorKind, Failure, Grant, PROTOCOL, Process};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::io::{BufReader, Write};
+use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, mpsc};
+use std::thread::{self, ThreadId};
+use std::time::{Duration, Instant};
+
+/// The daemon pings every 30 s: this long without a word and the connection is dead.
+const SILENCE: Duration = Duration::from_secs(90);
+const HELLO_MAX: Duration = Duration::from_secs(10);
+const WRITE_MAX: Duration = Duration::from_secs(10);
+const START_WAIT: Duration = Duration::from_secs(60);
+/// Registering closes the connections of the app's other copies a moment before the new token is written.
+const TOKEN_CHANGES: Duration = Duration::from_secs(1);
+const RETRY_FIRST: Duration = Duration::from_millis(200);
+const RETRY_LAST: Duration = Duration::from_secs(60);
+
+/// A callback that panicked must not take the connection with it.
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+type Answer = Result<Value, Failure>;
+
+/// An open connection that said hello.
+pub struct Conn {
+    stream: Mutex<TcpStream>,
+    /// requests waiting for their answer; None once the connection has ended
+    waiting: Mutex<Option<HashMap<u64, mpsc::Sender<Answer>>>>,
+    next: AtomicU64,
+    reader: OnceLock<ThreadId>,
+    /// told once it has ended
+    over: mpsc::Sender<()>,
+}
+
+impl Conn {
+    fn send(&self, opcode: u8, payload: &[u8]) -> Result<(), Error> {
+        if payload.len() > ws::FRAME_MAX {
+            return Err(Error::Refused(Failure::invalid(
+                "more than 16 MB in one message",
+            )));
+        }
+        let frame = ws::frame(opcode, payload, Some((ws::random() as u32).to_le_bytes()));
+        let mut stream = lock(&self.stream);
+        stream.write_all(&frame).map_err(|e| {
+            // half a frame may be out: nothing after it would be understood
+            let _ = stream.shutdown(Shutdown::Both);
+            Error::Offline(e.to_string())
+        })
+    }
+
+    pub fn notify(&self, method: &str, params: Value) -> Result<(), Error> {
+        self.send(
+            ws::TEXT,
+            json!({ "jsonrpc": "2.0", "method": method, "params": params })
+                .to_string()
+                .as_bytes(),
+        )
+    }
+
+    pub fn call(&self, method: &str, params: Value, max: Duration) -> Result<Value, Error> {
+        if self.reader.get() == Some(&thread::current().id()) {
+            return Err(Error::Offline(format!(
+                "{method} asked for in a callback, where its answer can't be read"
+            )));
+        }
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::channel();
+        match lock(&self.waiting).as_mut() {
+            Some(w) => w.insert(id, tx),
+            None => return Err(Error::Offline("not connected to daepilot".into())),
+        };
+        let message = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        let answer = self
+            .send(ws::TEXT, message.to_string().as_bytes())
+            .and_then(|()| match rx.recv_timeout(max) {
+                Ok(answer) => answer.map_err(Error::Refused),
+                Err(mpsc::RecvTimeoutError::Timeout) => Err(Error::Timeout),
+                Err(mpsc::RecvTimeoutError::Disconnected) => Err(Error::Lost),
+            });
+        if let Some(w) = lock(&self.waiting).as_mut() {
+            w.remove(&id);
+        }
+        answer
+    }
+
+    fn alive(&self) -> bool {
+        lock(&self.waiting).is_some()
+    }
+
+    /// Ends it, whoever does so first. Its reading thread may stay a while: on Windows a read that waits isn't woken by
+    /// a shutdown of the same side. What it still delivers does no harm (`Track::output` knows how far the output got).
+    fn shut(&self) {
+        let _ = lock(&self.stream).shutdown(Shutdown::Both);
+        // whoever waits for an answer hears of it
+        lock(&self.waiting).take();
+        let _ = self.over.send(());
+    }
+}
+
+/// A connection that hasn't said hello yet: one request at a time.
+struct Early {
+    stream: TcpStream,
+    reader: BufReader<TcpStream>,
+    kept: Vec<u8>,
+}
+
+impl Early {
+    /// `silence`: how long the daemon may say nothing at all.
+    fn call(&mut self, method: &str, params: Value, silence: Duration) -> Result<Value, Error> {
+        let offline = |e: std::io::Error| Error::Offline(e.to_string());
+        let mask = || Some((ws::random() as u32).to_le_bytes());
+        // on the handle that reads: on Windows a cloned socket has a timeout of its own
+        self.reader
+            .get_ref()
+            .set_read_timeout(Some(silence))
+            .map_err(offline)?;
+        let message = json!({ "jsonrpc": "2.0", "id": 0, "method": method, "params": params });
+        self.stream
+            .write_all(&ws::frame(ws::TEXT, message.to_string().as_bytes(), mask()))
+            .map_err(offline)?;
+        loop {
+            match ws::read(&mut self.reader, &mut self.kept).map_err(offline)? {
+                (ws::TEXT, data) => {
+                    let v: Value = serde_json::from_slice(&data).unwrap_or_default();
+                    if v["id"] == 0 {
+                        return answer_of(v).map_err(Error::Refused);
+                    }
+                }
+                (ws::PING, data) => {
+                    self.stream
+                        .write_all(&ws::frame(ws::PONG, &data, mask()))
+                        .map_err(offline)?;
+                }
+                (ws::CLOSE, _) => {
+                    return Err(Error::Offline("daepilot closed the connection".into()));
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn answer_of(mut v: Value) -> Answer {
+    match v.get("error") {
+        Some(e) if !e.is_null() => Err(Failure::from_wire(e)),
+        _ => Ok(v["result"].take()),
+    }
+}
+
+/// Where a process's output goes and how far it got.
+struct Sink {
+    /// per stream: the next byte expected
+    next: Vec<u64>,
+    on_output: OnOutput,
+}
+
+struct Track {
+    name: String,
+    /// which run of that name; set once the daemon has said so
+    id: OnceLock<String>,
+    sink: Mutex<Sink>,
+    on_exit: Mutex<Option<OnExit>>,
+}
+
+impl Track {
+    fn output(&self, stream: usize, at: u64, data: Vec<u8>) {
+        let sink = &mut *lock(&self.sink);
+        if stream >= sink.next.len() {
+            sink.next.resize(stream.min(7) + 1, 0);
+        }
+        let Some(next) = sink.next.get_mut(stream) else {
+            return;
+        };
+        let end = at + data.len() as u64;
+        if end <= *next {
+            return;
+        }
+        // what was had already is cut off
+        let had = next.saturating_sub(at) as usize;
+        let data = if had == 0 { data } else { data[had..].to_vec() };
+        *next = end;
+        (sink.on_output)(Output {
+            stream,
+            at: at + had as u64,
+            data,
+        });
+    }
+
+    fn is(&self, id: &Value) -> bool {
+        self.id.get().is_none_or(|mine| id.as_str() == Some(mine))
+    }
+}
+
+#[derive(Default)]
+struct State {
+    closed: bool,
+    away: bool,
+    /// how the latest try went; None before the first is over
+    tried: Option<Result<(), Error>>,
+    /// the user was asked and this came of it: not asked again by this client
+    asked: Option<Error>,
+}
+
+type OnEvent = Arc<dyn Fn(&str, &Value) + Send + Sync>;
+
+pub struct Inner {
+    options: Options,
+    conn: Mutex<Option<Arc<Conn>>>,
+    /// the connection being made, so that `close` can end it
+    making: Mutex<Option<TcpStream>>,
+    tracks: Mutex<HashMap<String, Arc<Track>>>,
+    /// processes that may have started without the app knowing: ended at the next connect
+    doomed: Mutex<Vec<String>>,
+    on_event: Mutex<Vec<OnEvent>>,
+    state: Mutex<State>,
+    changed: Condvar,
+}
+
+impl Inner {
+    pub fn new(options: Options) -> Arc<Inner> {
+        Arc::new(Inner {
+            options,
+            conn: Mutex::default(),
+            making: Mutex::default(),
+            tracks: Mutex::default(),
+            doomed: Mutex::default(),
+            on_event: Mutex::default(),
+            state: Mutex::default(),
+            changed: Condvar::new(),
+        })
+    }
+
+    pub fn conn(&self) -> Option<Arc<Conn>> {
+        lock(&self.conn).clone().filter(|c| c.alive())
+    }
+
+    pub fn live(&self) -> Result<Arc<Conn>, Error> {
+        self.conn()
+            .ok_or_else(|| Error::Offline("not connected to daepilot".into()))
+    }
+
+    pub fn on_event(&self, f: OnEvent) {
+        lock(&self.on_event).push(f);
+    }
+
+    pub fn wait_first(&self, max: Duration) -> Result<(), Error> {
+        let waiting = |s: &mut State| s.tried.is_none() && !s.closed;
+        let state = lock(&self.state);
+        let (state, _) = self
+            .changed
+            .wait_timeout_while(state, max, waiting)
+            .unwrap_or_else(|e| e.into_inner());
+        state.tried.clone().unwrap_or(Err(Error::Timeout))
+    }
+
+    pub fn close(&self) {
+        lock(&self.state).closed = true;
+        self.changed.notify_all();
+        self.hang_up();
+        // their callbacks go too: whoever reads a process's output through them sees its end
+        drop(std::mem::take(&mut *lock(&self.tracks)));
+    }
+
+    pub fn offline(&self, away: bool) {
+        lock(&self.state).away = away;
+        self.changed.notify_all();
+        if away {
+            self.hang_up();
+        }
+    }
+
+    fn hang_up(&self) {
+        if let Some(s) = lock(&self.making).take() {
+            let _ = s.shutdown(Shutdown::Both);
+        }
+        if let Some(c) = lock(&self.conn).take() {
+            c.shut();
+        }
+    }
+
+    // ---- making the connection ----
+
+    /// The client's thread: connects, reads until the connection ends, and again.
+    pub fn keep(self: Arc<Self>, on_link: &dyn Fn(Link)) {
+        let mut retry = RETRY_FIRST;
+        let mut down_since = Instant::now();
+        loop {
+            let (closed, away) = {
+                let s = lock(&self.state);
+                (s.closed, s.away)
+            };
+            if closed {
+                return;
+            }
+            if !away {
+                match self.connect(on_link) {
+                    Ok((early, daemon)) => {
+                        let up_since = Instant::now();
+                        self.run(early, || on_link(Link::Up { daemon }));
+                        down_since = Instant::now();
+                        // one that ends right away again isn't hurried back to
+                        retry = if up_since.elapsed() > HELLO_MAX {
+                            RETRY_FIRST
+                        } else {
+                            (retry * 2).min(RETRY_LAST)
+                        };
+                        self.failed(Error::Lost, on_link);
+                    }
+                    Err(e) => {
+                        lock(&self.making).take();
+                        if matches!(e, Error::NoDaemon(_)) {
+                            self.lose_all();
+                        }
+                        retry = (retry * 2).min(RETRY_LAST);
+                        self.failed(e, on_link);
+                    }
+                }
+            }
+            if down_since.elapsed() >= self.options.lost_after {
+                self.lose_all();
+            }
+            // while processes wait for it, looked after often enough to be back before the daemon ends them
+            let nap = if lock(&self.tracks).is_empty() {
+                retry
+            } else {
+                retry.min(Duration::from_secs(1))
+            };
+            let state = lock(&self.state);
+            let same = |s: &mut State| !s.closed && s.away == away;
+            drop(self.changed.wait_timeout_while(state, nap, same));
+        }
+    }
+
+    fn failed(&self, e: Error, on_link: &dyn Fn(Link)) {
+        let closed = {
+            let mut s = lock(&self.state);
+            s.tried = Some(Err(e.clone()));
+            s.closed
+        };
+        self.changed.notify_all();
+        if !closed {
+            on_link(Link::Down(e));
+        }
+    }
+
+    /// A connection that said hello, the user asked for leave if need be.
+    fn connect(&self, on_link: &dyn Fn(Link)) -> Result<(Early, DaemonInfo), Error> {
+        let o = &self.options;
+        if !valid_id(&o.app) {
+            return Err(Error::Refused(Failure::invalid(format!(
+                "not an app id: {:?}",
+                o.app
+            ))));
+        }
+        let path = home::app_token(&o.home, &o.app);
+        let mut refused = None;
+        while let Some(token) = self.other_token(&path, refused.as_deref()) {
+            let (mut early, daemon) = self.reach()?;
+            match self.hello(&mut early, &token) {
+                Ok(grants) if o.grants.iter().all(|g| grants.contains(g)) => {
+                    return Ok((early, daemon));
+                }
+                // it needs more than it was given
+                Ok(_) => break,
+                // it may just have been replaced, by another running copy of the app
+                Err(e) if e.kind() == Some(ErrorKind::Unauthorized) => refused = Some(token),
+                Err(e) => return Err(e),
+            }
+        }
+        if let Some(e) = &lock(&self.state).asked {
+            return Err(e.clone());
+        }
+        let (mut early, daemon) = self.reach()?;
+        let daemon_token = home::read_token(&o.home.join("daemon.token"))
+            .ok_or_else(|| Error::Offline("the daemon's token can't be read".into()))?;
+        on_link(Link::Asking);
+        let params = json!({ "daemonToken": daemon_token, "app": o.app, "name": o.name, "grants": o.grants });
+        // as long as the user takes: the daemon pings meanwhile
+        let answer = early.call("app.register", params, SILENCE);
+        let again = match &answer {
+            Ok(_) => Some(Error::Refused(Failure::new(
+                ErrorKind::Unauthorized,
+                "daepilot no longer knows this app",
+            ))),
+            Err(Error::Refused(f)) => Some(Error::Refused(f.clone())),
+            Err(_) => None,
+        };
+        lock(&self.state).asked = again;
+        let answer = answer?;
+        let token = answer["token"].as_str().unwrap_or("");
+        home::write_token(&path, token)
+            .map_err(|e| Error::Offline(format!("{}: {e}", path.display())))?;
+        self.hello(&mut early, token)?;
+        Ok((early, daemon))
+    }
+
+    /// The token kept for the app. After one was `refused`: another one, if it's there within a moment.
+    fn other_token(&self, path: &Path, refused: Option<&str>) -> Option<String> {
+        let until = Instant::now()
+            + if refused.is_some() {
+                TOKEN_CHANGES
+            } else {
+                Duration::ZERO
+            };
+        loop {
+            let token = home::read_token(path);
+            if refused.is_none() || token.as_deref() != refused {
+                return token;
+            }
+            if Instant::now() >= until {
+                return None;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn hello(&self, early: &mut Early, token: &str) -> Result<Vec<Grant>, Error> {
+        let o = &self.options;
+        let client = json!({ "name": o.name, "version": o.version });
+        let params =
+            json!({ "protocol": PROTOCOL, "app": o.app, "token": token, "client": client });
+        let answer = early.call("hello", params, HELLO_MAX)?;
+        // a grant this version doesn't know isn't one it needs
+        let grants = answer["grants"].as_array().into_iter().flatten();
+        Ok(grants
+            .filter_map(|g| serde_json::from_value(g.clone()).ok())
+            .collect())
+    }
+
+    /// A WebSocket to the daemon, started if none answers.
+    fn reach(&self) -> Result<(Early, DaemonInfo), Error> {
+        let o = &self.options;
+        let knock = || {
+            let info = home::info(&o.home)?;
+            let at = SocketAddr::from(([127, 0, 0, 1], info.port));
+            TcpStream::connect_timeout(&at, Duration::from_secs(2))
+                .ok()
+                .map(|s| (s, info))
+        };
+        let (mut stream, daemon) = match knock() {
+            Some(found) => found,
+            None if !o.start => return Err(Error::NoDaemon("no daepilot daemon runs".into())),
+            None => {
+                home::start(&o.home)?;
+                knock()
+                    .ok_or_else(|| Error::Offline("the daemon started but doesn't answer".into()))?
+            }
+        };
+        if let Some(check) = &o.check {
+            check(&stream).map_err(Error::Untrusted)?;
+        }
+        let offline = |e: std::io::Error| Error::Offline(e.to_string());
+        *lock(&self.making) = Some(stream.try_clone().map_err(offline)?);
+        {
+            let s = lock(&self.state);
+            if s.closed || s.away {
+                return Err(Error::Offline("closed".into()));
+            }
+        }
+        stream.set_nodelay(true).map_err(offline)?;
+        stream.set_write_timeout(Some(WRITE_MAX)).map_err(offline)?;
+        let reader = ws::handshake(&mut stream, daemon.port).map_err(offline)?;
+        Ok((
+            Early {
+                stream,
+                reader,
+                kept: vec![],
+            },
+            daemon,
+        ))
+    }
+
+    // ---- while it's open ----
+
+    /// Reads until the connection ends. `up` is called once the processes from before go on.
+    fn run(self: &Arc<Self>, early: Early, up: impl FnOnce()) {
+        let Early {
+            stream,
+            reader,
+            kept,
+        } = early;
+        let _ = reader.get_ref().set_read_timeout(Some(SILENCE));
+        let (over, ended) = mpsc::channel();
+        let conn = Arc::new(Conn {
+            stream: Mutex::new(stream),
+            waiting: Mutex::new(Some(HashMap::new())),
+            next: AtomicU64::new(1),
+            reader: OnceLock::new(),
+            over,
+        });
+        let (me, c) = (self.clone(), conn.clone());
+        thread::spawn(move || {
+            let _ = c.reader.set(thread::current().id());
+            let _end = ShutOnDrop(&c);
+            me.read(&c, reader, kept);
+        });
+        *lock(&self.conn) = Some(conn.clone());
+        lock(&self.making).take();
+        let (closed, away) = {
+            let s = lock(&self.state);
+            (s.closed, s.away)
+        };
+        if closed || away {
+            conn.shut();
+        }
+        for name in std::mem::take(&mut *lock(&self.doomed)) {
+            let _ = conn.call("process.kill", json!({ "name": name }), START_WAIT);
+        }
+        let tracks: Vec<Arc<Track>> = lock(&self.tracks)
+            .values()
+            .filter(|t| t.id.get().is_some())
+            .cloned()
+            .collect();
+        for t in tracks {
+            self.go_on(&conn, &t);
+        }
+        if conn.alive() {
+            lock(&self.state).tried = Some(Ok(()));
+            self.changed.notify_all();
+            up();
+        }
+        let _ = ended.recv();
+        let mut current = lock(&self.conn);
+        if current.as_ref().is_some_and(|c| Arc::ptr_eq(c, &conn)) {
+            *current = None;
+        }
+    }
+
+    fn read(&self, conn: &Conn, mut reader: BufReader<TcpStream>, mut kept: Vec<u8>) {
+        while let Ok((opcode, data)) = ws::read(&mut reader, &mut kept) {
+            if !conn.alive() {
+                break;
+            }
+            match opcode {
+                ws::TEXT => self.message(conn, serde_json::from_slice(&data).unwrap_or_default()),
+                ws::PING => drop(conn.send(ws::PONG, &data)),
+                ws::CLOSE => break,
+                _ => {}
+            }
+        }
+    }
+
+    fn message(&self, conn: &Conn, mut v: Value) {
+        let Some(method) = v["method"].as_str().map(String::from) else {
+            let answer = v["id"]
+                .as_u64()
+                .and_then(|id| lock(&conn.waiting).as_mut()?.remove(&id));
+            if let Some(tx) = answer {
+                let _ = tx.send(answer_of(v));
+            }
+            return;
+        };
+        if !v["id"].is_null() {
+            let error = Failure::new(ErrorKind::UnknownMethod, method).to_wire();
+            let message = json!({ "jsonrpc": "2.0", "id": v["id"], "error": error });
+            let _ = conn.send(ws::TEXT, message.to_string().as_bytes());
+            return;
+        }
+        let params = v["params"].take();
+        let track = || {
+            lock(&self.tracks)
+                .get(params["name"].as_str()?)
+                .cloned()
+                .filter(|t| t.is(&params["id"]))
+        };
+        match method.as_str() {
+            "process.output" => {
+                if let Some(t) = track() {
+                    let data = B64
+                        .decode(params["b64"].as_str().unwrap_or(""))
+                        .unwrap_or_default();
+                    let stream = params["stream"].as_u64().unwrap_or(0) as usize;
+                    t.output(stream, params["at"].as_u64().unwrap_or(0), data);
+                }
+            }
+            "process.exit" => {
+                if let Some(t) = track() {
+                    self.ended(
+                        &t,
+                        Exit {
+                            code: params["code"].as_i64(),
+                            lost: false,
+                        },
+                    );
+                }
+            }
+            _ => {}
+        }
+        let listeners = lock(&self.on_event).clone();
+        for f in listeners {
+            f(&method, &params);
+        }
+    }
+
+    // ---- processes ----
+
+    pub fn untrack(&self, name: &str) {
+        lock(&self.tracks).remove(name);
+    }
+
+    fn ended(&self, t: &Arc<Track>, exit: Exit) {
+        {
+            let mut tracks = lock(&self.tracks);
+            if tracks.get(&t.name).is_some_and(|x| Arc::ptr_eq(x, t)) {
+                tracks.remove(&t.name);
+            }
+        }
+        if let Some(f) = lock(&t.on_exit).take() {
+            // off the reading thread: an exit may well ask the daemon for something
+            thread::spawn(move || f(exit));
+        }
+    }
+
+    fn lose_all(&self) {
+        let all: Vec<Arc<Track>> = lock(&self.tracks).values().cloned().collect();
+        for t in all {
+            self.ended(
+                &t,
+                Exit {
+                    code: None,
+                    lost: true,
+                },
+            );
+        }
+    }
+
+    /// `process.start` or `process.open`, its output going to `on_output` from the first byte on.
+    pub fn attach(
+        &self,
+        method: &str,
+        params: Value,
+        name: &str,
+        next: Vec<u64>,
+        on_output: OnOutput,
+        on_exit: OnExit,
+    ) -> Result<Process, Error> {
+        let conn = self.live()?;
+        let track = Arc::new(Track {
+            name: name.into(),
+            id: OnceLock::new(),
+            sink: Mutex::new(Sink { next, on_output }),
+            on_exit: Mutex::new(Some(on_exit)),
+        });
+        {
+            let mut tracks = lock(&self.tracks);
+            if tracks.contains_key(name) {
+                let failure =
+                    Failure::new(ErrorKind::Exists, format!("{name} is open here already"));
+                return Err(Error::Refused(failure));
+            }
+            // before the request: output can come ahead of its answer
+            tracks.insert(name.into(), track.clone());
+        }
+        let answer = conn.call(method, params, START_WAIT).and_then(|mut v| {
+            serde_json::from_value::<Process>(v["process"].take())
+                .map_err(|e| Error::Refused(Failure::internal(format!("{method}: {e}"))))
+        });
+        match answer {
+            Ok(process) => {
+                let _ = track.id.set(process.id.clone());
+                // a new connection that came up before the id was known didn't take this process along
+                if let Some(now) = self.conn().filter(|now| !Arc::ptr_eq(now, &conn)) {
+                    self.go_on(&now, &track);
+                }
+                Ok(process)
+            }
+            Err(e) => {
+                let mut tracks = lock(&self.tracks);
+                if tracks.get(name).is_some_and(|x| Arc::ptr_eq(x, &track)) {
+                    tracks.remove(name);
+                }
+                drop(tracks);
+                if method == "process.start" && e.maybe_done() {
+                    self.doom(name);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    fn doom(&self, name: &str) {
+        let told = self
+            .conn()
+            .is_some_and(|c| c.notify("process.kill", json!({ "name": name })).is_ok());
+        if !told {
+            lock(&self.doomed).push(name.into());
+        }
+    }
+
+    /// Takes a process along to `conn`, from where its output stopped.
+    fn go_on(&self, conn: &Conn, t: &Arc<Track>) {
+        let mut params = json!({ "name": t.name });
+        let next = lock(&t.sink).next.clone();
+        if !next.is_empty() {
+            params["from"] = json!(next);
+        }
+        match conn.call("process.open", params, START_WAIT) {
+            Ok(v) if t.is(&v["process"]["id"]) => {}
+            // gone from the daemon, or its name went to another
+            Ok(_) => self.ended(
+                t,
+                Exit {
+                    code: None,
+                    lost: true,
+                },
+            ),
+            Err(e) if e.kind() == Some(ErrorKind::NotFound) => self.ended(
+                t,
+                Exit {
+                    code: None,
+                    lost: true,
+                },
+            ),
+            // the connection went again: at the next one
+            Err(_) => {}
+        }
+    }
+}
+
+fn valid_id(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'))
+}
+
+/// However the reading ends, a panic in a callback included.
+struct ShutOnDrop<'a>(&'a Conn);
+
+impl Drop for ShutOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.shut();
+    }
+}

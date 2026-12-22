@@ -1,1 +1,416 @@
-//! The Rust client: what an app written in Rust uses to talk to the daemon.
+//! The Rust client: what an app written in Rust uses to talk to the daemon. Threads and blocking calls, no async.
+//!
+//! A `Client` keeps one connection for as long as it lives: it finds the daemon or starts it, asks the user once to
+//! let the app in, and connects again after a drop. A process started or opened through it goes on across drops: its
+//! output continues at the byte where it stopped, nothing lost (as far back as the daemon keeps it) and nothing twice.
+//!
+//! Output and events are handed over on the connection's reading thread. A callback may send (`write`, `resize`) but
+//! not wait for an answer: a request made there fails.
+
+mod home;
+mod link;
+#[cfg(feature = "testing")]
+pub mod testing;
+mod ws;
+
+pub use daepilot_protocol as protocol;
+pub use home::{DaemonInfo, binary, default_home, info as daemon_info};
+
+use daepilot_protocol::{
+    Approval, ApprovalAsk, Choice, ErrorKind, Failure, Grant, Process, ProcessStart,
+};
+use link::Inner;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use std::net::TcpStream;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// How long an ordinary request may take.
+const WAIT: Duration = Duration::from_secs(30);
+
+/// Why something didn't work.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Error {
+    /// no daemon runs and none could be started: what it ran is gone
+    NoDaemon(String),
+    /// `Options::check` refused the program at the other end; it was told nothing
+    Untrusted(String),
+    /// not connected: the request wasn't sent
+    Offline(String),
+    /// the connection ended before the answer: the daemon may have done it
+    Lost,
+    /// no answer in time: the daemon may still do it
+    Timeout,
+    /// the daemon said no
+    Refused(Failure),
+}
+
+impl Error {
+    pub fn kind(&self) -> Option<ErrorKind> {
+        match self {
+            Error::Refused(f) => Some(f.kind),
+            _ => None,
+        }
+    }
+    /// Whether the daemon may have done what was asked.
+    pub fn maybe_done(&self) -> bool {
+        matches!(self, Error::Lost | Error::Timeout)
+    }
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Error::NoDaemon(why) | Error::Untrusted(why) | Error::Offline(why) => f.write_str(why),
+            Error::Lost => f.write_str("the connection to daepilot ended"),
+            Error::Timeout => f.write_str("daepilot didn't answer in time"),
+            Error::Refused(failure) => failure.fmt(f),
+        }
+    }
+}
+impl std::error::Error for Error {}
+
+/// Looks at a new connection before anything is sent on it: whether the program at the other end is the daemon.
+pub type Check = Arc<dyn Fn(&TcpStream) -> Result<(), String> + Send + Sync>;
+
+#[derive(Clone)]
+pub struct Options {
+    /// the app's id: 1 to 64 of `a-z 0-9 . _ -`
+    pub app: String,
+    /// what the user knows the app as
+    pub name: String,
+    pub version: String,
+    /// what the app needs; the user is asked for it once
+    pub grants: Vec<Grant>,
+    /// `~/.daepilot`
+    pub home: PathBuf,
+    /// start the daemon when none runs
+    pub start: bool,
+    /// how long the daemon may be out of reach before the app's processes there count as ended
+    pub lost_after: Duration,
+    pub check: Option<Check>,
+}
+
+impl Options {
+    pub fn new(app: &str, name: &str, version: &str, grants: &[Grant]) -> Options {
+        Options {
+            app: app.into(),
+            name: name.into(),
+            version: version.into(),
+            grants: grants.to_vec(),
+            home: default_home(),
+            start: true,
+            lost_after: Duration::from_secs(12),
+            check: None,
+        }
+    }
+}
+
+/// What the connection is doing. Told on the thread that keeps it: until the callback returns, no reconnect.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Link {
+    /// the user is being asked to let the app in
+    Asking,
+    /// connected, and the processes from before the drop go on
+    Up { daemon: DaemonInfo },
+    /// not connected (told at every try that fails); tried again until `close`
+    Down(Error),
+}
+
+/// A piece of a process's output.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Output {
+    /// 0: a terminal, or stdout; 1: stderr
+    pub stream: usize,
+    /// the offset of its first byte. Past the end of the piece before: the daemon no longer had what was between.
+    pub at: u64,
+    pub data: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Exit {
+    /// None: ended by a signal, or `lost`
+    pub code: Option<i64>,
+    /// the daemon is gone, no longer knows the process, or was out of reach for `Options::lost_after`
+    pub lost: bool,
+}
+
+/// Where `open` starts.
+#[derive(Clone, Debug, PartialEq)]
+pub enum From {
+    /// everything the daemon still has
+    Oldest,
+    /// only what comes from now on
+    Now,
+    /// an offset per stream
+    At(Vec<u64>),
+}
+
+pub type OnOutput = Box<dyn FnMut(Output) + Send>;
+/// Called once, on a thread of its own, after the last output.
+pub type OnExit = Box<dyn FnOnce(Exit) + Send>;
+
+/// The app's connection to the daemon. Clones share it; `close` ends it.
+#[derive(Clone)]
+pub struct Client {
+    inner: Arc<Inner>,
+}
+
+impl Client {
+    /// Connects in the background and stays connected. `on_link` hears how it goes.
+    pub fn new(
+        options: Options,
+        on_link: impl Fn(&Client, Link) + Send + Sync + 'static,
+    ) -> Client {
+        let client = Client {
+            inner: Inner::new(options),
+        };
+        let me = client.clone();
+        std::thread::spawn(move || me.inner.clone().keep(&|link| on_link(&me, link)));
+        client
+    }
+
+    /// Waits for the first try to connect, the user's answer included, for at most `max`.
+    pub fn wait(&self, max: Duration) -> Result<(), Error> {
+        self.inner.wait_first(max)
+    }
+
+    pub fn connected(&self) -> bool {
+        self.inner.conn().is_some()
+    }
+
+    /// Ends the connection for good. Processes without `keep` end 10 s later, the others go on; no callback is called
+    /// any more.
+    pub fn close(&self) {
+        self.inner.close()
+    }
+
+    /// Lets go of the connection and stays away until `offline(false)`.
+    #[doc(hidden)]
+    pub fn offline(&self, away: bool) {
+        self.inner.offline(away)
+    }
+
+    /// Any request of the protocol.
+    pub fn call<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: impl Serialize,
+        max: Duration,
+    ) -> Result<T, Error> {
+        let params =
+            serde_json::to_value(params).map_err(|e| Error::Refused(Failure::invalid(e)))?;
+        let answer = self.inner.live()?.call(method, params, max)?;
+        serde_json::from_value(answer)
+            .map_err(|e| Error::Refused(Failure::internal(format!("{method}: {e}"))))
+    }
+
+    /// Sends without waiting for an answer.
+    pub fn notify(&self, method: &str, params: Value) -> Result<(), Error> {
+        self.inner.live()?.notify(method, params)
+    }
+
+    /// Every event of the daemon, by its name.
+    pub fn on_event(&self, f: impl Fn(&str, &Value) + Send + Sync + 'static) {
+        self.inner.on_event(Arc::new(f))
+    }
+
+    // ---- processes ----
+
+    /// Starts a process. When this fails with `maybe_done`, the process is ended as soon as the daemon can be told:
+    /// it's never left running unknown.
+    pub fn start(
+        &self,
+        what: &ProcessStart,
+        on_output: OnOutput,
+        on_exit: OnExit,
+    ) -> Result<Proc, Error> {
+        let params = serde_json::to_value(what).map_err(|e| Error::Refused(Failure::invalid(e)))?;
+        let process = self.inner.attach(
+            "process.start",
+            params,
+            &what.name,
+            vec![],
+            on_output,
+            on_exit,
+        )?;
+        Ok(self.proc(process))
+    }
+
+    /// Takes up a process that runs already: one an earlier run of the app started with `keep`.
+    pub fn open(
+        &self,
+        name: &str,
+        from: From,
+        on_output: OnOutput,
+        on_exit: OnExit,
+    ) -> Result<Proc, Error> {
+        let from = match from {
+            From::Oldest => vec![],
+            From::At(at) => at,
+            From::Now => self.process(name)?.kept.iter().map(|k| k[1]).collect(),
+        };
+        let mut params = json!({ "name": name });
+        if !from.is_empty() {
+            params["from"] = json!(from);
+        }
+        let process = self
+            .inner
+            .attach("process.open", params, name, from, on_output, on_exit)?;
+        Ok(self.proc(process))
+    }
+
+    fn proc(&self, process: Process) -> Proc {
+        Proc {
+            client: self.clone(),
+            process,
+        }
+    }
+
+    pub fn process(&self, name: &str) -> Result<Process, Error> {
+        self.call::<One<Process>>("process.get", json!({ "name": name }), WAIT)
+            .map(|p| p.process)
+    }
+
+    /// All the app's processes: those of its other runs too, and those that ended lately.
+    pub fn processes(&self) -> Result<Vec<Process>, Error> {
+        #[derive(serde::Deserialize)]
+        struct All {
+            processes: Vec<Process>,
+        }
+        self.call::<All>("process.list", json!({}), WAIT)
+            .map(|p| p.processes)
+    }
+
+    /// Ends a process and all it started.
+    pub fn kill(&self, name: &str) -> Result<(), Error> {
+        self.call::<Value>("process.kill", json!({ "name": name }), WAIT)
+            .map(drop)
+    }
+
+    // ---- approvals ----
+
+    /// Puts a prompt up. An app with the `process` grant answers it itself, from any of its connections and devices.
+    pub fn ask(&self, ask: &ApprovalAsk) -> Result<Approval, Error> {
+        #[derive(serde::Deserialize)]
+        struct Asked {
+            approval: Approval,
+        }
+        self.call::<Asked>("approval.ask", ask, WAIT)
+            .map(|a| a.approval)
+    }
+
+    /// Waits for the answer for at most `max`. None: not yet.
+    pub fn wait_answer(&self, id: &str, max: Duration) -> Result<Option<Choice>, Error> {
+        #[derive(serde::Deserialize)]
+        struct Answer {
+            choice: Option<Choice>,
+        }
+        // the daemon holds a wait for a minute at most
+        let until = Instant::now() + max;
+        loop {
+            let left = until
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_secs(60));
+            let params = json!({ "id": id, "waitMs": left.as_millis() as u64 });
+            let choice = self
+                .call::<Answer>("approval.wait", params, left + WAIT)?
+                .choice;
+            if choice.is_some() || Instant::now() >= until {
+                return Ok(choice);
+            }
+        }
+    }
+
+    pub fn answer(&self, id: &str, choice: Choice) -> Result<(), Error> {
+        self.call::<Value>(
+            "approval.answer",
+            json!({ "id": id, "choice": choice }),
+            WAIT,
+        )
+        .map(drop)
+    }
+
+    /// Takes a prompt down that nobody waits for any more.
+    pub fn withdraw(&self, id: &str) -> Result<(), Error> {
+        self.call::<Value>("approval.withdraw", json!({ "id": id }), WAIT)
+            .map(drop)
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct One<T> {
+    process: T,
+}
+
+/// A process in the daemon. Dropping this changes nothing about it.
+#[derive(Clone)]
+pub struct Proc {
+    client: Client,
+    /// as it was when it was started or opened
+    pub process: Process,
+}
+
+impl std::fmt::Debug for Proc {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        self.process.fmt(f)
+    }
+}
+
+impl Proc {
+    pub fn name(&self) -> &str {
+        &self.process.name
+    }
+
+    /// To its terminal or stdin, in the order written. Not kept for later when the connection is down: an error.
+    pub fn write(&self, data: &[u8]) -> Result<(), Error> {
+        use base64::Engine as _;
+        // well below the largest frame
+        for part in data.chunks(1024 * 1024) {
+            let b64 = base64::engine::general_purpose::STANDARD.encode(part);
+            self.client
+                .notify("process.write", json!({ "name": self.name(), "b64": b64 }))?;
+        }
+        Ok(())
+    }
+
+    pub fn resize(&self, cols: u16, rows: u16) -> Result<(), Error> {
+        self.client.notify(
+            "process.resize",
+            json!({ "name": self.name(), "cols": cols, "rows": rows }),
+        )
+    }
+
+    /// Its stdin ends.
+    pub fn close_input(&self) -> Result<(), Error> {
+        self.client
+            .notify("process.closeInput", json!({ "name": self.name() }))
+    }
+
+    /// Ends it and all it started.
+    pub fn kill(&self) -> Result<(), Error> {
+        self.client.kill(self.name())
+    }
+
+    /// As it is now.
+    pub fn get(&self) -> Result<Process, Error> {
+        self.client.process(self.name())
+    }
+
+    /// No more output from here on; it goes on running if it was started with `keep`.
+    pub fn detach(&self) -> Result<(), Error> {
+        self.client.inner.untrack(self.name());
+        self.client
+            .call::<Value>("process.detach", json!({ "name": self.name() }), WAIT)
+            .map(drop)
+    }
+
+    /// Its output and exit code are no longer needed. For one that has ended.
+    pub fn forget(&self) -> Result<(), Error> {
+        self.client
+            .notify("process.forget", json!({ "name": self.name() }))
+    }
+}
