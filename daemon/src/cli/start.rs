@@ -105,14 +105,30 @@ impl Child {
     /// No console, no inherited handle (std would pass this command's pipes on, and whoever reads them would wait for
     /// the daemon), and outside the job of the app that ran the command, where the job allows it.
     fn start(exe: &Path, home: &Path, _apart: bool) -> std::io::Result<Child> {
+        use std::ffi::OsString;
         use std::os::windows::ffi::OsStrExt;
         use std::os::windows::io::{FromRawHandle, OwnedHandle};
         use windows_sys::Win32::System::Threading::{
-            CREATE_BREAKAWAY_FROM_JOB, CreateProcessW, DETACHED_PROCESS, PROCESS_INFORMATION,
-            STARTUPINFOW,
+            CREATE_BREAKAWAY_FROM_JOB, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
+            DETACHED_PROCESS, PROCESS_INFORMATION, STARTUPINFOW,
         };
         let wide = |s: &std::ffi::OsStr| s.encode_wide().chain([0]).collect::<Vec<u16>>();
         let (app, folder) = (wide(exe.as_os_str()), wide(home.as_os_str()));
+        // sorted, as the system wants it. None if it doesn't tell: a daemon with an app's environment, then. Also for an
+        // automated run: it may hide the user's agents by what it sets
+        let users = super::answers_from().map_or_else(|| crate::env::of_session().ok(), |_| None);
+        let env = users.map(|mut env| {
+            env.sort_by_key(|(k, _)| k.to_ascii_uppercase());
+            let line = |(mut k, v): (OsString, OsString)| {
+                k.push("=");
+                k.push(v);
+                wide(&k)
+            };
+            env.into_iter()
+                .flat_map(line)
+                .chain([0])
+                .collect::<Vec<u16>>()
+        });
         let mut last = std::io::Error::other("not tried");
         for how in [
             DETACHED_PROCESS | CREATE_BREAKAWAY_FROM_JOB,
@@ -126,14 +142,15 @@ impl Child {
                 let mut si: STARTUPINFOW = std::mem::zeroed();
                 si.cb = size_of::<STARTUPINFOW>() as u32;
                 let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
-                let (null, env) = (std::ptr::null(), std::ptr::null());
+                let null = std::ptr::null();
+                let env = env.as_ref().map_or(std::ptr::null(), |e| e.as_ptr().cast());
                 let ok = CreateProcessW(
                     app.as_ptr(),
                     line.as_mut_ptr(),
                     null,
                     null,
                     0,
-                    how,
+                    how | CREATE_UNICODE_ENVIRONMENT,
                     env,
                     folder.as_ptr(),
                     &si,
@@ -199,11 +216,14 @@ impl Child {
                 .arg(exe);
         }
         c.args(["daemon", "run"]).current_dir(home);
+        if super::answers_from().is_none() {
+            c.env_clear().envs(crate::env::of_session());
+        }
+        // started by a program of another daemon, it doesn't end with that one
+        c.env_remove(crate::unix::MARK);
         c.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        // started by a program of another daemon, it doesn't end with that one
-        c.env_remove(crate::unix::MARK);
         // SAFETY: only asks
         let files = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) }.clamp(256, 65536) as i32;
         // SAFETY: both may be called between fork and exec. Closed at exec, not now: std still needs one of its own

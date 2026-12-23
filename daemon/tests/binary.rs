@@ -15,6 +15,8 @@ fn daepilot(home: &Home, args: &[&str]) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_daepilot"));
     c.args(args)
         .env("DAEPILOT_HOME", &home.0)
+        // a daemon that `start` starts asks nobody, the user's shell neither
+        .env("DAEPILOT_CONSENT", home.0.join("consent"))
         .stdin(Stdio::null());
     c
 }
@@ -408,6 +410,65 @@ fn two_starts_give_one_daemon_that_holds_nobody_up() {
     assert!(!files::lock_held(&home.0));
     // the slower start left no daemon waiting for its turn
     assert_eq!(home.log().matches("started: pid").count(), 1);
+}
+
+/// All apps share the daemon: what the one that started it has in its environment isn't for the others.
+#[test]
+fn an_apps_environment_stays_with_it() {
+    let mut d = run();
+    let token = d.home.register("one", json!(["process"]));
+    d.home.cli().call("daemon.stop", json!({})).unwrap();
+    d.child.wait().unwrap();
+    let home = &d.home;
+    // now without `--consent`, which would leave the environment as it is: the app is allowed already
+    std::fs::write(home.0.join(".profile"), "export USER_KEY=mine\n").unwrap();
+    let _stop = Stopped(home);
+    let mut start = daepilot(home, &["daemon", "start"]);
+    start.env_remove("DAEPILOT_CONSENT").env("APP_SECRET", "x");
+    if cfg!(unix) {
+        start.env("HOME", &home.0).env("SHELL", "/bin/sh");
+    }
+    let o = start.output().unwrap();
+    assert!(o.status.success(), "{o:?}");
+    let mut c = home.connect();
+    c.hello("one", &token).unwrap();
+    let mut env = |name: &str, more: Value| {
+        let file = home.0.join(name);
+        let command = if cfg!(windows) {
+            json!([r"C:\Windows\System32\cmd.exe", "/c", format!("set>{name}")])
+        } else {
+            json!(["/bin/sh", "-c", format!("/usr/bin/env >{name}")])
+        };
+        let mut p = json!({ "name": name, "command": command, "folder": home.0 });
+        let more = more.as_object().unwrap().clone();
+        p.as_object_mut().unwrap().extend(more);
+        c.call("process.start", p).unwrap();
+        let mut said = String::new();
+        wait_for("its environment", || {
+            let all = c.call("process.list", json!({})).unwrap();
+            let runs = |p: &Value| p["name"] == name && p["running"] == true;
+            said = std::fs::read_to_string(&file).unwrap_or_default();
+            !all["processes"].as_array().unwrap().iter().any(runs) && !said.is_empty()
+        });
+        said.lines().map(String::from).collect::<Vec<_>>()
+    };
+    let has = |all: &[String], what: &str| all.iter().any(|l| l.starts_with(what));
+    let users = env("a", json!({ "env": { "GIVEN": "1" } }));
+    assert!(
+        has(&users, "GIVEN=1") && !has(&users, "APP_SECRET="),
+        "{users:?}"
+    );
+    let place = if cfg!(windows) {
+        "USERPROFILE="
+    } else {
+        "HOME="
+    };
+    assert!(has(&users, place) && has(&users, "DAEPILOT_HOME="));
+    assert_eq!(has(&users, "USER_KEY=mine"), cfg!(unix), "{users:?}");
+    // an app may pass its own on
+    let base = json!({ "baseEnv": { "APP_SECRET": "x", "SystemRoot": r"C:\Windows" } });
+    let own = env("b", base);
+    assert!(has(&own, "APP_SECRET=x") && !has(&own, place), "{own:?}");
 }
 
 /// It has more to end than a new one waits for.

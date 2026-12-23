@@ -444,7 +444,7 @@ impl Agent for Acp {
     /// Only a yes: there may be a login where nobody looks.
     fn logged_in(&self, _command: &[String]) -> Option<bool> {
         let home = find::home()?;
-        let set = |n: &&str| std::env::var_os(n).is_some_and(|v| !v.is_empty());
+        let set = |n: &&str| crate::env::var(n).is_some();
         // (what a logout leaves is empty, or `{}`)
         let there =
             |f: &&str| std::fs::metadata(home.join(f)).is_ok_and(|m| m.is_dir() || m.len() > 4);

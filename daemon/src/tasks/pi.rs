@@ -40,9 +40,7 @@ impl Agent for Pi {
 
     /// Its login file is there and isn't empty (`{}`). Without one it may still have a key it doesn't tell about.
     fn logged_in(&self, _command: &[String]) -> Option<bool> {
-        let own = std::env::var_os("PI_CODING_AGENT_DIR")
-            .filter(|d| !d.is_empty())
-            .map(PathBuf::from);
+        let own = crate::env::var("PI_CODING_AGENT_DIR").map(PathBuf::from);
         let dir = own.or_else(|| Some(find::home()?.join(".pi").join("agent")))?;
         std::fs::metadata(dir.join("auth.json"))
             .is_ok_and(|m| m.len() > 2)

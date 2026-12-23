@@ -7,7 +7,7 @@ pub fn home() -> Option<PathBuf> {
 }
 
 fn path_dirs() -> Vec<PathBuf> {
-    std::env::split_paths(&crate::path::path())
+    std::env::split_paths(&crate::env::path())
         .filter(|d| d.is_absolute())
         .collect()
 }

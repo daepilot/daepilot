@@ -54,16 +54,19 @@ const TALK: &str = "talk.json";
 /// How long it may take to start, and to make a thread.
 const SETUP: Duration = Duration::from_secs(120);
 
-/// With the folder of the user's own settings for it.
+/// With the folder of the user's own settings for it, if that isn't theirs.
 pub struct Codex(pub Option<PathBuf>);
 
 impl Codex {
     pub fn new() -> Codex {
-        let own = std::env::var_os("CODEX_HOME").filter(|d| !d.is_empty());
-        Codex(
-            own.map(PathBuf::from)
-                .or_else(|| Some(find::home()?.join(".codex"))),
-        )
+        Codex(None)
+    }
+
+    /// Looked up when it's needed: the daemon may still wait for the user's environment.
+    fn settings(&self) -> Option<PathBuf> {
+        let named = || crate::env::var("CODEX_HOME").map(PathBuf::from);
+        let own = self.0.clone().or_else(named);
+        own.or_else(|| Some(find::home()?.join(".codex")))
     }
 }
 
@@ -89,7 +92,7 @@ impl Agent for Codex {
             );
         }
         let there = |f: &str| {
-            let own = self.0.as_ref().map(|d| std::fs::metadata(d.join(f)));
+            let own = self.settings().map(|d| std::fs::metadata(d.join(f)));
             own.is_some_and(|m| m.is_ok_and(|m| m.len() > 0))
         };
         if there("AGENTS.md") || there("AGENTS.override.md") {

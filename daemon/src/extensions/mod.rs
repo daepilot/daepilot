@@ -575,12 +575,11 @@ impl Extensions {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
-        cmd.env("DAEPILOT_URL", url)
+        cmd.env_clear()
+            .envs(crate::env::user())
+            .env("DAEPILOT_URL", url)
             .env("DAEPILOT_EXTENSION", &r.name)
             .env("DAEPILOT_TOKEN", token);
-        if cfg!(unix) {
-            cmd.env("PATH", crate::path::path());
-        }
         let (mut child, tree) = tree::spawn(&mut cmd)?;
         let tree = Arc::new(tree);
         let (read, done) = channel::<()>();

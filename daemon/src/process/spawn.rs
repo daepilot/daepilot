@@ -69,7 +69,7 @@ pub fn start(req: &ProcessStart) -> Result<Started, Failure> {
     }
 }
 
-/// The child's environment: `base_env` or the daemon's own, then the changes. Windows compares names without case.
+/// The child's environment: `base_env` or the user's own, then the changes. Windows compares names without case.
 fn environment(req: &ProcessStart) -> Env {
     let same = |a: &OsString, b: &OsString| {
         if cfg!(windows) {
@@ -80,15 +80,14 @@ fn environment(req: &ProcessStart) -> Env {
     };
     let mut env: Env = match &req.base_env {
         Some(b) => b.iter().map(|(k, v)| (k.into(), v.into())).collect(),
-        // Windows keeps each drive's folder in hidden variables called `=C:`
-        None => std::env::vars_os()
-            .filter(|(k, _)| !k.to_string_lossy().starts_with('='))
-            .map(|(k, v)| {
-                let path = cfg!(unix) && k == "PATH";
-                let v = if path { crate::path::path() } else { v };
-                (k, v)
-            })
-            .collect(),
+        None => {
+            let mut env = crate::env::user();
+            // the daemon is in no terminal, but this is one
+            if cfg!(unix) && req.terminal.is_some() && !env.iter().any(|(k, _)| k == "TERM") {
+                env.push(("TERM".into(), "xterm-256color".into()));
+            }
+            env
+        }
     };
     for (k, v) in &req.env {
         let k = OsString::from(k);
