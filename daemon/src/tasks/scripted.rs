@@ -703,6 +703,20 @@ fn others(inside: &str) {
         assert!(heard().contains("BADGER"), "{}", heard());
     }
 
+    if agent == "copilot" {
+        // a command that goes on in the background doesn't keep the task from its end
+        *person.choice.lock().unwrap() = Some(Choice::Allow);
+        let (shell, long) = if cfg!(windows) {
+            ("powershell", "ping -n 300 127.0.0.1")
+        } else {
+            ("bash", "sleep 300")
+        };
+        let ask = json!({ "command": long, "description": "x", "mode": "async" });
+        let t = run(vec![Use(shell, ask), Say("on"), Say("on")], job.clone());
+        said(&t, "on");
+        assert_eq!(asked(), 0);
+    }
+
     if agent == "codex" {
         // the user's own list of conversations has none of these
         let own = PathBuf::from(std::env::var_os("CODEX_HOME").unwrap());

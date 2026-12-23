@@ -931,7 +931,11 @@ impl Peer for Heard<'_> {
         let no = option("reject_once")
             .or_else(|| option("reject_always"))
             .unwrap_or_else(|| json!({ "outcome": { "outcome": "cancelled" } }));
-        let ours = yes.is_some() && !self.elsewhere(params);
+        // Copilot doesn't end while a command of its goes on in the background, and has no tool here to look at one
+        let behind =
+            |c: &Value| c["rawInput"]["mode"] == "async" || c["rawInput"]["detach"] == true;
+        let ends = self.agent.id != "copilot" || !behind(&first) && !behind(&call);
+        let ours = yes.is_some() && ends && !self.elsewhere(params);
         let folder = self.job.folder.as_ref().filter(|_| ours);
         let q = Question {
             id,

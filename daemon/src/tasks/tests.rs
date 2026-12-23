@@ -994,6 +994,12 @@ fn a_question_about_a_part_shows_the_whole() {
     assert_eq!(asked[0].1.tool, "Command");
     assert_eq!(asked[0].1.input["command"], "ls ..; rm x");
     assert_eq!(asked[0].1.input["asks"]["path"], "..");
+    drop(asked);
+    // it would wait for the end of a command in the background after its answer is written
+    let prompt = r#"tool execute {"command":"serve","mode":"async"}"#;
+    let p = json!({ "prompt": prompt, "folder": folder.path(), "agent": "copilot", "loose": true });
+    assert_eq!(d.said(p), "denied");
+    assert_eq!(d.person.asked.lock().unwrap().len(), 1);
 }
 
 #[test]
