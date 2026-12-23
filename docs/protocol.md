@@ -1,5 +1,7 @@
 # Protocol
 
+For people who write a client. To use daepilot from TypeScript, see [guide.md](guide.md).
+
 Version 1. The types are in `protocol/src/lib.rs`; this file says what they mean. When the two disagree, fix one of them in the same change.
 
 ## Transport

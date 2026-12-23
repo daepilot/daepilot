@@ -16,8 +16,11 @@ export interface StartOptions {
   folder?: string;
   /** Changes to the environment: a value sets, null removes. */
   env?: Record<string, string | null>;
-  /** The whole environment to start from. Without it: the daemon's. */
-  baseEnv?: Record<string, string>;
+  /**
+   * The whole environment to start from, `process.env` for the app's own. Without it: the daemon's, which is that of
+   * the app that happened to start the daemon.
+   */
+  baseEnv?: Record<string, string | undefined>;
   /** In a terminal of this size. Without it: plain pipes. */
   terminal?: TerminalSize;
   /** Stays when the app is gone. */
