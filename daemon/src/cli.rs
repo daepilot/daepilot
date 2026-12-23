@@ -334,7 +334,10 @@ fn reset(home: &Path) -> Result<String, String> {
     let done = remote::reset(home);
     drop(lock);
     let again = if ran {
-        start::start(home).map(|_| ())
+        std::env::current_exe()
+            .map_err(|e| e.to_string())
+            .and_then(|exe| start::start(home, &exe))
+            .map(drop)
     } else {
         Ok(())
     };
