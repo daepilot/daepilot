@@ -278,10 +278,31 @@ impl Remote {
         if ips.is_empty() {
             return Err(unsupported(NO_ADDRESS));
         }
+        let (text, listens) = if self.ctx.consent.korean() {
+            (
+                "Tailscale로 이어진 다른 기기에서 daepilot에 접속하도록 허락할까요? 기기가 들어오려면 이 컴퓨터에서 만든 코드가 있어야 해요.",
+                "접속 주소",
+            )
+        } else {
+            (
+                "It wants to open daepilot to your other devices over Tailscale. A device still needs a code from this computer to get in.",
+                "Listens on",
+            )
+        };
         let q = Question {
-            app: self.ctx.out.app(&who.app).map_or_else(|| "daepilot".into(), |(name, _)| name),
-            text: "It wants to open daepilot to your other devices over Tailscale. A device still needs a code from this computer to get in.".into(),
-            detail: format!("Listens on: {}", ips.iter().map(IpAddr::to_string).collect::<Vec<_>>().join(", ")),
+            app: self
+                .ctx
+                .out
+                .app(&who.app)
+                .map_or_else(|| "daepilot".into(), |(name, _)| name),
+            text: text.into(),
+            detail: format!(
+                "{listens}: {}",
+                ips.iter()
+                    .map(IpAddr::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
         };
         if !self.lock().asking.insert(who.app.clone()) {
             return Err(Failure::new(ErrorKind::Exists, "already asking"));

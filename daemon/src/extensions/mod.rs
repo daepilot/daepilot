@@ -274,23 +274,40 @@ impl Extensions {
             .out
             .app(&who.app)
             .map_or_else(|| "daepilot".into(), |(name, _)| name);
-        let change = old
-            .map(|v| format!(" in place of version {}", safe::visible(&v)))
-            .unwrap_or_default();
-        let text = format!(
-            "It wants to install the extension {} {}{change}. This program runs in the background, also while the app is closed, and can do anything you can do on this computer.",
-            m.name, m.version
-        );
+        let korean = self.ctx.consent.korean();
+        let old = old.map(|v| safe::visible(&v));
+        let text = if korean {
+            let change = old
+                .map(|v| format!(" (지금 있는 {v} 버전 대신)"))
+                .unwrap_or_default();
+            format!(
+                "확장 {} {}{change} 설치를 허락할까요? 이 프로그램은 앱을 닫아도 뒤에서 돌고, 이 컴퓨터에서 내가 할 수 있는 일은 무엇이든 할 수 있어요.",
+                m.name, m.version
+            )
+        } else {
+            let change = old
+                .map(|v| format!(" in place of version {v}"))
+                .unwrap_or_default();
+            format!(
+                "It wants to install the extension {} {}{change}. This program runs in the background, also while the app is closed, and can do anything you can do on this computer.",
+                m.name, m.version
+            )
+        };
         let grants: Vec<String> = m
             .grants
             .iter()
             .map(|g| json!(g).as_str().unwrap_or("").into())
             .collect();
+        let [command, may, none, place] = if korean {
+            ["명령", "권한", "없음", "위치"]
+        } else {
+            ["Command", "Grants", "none", "From"]
+        };
         let detail = format!(
-            "Command: {}\nGrants: {}\nFrom: {}",
+            "{command}: {}\n{may}: {}\n{place}: {}",
             folder::command_line(&m.command),
             if grants.is_empty() {
-                "none".into()
+                none.into()
             } else {
                 grants.join(", ")
             },

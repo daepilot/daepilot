@@ -311,13 +311,17 @@ fn sweeper(me: Weak<Approvals>) {
 }
 
 /// What a tool wants, for a person to read: (the sentence, what's below it).
-fn question(ask: &ApprovalAsk) -> (String, String) {
+fn question(ask: &ApprovalAsk, korean: bool) -> (String, String) {
     let tool: String = safe::visible(&ask.tool).chars().take(100).collect();
     let input: Vec<char> =
         safe::visible_lines(&serde_json::to_string_pretty(&ask.input).unwrap_or_default())
             .chars()
             .collect();
-    let mut text = format!("Its agent wants to use {tool}. Allow it this once?");
+    let mut text = if korean {
+        format!("에이전트가 {tool} 도구를 쓰려고 해요. 이번 한 번만 허락할까요?")
+    } else {
+        format!("Its agent wants to use {tool}. Allow it this once?")
+    };
     if input.len() <= SHOWN {
         return (text, input.into_iter().collect());
     }
@@ -328,13 +332,16 @@ fn question(ask: &ApprovalAsk) -> (String, String) {
         input[input.len() - half..].iter().collect(),
     );
     let cut = input.len() - 2 * half;
-    text.push_str(&format!(
-        " This is too long to show: {cut} characters are left out."
-    ));
-    (
-        text,
-        format!("{start}\n[... {cut} characters left out ...]\n{end}"),
-    )
+    let left_out = if korean {
+        text.push_str(&format!(" 내용이 길어서 {cut}자를 뺐어요."));
+        format!("{cut}자 뺌")
+    } else {
+        text.push_str(&format!(
+            " This is too long to show: {cut} characters are left out."
+        ));
+        format!("{cut} characters left out")
+    };
+    (text, format!("{start}\n[... {left_out} ...]\n{end}"))
 }
 
 impl Approver for Approvals {
@@ -351,7 +358,7 @@ impl Approver for Approvals {
         {
             return Choice::Allow;
         }
-        let (text, detail) = question(&ask);
+        let (text, detail) = question(&ask, self.ctx.consent.korean());
         let Some(Approval { id, .. }) = self.put(app, Some(task), ask, 0, !own) else {
             return Choice::Withdrawn;
         };
@@ -853,10 +860,11 @@ mod tests {
     #[test]
     fn what_is_left_out_of_a_dialog_is_said() {
         let ask = |command: String| {
-            question(&ApprovalAsk {
+            let ask = ApprovalAsk {
                 input: json!({ "command": command }),
                 ..bash(false)
-            })
+            };
+            question(&ask, false)
         };
         let (text, detail) = ask(format!("echo hi{}; rm -rf ~", " ".repeat(5000)));
         assert!(

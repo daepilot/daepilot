@@ -6,7 +6,7 @@ use crate::module::{Consent, Question};
 use crate::safe;
 use crate::server::{files, lock};
 use std::path::PathBuf;
-use std::sync::{Condvar, Mutex};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 const LOOK: Duration = Duration::from_millis(200);
@@ -69,7 +69,11 @@ impl Consent for Dialogs {
         let Some(_turn) = self.turn(still) else {
             return false;
         };
-        still() && (self.show)(&layout(q), still) && still()
+        still() && (self.show)(&layout(q, self.korean()), still) && still()
+    }
+
+    fn korean(&self) -> bool {
+        korean()
     }
 }
 
@@ -83,19 +87,66 @@ impl Consent for FromFile {
     fn ask(&self, q: &Question, _: &dyn Fn() -> bool) -> bool {
         let yes = std::fs::read_to_string(&self.file).is_ok_and(|t| t.trim() == "allow");
         let answer = if yes { "ALLOWED" } else { "denied" };
-        let line = format!("NOBODY WAS ASKED, {answer} by --consent: {}", layout(q));
+        let line = format!(
+            "NOBODY WAS ASKED, {answer} by --consent: {}",
+            layout(q, false)
+        );
         eprintln!("{line}");
         files::log(&self.home, &line);
         yes
     }
 }
 
+/// Whether this computer is set to Korean; the buttons of its dialogs follow the same setting.
+fn korean() -> bool {
+    static KOREAN: OnceLock<bool> = OnceLock::new();
+    *KOREAN.get_or_init(|| language().is_some_and(|l| is_korean(&l)))
+}
+
+/// `ko`, `ko-KR`, `ko_KR.UTF-8`
+fn is_korean(language: &str) -> bool {
+    language.split(['-', '_', '.', '@']).next() == Some("ko")
+}
+
+#[cfg(windows)]
+fn language() -> Option<String> {
+    use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
+    const LANG_KOREAN: u16 = 0x12;
+    // SAFETY: takes nothing. The low ten bits are the language, the others the country
+    let primary = unsafe { GetUserDefaultUILanguage() } & 0x3ff;
+    (primary == LANG_KOREAN).then(|| "ko".into())
+}
+
+/// The first of the user's languages: a program started from the Dock has no `LANG`.
+#[cfg(target_os = "macos")]
+fn language() -> Option<String> {
+    let said = std::process::Command::new("/usr/bin/defaults")
+        .args(["read", "-g", "AppleLanguages"])
+        .output()
+        .ok()?;
+    let said = String::from_utf8(said.stdout).ok()?;
+    let first = said.lines().map(str::trim).find(|l| !l.starts_with('('))?;
+    Some(first.trim_matches([',', '"']).into())
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn language() -> Option<String> {
+    ["LC_ALL", "LC_MESSAGES", "LANG"]
+        .iter()
+        .find_map(|v| std::env::var(v).ok().filter(|l| !l.is_empty()))
+}
+
 /// A long text loses its middle, and says so: its end may matter. A dialog higher than the screen has no buttons.
-fn fit(s: &str) -> String {
+fn fit(s: &str, korean: bool) -> String {
     let lines: Vec<&str> = s.trim().lines().collect();
     let s = if lines.len() > LINES_MAX {
         let (start, end) = (&lines[..LINES_MAX - 5], &lines[lines.len() - 5..]);
-        let left_out = format!("[\u{2026} {} more lines \u{2026}]", lines.len() - LINES_MAX);
+        let n = lines.len() - LINES_MAX;
+        let left_out = if korean {
+            format!("[\u{2026} {n}줄 더 있음 \u{2026}]")
+        } else {
+            format!("[\u{2026} {n} more lines \u{2026}]")
+        };
         [start, &[&left_out], end].concat().join("\n")
     } else {
         lines.join("\n")
@@ -105,19 +156,26 @@ fn fit(s: &str) -> String {
         return s.into_iter().collect();
     }
     let (start, end) = (&s[..TEXT_MAX * 2 / 3], &s[s.len() - TEXT_MAX / 3..]);
-    let left_out = s.len() - TEXT_MAX;
+    let n = s.len() - TEXT_MAX;
+    let left_out = if korean {
+        format!("{n}자 더 있음")
+    } else {
+        format!("{n} more characters")
+    };
     format!(
-        "{} [\u{2026} {left_out} more characters \u{2026}] {}",
+        "{} [\u{2026} {left_out} \u{2026}] {}",
         String::from_iter(start),
         String::from_iter(end)
     )
 }
 
 /// Only the detail has lines of its own: a module writes them, and cleans what it puts there.
-fn layout(q: &Question) -> String {
-    let (app, text) = (fit(&safe::visible(&q.app)), fit(&safe::visible(&q.text)));
-    let detail = fit(&safe::visible_lines(&q.detail));
-    let mut t = format!("\u{201c}{app}\u{201d} asks:\n\n{text}");
+fn layout(q: &Question, korean: bool) -> String {
+    let fit = |s: String| fit(&s, korean);
+    let (app, text) = (fit(safe::visible(&q.app)), fit(safe::visible(&q.text)));
+    let detail = fit(safe::visible_lines(&q.detail));
+    let asks = if korean { "의 요청" } else { " asks" };
+    let mut t = format!("\u{201c}{app}\u{201d}{asks}:\n\n{text}");
     if !detail.is_empty() {
         t.push_str("\n\n");
         t.push_str(&detail);
@@ -130,6 +188,9 @@ fn show(text: &str, still: &dyn Fn() -> bool) -> bool {
     use std::sync::mpsc::{RecvTimeoutError, channel};
     use windows_sys::Win32::Foundation::{HWND, LPARAM};
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    use windows_sys::Win32::UI::HiDpi::{
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         EnumThreadWindows, IDNO, IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_TOPMOST, MB_YESNO,
         MessageBoxW, PostMessageW, WM_COMMAND,
@@ -149,6 +210,8 @@ fn show(text: &str, still: &dyn Fn() -> bool) -> bool {
         // at that moment would answer it.
         let answer = unsafe {
             let _ = id_tx.send(GetCurrentThreadId());
+            // else a scaled screen shows it small and stretched: blurred
+            SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             let how = MB_YESNO | MB_DEFBUTTON2 | MB_TOPMOST | MB_ICONWARNING;
             MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), how)
         };
@@ -172,14 +235,21 @@ fn show(text: &str, still: &dyn Fn() -> bool) -> bool {
 
 /// The dialog programs, best first: name, arguments. Exit code 0 is yes (macOS: "No" is the cancel button, an error).
 #[cfg_attr(windows, allow(dead_code))]
-fn programs(text: &str, mac: bool) -> Vec<(&'static str, Vec<String>)> {
+fn programs(text: &str, mac: bool, korean: bool) -> Vec<(&'static str, Vec<String>)> {
     let own = |a: &[&str]| a.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+    let (yes, no) = if korean {
+        ("예", "아니요")
+    } else {
+        ("Yes", "No")
+    };
     if mac {
-        let show = "display dialog (item 1 of argv) with title \"daepilot\" buttons {\"No\", \"Yes\"} \
-                    default button \"No\" cancel button \"No\" with icon caution";
+        let show = format!(
+            "display dialog (item 1 of argv) with title \"daepilot\" buttons {{\"{no}\", \"{yes}\"}} \
+             default button \"{no}\" cancel button \"{no}\" with icon caution"
+        );
         return vec![(
             "/usr/bin/osascript",
-            own(&["-e", "on run argv", "-e", show, "-e", "end run", text]),
+            own(&["-e", "on run argv", "-e", &show, "-e", "end run", text]),
         )];
     }
     // zenity reads backslash escapes in its text
@@ -204,8 +274,8 @@ fn programs(text: &str, mac: bool) -> Vec<(&'static str, Vec<String>)> {
                 "--no-markup",
                 "--default-cancel",
                 "--width=480",
-                "--ok-label=Yes",
-                "--cancel-label=No",
+                &format!("--ok-label={yes}"),
+                &format!("--cancel-label={no}"),
                 &zenity,
             ]),
         ),
@@ -224,7 +294,7 @@ fn programs(text: &str, mac: bool) -> Vec<(&'static str, Vec<String>)> {
 #[cfg(unix)]
 fn show(text: &str, still: &dyn Fn() -> bool) -> bool {
     use std::process::{Command, Stdio};
-    for (program, args) in programs(text, cfg!(target_os = "macos")) {
+    for (program, args) in programs(text, cfg!(target_os = "macos"), korean()) {
         let mut c = Command::new(program);
         c.args(args)
             .stdin(Stdio::null())
@@ -268,23 +338,34 @@ mod tests {
 
     #[test]
     fn hidden_characters_and_forged_lines_show() {
-        let t = layout(&q("a\u{202e}b", "one\u{7}\ntwo", "rm\u{200b} x\nls\r"));
+        let q = q("a\u{202e}b", "one\u{7}\ntwo", "rm\u{200b} x\nls\r");
+        let t = layout(&q, false);
         assert_eq!(
             t,
             "“a\\u{202e}b” asks:\n\none\\u{7}\\u{a}two\n\nrm\\u{200b} x\nls\\u{d}"
         );
+        assert_eq!(
+            layout(&q, true),
+            "“a\\u{202e}b”의 요청:\n\none\\u{7}\\u{a}two\n\nrm\\u{200b} x\nls\\u{d}"
+        );
+    }
+
+    #[test]
+    fn korean_is_told_from_other_languages() {
+        assert!(["ko", "ko-KR", "ko_KR.UTF-8"].into_iter().all(is_korean));
+        assert!(!["", "C", "en-US", "kok-IN"].into_iter().any(is_korean));
     }
 
     #[test]
     fn a_long_command_keeps_its_end_and_the_buttons() {
-        let t = fit(&format!("{} && rm -rf /", "a".repeat(5000)));
+        let t = fit(&format!("{} && rm -rf /", "a".repeat(5000)), false);
         assert!(
             t.chars().count() < TEXT_MAX + 50
                 && t.ends_with("&& rm -rf /")
                 && t.contains("more characters"),
             "{t}"
         );
-        let t = fit(&format!("{}last", "a\n".repeat(500)));
+        let t = fit(&format!("{}last", "a\n".repeat(500)), false);
         assert!(
             t.lines().count() == LINES_MAX + 1
                 && t.ends_with("last")
@@ -295,15 +376,12 @@ mod tests {
 
     #[test]
     fn a_text_is_only_ever_an_argument() {
-        let evil = layout(&q(
-            "-e",
-            "\" & (do shell script \"id\") & \"",
-            "<b>a</b> \\n",
-        ));
-        let mac = &programs(&evil, true)[0].1;
+        let evil = q("-e", "\" & (do shell script \"id\") & \"", "<b>a</b> \\n");
+        let evil = layout(&evil, false);
+        let mac = &programs(&evil, true, false)[0].1;
         assert_eq!(mac.last(), Some(&evil));
         assert!(!evil.starts_with('-') && !mac[..mac.len() - 1].concat().contains("shell"));
-        let linux = programs(&evil, false);
+        let linux = programs(&evil, false, false);
         assert!(linux[0].1.last().unwrap().ends_with("<b>a</b> \\\\n"));
         assert!(
             linux[1]

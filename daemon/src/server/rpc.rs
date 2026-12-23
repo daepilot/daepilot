@@ -441,7 +441,23 @@ struct Register {
 }
 
 /// What the user is asked, for these grants.
-fn wants(grants: &[Grant]) -> String {
+fn wants(grants: &[Grant], korean: bool) -> String {
+    if korean {
+        let can: Vec<&str> = grants
+            .iter()
+            .map(|g| match g {
+                Grant::Run => "내 코딩 에이전트에게 일 맡기기",
+                Grant::Folder => "그 일을 폴더 안에서 하게 하기",
+                Grant::Process => "이 컴퓨터에서 아무 프로그램이나 실행하기",
+                Grant::Extension => "확장 설치하기",
+                Grant::Remote => "연결한 기기에서 접속하게 하기",
+            })
+            .collect();
+        return match can.as_slice() {
+            [] => "daepilot에 연결하도록 허락할까요?".into(),
+            can => format!("{}를 허락할까요?", can.join(", ")),
+        };
+    }
     let can: Vec<&str> = grants
         .iter()
         .map(|g| match g {
@@ -487,20 +503,26 @@ fn register(server: &Server, conn: &Conn, params: Value) -> Answer {
     if conn.asking.swap(true, Ordering::SeqCst) {
         return Err(Failure::new(ErrorKind::Exists, "already asking"));
     }
+    let korean = server.consent.korean();
     let mut detail = safe::visible(&exe);
     // an id is not shown: another program could ask for this one under a harmless name
     if let Some(old) = server.hub.apps.get(&r.app)
         && !(old.name == name && peer::same_exe(&old.exe, &exe))
     {
-        detail.push_str(&format!(
-            "\n\nIt comes in place of \u{201c}{}\u{201d} and gets all that app has here: its tasks and their answers, programs, extensions and devices. That one is\n{}",
-            old.name,
-            safe::visible(&old.exe)
-        ));
+        let (name, exe) = (&old.name, safe::visible(&old.exe));
+        detail.push_str(&if korean {
+            format!(
+                "\n\n\u{201c}{name}\u{201d} 앱을 대신하고, 그 앱의 작업과 답, 프로그램, 확장, 기기를 모두 넘겨받아요. 원래 앱의 위치:\n{exe}"
+            )
+        } else {
+            format!(
+                "\n\nIt comes in place of \u{201c}{name}\u{201d} and gets all that app has here: its tasks and their answers, programs, extensions and devices. That one is\n{exe}"
+            )
+        });
     }
     let q = Question {
         app: name.into(),
-        text: wants(&r.grants),
+        text: wants(&r.grants, korean),
         detail,
     };
     let still = || conn.open() && !server.stopping();
@@ -610,5 +632,23 @@ fn own(server: &Arc<Server>, method: &str, params: Value) -> Answer {
             Ok(json!({}))
         }
         _ => Err(Failure::internal(method)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_question_names_every_grant() {
+        let two = [Grant::Run, Grant::Folder];
+        assert_eq!(
+            wants(&two, false),
+            "Allow it to give tasks to your coding agent and let those tasks work in folders?"
+        );
+        assert_eq!(
+            wants(&two, true),
+            "내 코딩 에이전트에게 일 맡기기, 그 일을 폴더 안에서 하게 하기를 허락할까요?"
+        );
     }
 }

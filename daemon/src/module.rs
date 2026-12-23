@@ -115,6 +115,10 @@ pub struct Question {
 pub trait Consent: Send + Sync {
     /// Blocks until answered. `still` turns false when nobody waits for the answer any more.
     fn ask(&self, q: &Question, still: &dyn Fn() -> bool) -> bool;
+    /// Whether the person reads Korean. Else a question is in English.
+    fn korean(&self) -> bool {
+        false
+    }
 }
 
 /// Puts an approval prompt up for an app's task and waits for the answer (approvals.rs).
