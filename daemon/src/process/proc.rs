@@ -337,6 +337,8 @@ impl Proc {
         let p = proc.clone();
         thread::spawn(move || {
             let code = wait();
+            // on unix its number may soon be another's
+            p.tree_gone();
             // ConPTY keeps the output open after the process: closing it brings the last of it, then the end
             p.sizes.lock().unwrap().take();
             // the senders are only ever dropped, by the readers at the end of their streams

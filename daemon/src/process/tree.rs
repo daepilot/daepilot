@@ -2,13 +2,14 @@
 //!
 //! Windows: a job object that allows no breakaway. libuv (node, and what is built on it) puts each child in a job of
 //! its own whose children may break away silently, and a silent breakaway climbs past every parent job that allows
-//! one: here it stops. Unix: the process group the root leads, plus the groups found below it.
+//! one: here it stops. Unix: see `unix.rs`. A terminal's tree has no mark there: what left the terminal for good, as
+//! `tmux` does, outlives it, as it does in any terminal.
 
 #[cfg(windows)]
 pub use windows::Tree;
 
 #[cfg(unix)]
-pub use unix::Tree;
+pub use crate::unix::Tree;
 
 #[cfg(windows)]
 mod windows {
@@ -90,82 +91,5 @@ mod windows {
             // SAFETY: closed once
             unsafe { CloseHandle(self.job as HANDLE) };
         }
-    }
-}
-
-#[cfg(unix)]
-mod unix {
-    use std::collections::BTreeSet;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    pub struct Tree {
-        root: i32,
-        /// seen empty once: the id may belong to someone else by now
-        gone: AtomicBool,
-    }
-
-    impl Tree {
-        /// `root` leads a process group of its own.
-        pub fn of(root: u32) -> Tree {
-            Tree {
-                root: root as i32,
-                gone: AtomicBool::new(false),
-            }
-        }
-
-        pub fn kill(&self) {
-            if self.gone() == Some(true) {
-                return;
-            }
-            // a shell in a terminal gives each job a group of its own
-            let mut groups = groups_below(self.root);
-            groups.insert(self.root);
-            for g in groups.into_iter().filter(|g| *g > 1) {
-                // SAFETY: a signal to a group
-                unsafe { libc::kill(-g, libc::SIGKILL) };
-            }
-        }
-
-        pub fn gone(&self) -> Option<bool> {
-            if !self.gone.load(Ordering::SeqCst) {
-                // SAFETY: signal 0 only asks whether the group has members
-                let none = unsafe { libc::kill(-self.root, 0) } != 0
-                    && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
-                self.gone.store(none, Ordering::SeqCst);
-            }
-            Some(self.gone.load(Ordering::SeqCst))
-        }
-    }
-
-    fn groups_below(root: i32) -> BTreeSet<i32> {
-        let Ok(out) = std::process::Command::new("ps")
-            .args(["-A", "-o", "pid=,ppid=,pgid="])
-            .output()
-        else {
-            return BTreeSet::new();
-        };
-        let all: Vec<[i32; 3]> = String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .filter_map(|l| {
-                let mut n = l.split_whitespace().map(|w| w.parse().ok());
-                Some([n.next()??, n.next()??, n.next()??])
-            })
-            .collect();
-        let mut below = BTreeSet::from([root]);
-        loop {
-            let more: Vec<i32> = all
-                .iter()
-                .filter(|p| below.contains(&p[1]) && !below.contains(&p[0]))
-                .map(|p| p[0])
-                .collect();
-            if more.is_empty() {
-                break;
-            }
-            below.extend(more);
-        }
-        all.iter()
-            .filter(|p| below.contains(&p[0]))
-            .map(|p| p[2])
-            .collect()
     }
 }

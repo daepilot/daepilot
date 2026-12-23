@@ -2,8 +2,7 @@
 //!
 //! Windows: a job object nothing breaks away from; closing it, the daemon's own death included, ends them all. What
 //! the child starts in the moment before it is put in the job would escape: that is before its first own code ran, in
-//! practice. Unix: a process group of its own; a program that makes itself a new session escapes, and the group
-//! outlives a daemon that was killed.
+//! practice. Unix: see `unix.rs`; it outlives a daemon that was killed.
 
 use std::io;
 use std::process::{Child, Command, ExitStatus};
@@ -12,10 +11,7 @@ pub struct Tree {
     #[cfg(windows)]
     job: std::os::windows::io::OwnedHandle,
     #[cfg(unix)]
-    group: libc::pid_t,
-    /// the child was waited for: its number, and the group's, may be somebody else's
-    #[cfg(unix)]
-    over: std::sync::Mutex<bool>,
+    tree: crate::unix::Tree,
 }
 
 /// Starts `cmd` as the root of a tree. Not contained: not started.
@@ -26,8 +22,16 @@ pub fn spawn(cmd: &mut Command) -> io::Result<(Child, Tree)> {
         cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
     }
     #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(cmd, 0);
+    {
+        std::os::unix::process::CommandExt::process_group(cmd, 0);
+        crate::unix::mark(cmd);
+        let child = cmd.spawn()?;
+        let tree = crate::unix::Tree::adopt(cmd, &child)?;
+        Ok((child, Tree { tree }))
+    }
+    #[cfg(windows)]
     let mut child = cmd.spawn()?;
+    #[cfg(windows)]
     match Tree::adopt(&child) {
         Ok(tree) => Ok((child, tree)),
         Err(e) => {
@@ -105,48 +109,18 @@ impl Tree {
 
 #[cfg(unix)]
 impl Tree {
-    fn adopt(child: &Child) -> io::Result<Tree> {
-        Ok(Tree {
-            group: child.id() as libc::pid_t,
-            over: std::sync::Mutex::new(false),
-        })
-    }
-
     pub fn kill(&self) {
-        let over = self.over.lock().unwrap();
-        if !*over {
-            // SAFETY: plain call; the root wasn't waited for, so the group's number is still its own
-            unsafe { libc::kill(-self.group, libc::SIGKILL) };
-        }
+        self.tree.kill();
     }
 
-    /// Nothing of the tree is left. Can't be asked: not empty.
     pub fn empty(&self) -> bool {
-        // SAFETY: signal 0 only asks
-        let gone = unsafe { libc::kill(-self.group, 0) } != 0;
-        gone && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        self.tree.gone() == Some(true)
     }
 
-    /// Waits for the root to end, then ends what is left: before the root is reaped, while its number is taken.
+    /// Waits for the root to end, then ends what is left.
     pub fn wait(&self, child: &mut Child) -> io::Result<ExitStatus> {
-        loop {
-            // SAFETY: `info` is only written to
-            let ended = unsafe {
-                let mut info: libc::siginfo_t = std::mem::zeroed();
-                libc::waitid(
-                    libc::P_PID,
-                    self.group as libc::id_t,
-                    &mut info,
-                    libc::WEXITED | libc::WNOWAIT,
-                )
-            };
-            if ended == 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
-                break;
-            }
-        }
+        let status = child.wait();
         self.kill();
-        let mut over = self.over.lock().unwrap();
-        *over = true;
-        child.wait()
+        status
     }
 }
