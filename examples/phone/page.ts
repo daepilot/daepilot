@@ -2,6 +2,7 @@ import {
   connectDevice,
   DaepilotError,
   pair,
+  type AgentInfo,
   type Answer,
   type Approval,
   type Device,
@@ -13,6 +14,8 @@ import {
 const STORED = "daepilot-pairing";
 /** A question that just appeared under the finger isn't answered by a tap meant for what was there. */
 const SETTLE_MS = 600;
+/** A task that hasn't begun by then most likely waits for a person. */
+const BEGIN_MS = 1000;
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 const say = (error: unknown) => (error instanceof DaepilotError ? error.message : String(error));
@@ -79,6 +82,7 @@ function showApp(pairing: Pairing): void {
     if (mine !== device) return;
     if (state === "connected") {
       $("state").textContent = "Connected";
+      void showAgents(mine);
       void showTasks(mine);
       void showApprovals(mine);
     } else if (state === "connecting") {
@@ -116,7 +120,7 @@ async function showApprovals(from: Device): Promise<void> {
   for (const approval of waiting) addApproval(from, approval);
 }
 
-function addApproval(from: Device, { id, tool, input, canAlways }: Approval): void {
+function addApproval(from: Device, { id, tool, input, canAlways, answeredBy }: Approval): void {
   if (rowOf(id)) return;
   const row = make("li", "");
   row.dataset.id = id;
@@ -138,9 +142,14 @@ function addApproval(from: Device, { id, tool, input, canAlways }: Approval): vo
     };
     buttons.append(one);
   };
-  button("Allow", "allow");
-  if (canAlways) button("Always", "always");
-  button("Deny", "deny");
+  if (answeredBy === "dialog") {
+    // The app has no `process` grant, so nobody answers it here.
+    buttons.append(make("p", "quiet", "Waiting for an answer at the computer"));
+  } else {
+    button("Allow", "allow");
+    if (canAlways) button("Always", "always");
+    button("Deny", "deny");
+  }
   row.append(make("div", "", tool));
   // Field by field, with real line breaks: what is agreed to has to be readable.
   const fields: [string, unknown][] = typeof input === "object" && input ? Object.entries(input) : [["", input]];
@@ -158,6 +167,31 @@ function settle(id: string, choice: keyof typeof SAID): void {
   rowOf(id)?.querySelector(".buttons")?.replaceChildren(make("p", "quiet", SAID[choice]));
 }
 
+// --- agents ---
+
+const agentList = $<HTMLSelectElement>("agent");
+const folderField = $<HTMLInputElement>("folder");
+let agents: AgentInfo[] = [];
+
+/** The chosen one, and how far it can be held to a task like this. */
+function chosen() {
+  const agent = agents.find(({ id }) => id === agentList.value);
+  return agent && { id: agent.id, ...(folderField.value.trim() ? agent.folder : agent.answers) };
+}
+
+async function showAgents(from: Device): Promise<void> {
+  const all = await from.agents().catch(() => undefined);
+  if (from !== device || !all) return;
+  agents = all.filter(({ installed }) => installed);
+  const before = agentList.value;
+  agentList.replaceChildren(new Option("Automatic", ""), ...agents.map(({ id, name }) => new Option(name, id)));
+  agentList.value = agents.some(({ id }) => id === before) ? before : "";
+  showNote();
+}
+
+const showNote = () => ($("agent-note").textContent = chosen()?.why ?? "");
+agentList.onchange = folderField.oninput = showNote;
+
 // --- tasks ---
 
 const runForm = $<HTMLFormElement>("run");
@@ -169,13 +203,23 @@ runForm.onsubmit = async (event) => {
   const from = device;
   const run = runForm.querySelector("button")!;
   const answer = $("answer");
-  const folder = $<HTMLInputElement>("folder").value.trim();
+  const folder = folderField.value.trim();
+  const agent = chosen();
   run.disabled = true;
   for (const row of [...$("approval-list").children]) if (!row.querySelector("button")) row.remove();
   $("approvals").hidden = !$("approval-list").children.length;
   answer.textContent = $("run-error").textContent = "";
+  const loose = agent?.hold === "loose";
+  // The daemon asks the user once whether the app may use such an agent. It doesn't tell this page that it does.
+  const waiting = setTimeout(() => {
+    if (loose && from === device && from.state === "connected") answer.textContent = "Waiting for an answer at the computer";
+  }, BEGIN_MS);
   try {
-    const task = await from.run($<HTMLTextAreaElement>("prompt").value, folder ? { folder } : {});
+    const run = from.run($<HTMLTextAreaElement>("prompt").value, { agent: agent?.id, folder: folder || undefined, loose });
+    const task = await run.finally(() => {
+      clearTimeout(waiting);
+      answer.textContent = "";
+    });
     stop.disabled = false;
     stop.onclick = () => void task.cancel();
     void showTasks(from);
