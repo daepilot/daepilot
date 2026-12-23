@@ -710,6 +710,28 @@ fn others(inside: &str) {
             said(&t, "none");
             assert!(!heard().contains("SKILL-MARK"));
         }
+
+        // a yes to a command isn't one to what would be typed into it
+        *person.choice.lock().unwrap() = Some(Choice::Allow);
+        let shell = if cfg!(windows) {
+            "powershell -NoProfile"
+        } else {
+            "sh"
+        };
+        let ask = json!({ "cmd": shell, "tty": true, "yield_time_ms": 3000 });
+        let start = format!(
+            "const r = await tools.exec_command({ask}); store('s', r.session_id ?? 0); text(r)"
+        );
+        let typed = json!("echo x > typed.txt\r\n");
+        let write = format!(
+            "text(await tools.write_stdin({{ session_id: load('s'), chars: {typed}, yield_time_ms: 5000 }}))"
+        );
+        let t = run(
+            vec![Text("exec", start), Text("exec", write), Say("typed")],
+            job.clone(),
+        );
+        println!("{t:?}");
+        assert!(!work.join("typed.txt").exists());
     }
 
     let t = run(

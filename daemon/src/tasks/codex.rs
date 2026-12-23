@@ -2,11 +2,12 @@
 //!
 //! What holds it, checked with 0.167.0 and a scripted model that tries to get out:
 //! - without an environment (`environments: []`) and with the features below off, no shell, patch or script runs, the
-//!   user's MCP servers don't start, and no instructions, skills or settings of a project count. A
-//!   forked thread takes an environment of its own, so each turn says it again
+//!   user's MCP servers don't start, and no instructions, skills or settings of a project count. A forked
+//!   thread takes an environment of its own, so each turn says it again
 //! - skills are switched off one by one: else `$name` in a prompt brings in the user's, or the folder's
 //! - its own AGENTS.md, the user's, is always there: no switch takes it out. With one, it isn't held to only answering
-//! - in a folder `untrusted` asks before each command, reading ones too. But the user's own rules (`rules/*.rules`) let
+//! - in a folder `untrusted` asks before each command, reading ones too, but not before typing into one that runs: so
+//!   none gets a terminal, and without one its input is closed. And the user's own rules (`rules/*.rules`) let
 //!   commands through, and outside Windows so does Codex for those it takes for harmless
 
 use super::agent::{
@@ -23,7 +24,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// Off for every task.
-const OFF: [&str; 12] = [
+const OFF: [&str; 13] = [
     "apps",
     "plugins",
     "multi_agent",
@@ -36,6 +37,8 @@ const OFF: [&str; 12] = [
     "tool_suggest",
     "skill_search",
     "memories",
+    // what is typed into a terminal isn't asked about
+    "unified_exec_tty",
 ];
 /// Off for one that only answers.
 const SHELL: [&str; 3] = ["shell_tool", "unified_exec", "code_mode_host"];
@@ -348,6 +351,11 @@ impl Peer for Heard {
                 let id = params["item"]["id"].as_str().unwrap_or("");
                 self.changes
                     .insert(id.into(), params["item"]["changes"].clone());
+            }
+            "item/commandExecution/terminalInteraction" if params["stdin"] != "" => {
+                return Err(failed(
+                    "Codex typed into a program without asking and was ended",
+                ));
             }
             "item/agentMessage/delta" => {
                 let id = params["itemId"].as_str().unwrap_or("");

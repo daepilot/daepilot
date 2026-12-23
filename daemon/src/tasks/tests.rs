@@ -851,6 +851,15 @@ fn codex_asks_in_a_folder() {
     assert!(asked().is_empty());
     // the user's own rules let commands through: agreed to
     assert_eq!(ask("rogue"), "went on");
+    // but to type into one that runs takes a yes nobody can give; to look at it doesn't
+    let typed = |text: &str| {
+        let params = json!({ "itemId": "i1", "processId": "1", "stdin": text });
+        let method = "item/commandExecution/terminalInteraction";
+        let prompt = format!("raw {}", json!([{ "method": method, "params": params }]));
+        d.run(json!({ "prompt": prompt, "folder": folder.path(), "agent": "codex", "loose": true }))
+    };
+    assert_eq!(typed("").text.as_deref(), Some("went on"));
+    assert_eq!(typed("rm x").error.unwrap().kind, ErrorKind::AgentFailed);
     *d.person.choice.lock().unwrap() = Some(Choice::Deny);
     assert_eq!(ask(edit), "denied");
     // and without a folder nobody is bothered

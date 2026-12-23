@@ -277,6 +277,8 @@ enum Act {
     Tool(String, Value),
     /// uses a tool without asking
     Rogue,
+    /// messages of its protocol, as they are
+    Raw(Vec<Value>),
 }
 
 fn act(script: &str, turn: usize, args: &[String]) -> Act {
@@ -291,6 +293,7 @@ fn act(script: &str, turn: usize, args: &[String]) -> Act {
             Act::Tool(name.into(), serde_json::from_str(input).unwrap())
         }
         "rogue" => Act::Rogue,
+        "raw" => Act::Raw(serde_json::from_str(rest).unwrap()),
         "args" => Act::Say(json!(args).to_string()),
         "where" => Act::Say(std::env::current_dir().unwrap().to_string_lossy().into()),
         "env" => {
@@ -475,6 +478,11 @@ fn claude(args: &mut Vec<String>) {
                 used(false);
                 sleep();
             }
+            Act::Raw(all) => {
+                all.into_iter().for_each(put);
+                say("went on");
+                done("went on");
+            }
         }
         turn += 1;
     }
@@ -535,6 +543,10 @@ fn pi(args: &[String]) {
             Act::Rogue | Act::Tool(..) => {
                 put(json!({ "type": "tool_execution_end", "toolName": "bash", "isError": false }));
                 sleep();
+            }
+            Act::Raw(all) => {
+                all.into_iter().for_each(put);
+                say("went on");
             }
         }
         turn += 1;
@@ -648,6 +660,11 @@ fn codex_turn(act: &Act, turn: &str) {
         }
         Act::Rogue => {
             done(json!({ "type": "commandExecution", "id": "i9", "status": "completed" }));
+            say("m2", "went on");
+            over("completed", Value::Null);
+        }
+        Act::Raw(all) => {
+            all.iter().cloned().for_each(put);
             say("m2", "went on");
             over("completed", Value::Null);
         }
@@ -841,6 +858,11 @@ fn speak_acp(args: &[String], version: &str, out: bool) {
                             json!({ "sessionUpdate": "tool_call", "toolCallId": "c9", "title": "x", "kind": "edit",
                             "status": "completed" }),
                         );
+                        say("went on");
+                        end();
+                    }
+                    Act::Raw(all) => {
+                        all.into_iter().for_each(put);
                         say("went on");
                         end();
                     }
