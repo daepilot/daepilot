@@ -6,7 +6,7 @@ mod common;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use common::site::{self, BINARY, Call, PING, Phone, Site, TEXT, To, between, honest};
 use common::{Client, MAX, kind, wait_for};
-use daepilot::server::line::Transport;
+use daepilot::server::line::{Line, Transport};
 use daepilot::server::{Limits, ws};
 use serde_json::{Value, json};
 use std::net::TcpStream;
@@ -96,7 +96,7 @@ fn only_sealed_connections_there() {
     assert!(here.connect().is_none());
     // a page of any site may, with the key and a token
     let tcp = TcpStream::connect(("127.0.0.1", port)).unwrap();
-    let line = daepilot::server::line::Line::new(tcp, MAX).unwrap();
+    let line = Line::new(tcp, MAX).unwrap();
     let origin = "Origin: https://phone.example\r\n";
     let rest = ws::upgrade(&line, &line, "x", "/v1/sealed", origin).unwrap();
     line.unread(rest);
@@ -338,6 +338,63 @@ fn who_does_not_read_is_dropped() {
         assert!(other.call("test.echo", json!(1)).is_ok());
         list(&s) == 2
     });
+}
+
+/// Somebody in the café takes all the places there are for who hasn't said hello.
+#[test]
+fn strangers_nearby_do_not_keep_out_the_tailnet() {
+    let s = Site::new(Limits::default());
+    *s.tailnet.lock().unwrap() = vec!["127.0.0.1".parse().unwrap()];
+    *s.ips.lock().unwrap() = vec!["::1".parse().unwrap()];
+    s.enable(json!({ "lan": true }));
+    let p = Phone::pair(&s, 0);
+    let near = s.status()["urls"][1].as_str().unwrap().to_string();
+    let near = near.strip_prefix("ws://").unwrap().split('/').next();
+    let near: std::net::SocketAddr = near.unwrap().parse().unwrap();
+    let _held: Vec<Client> = (0..32)
+        .map(|_| {
+            let line = Line::new(TcpStream::connect(near).unwrap(), MAX).unwrap();
+            line.unread(ws::upgrade(&line, &line, "x", "/v1/sealed", "").unwrap());
+            Client::over(line, &p.key).unwrap()
+        })
+        .collect();
+    let mut late = TcpStream::connect(near).unwrap();
+    assert_eq!(std::io::Read::read(&mut late, &mut [0]).unwrap_or(0), 0);
+    assert!(p.connect().is_some());
+}
+
+/// A connection that hasn't said hello when its way in is taken away.
+#[test]
+fn a_way_taken_away_is_gone_for_who_is_halfway_too() {
+    let (s, p) = paired(Limits::default());
+    let mut sealed = Client::sealed(&p.url, &p.key).unwrap();
+    let (at, path) = common::split(&p.url);
+    let open = daepilot::remote::Url::parse(&at).unwrap();
+    let open = open.dial(&path, MAX).unwrap();
+    // the same address, another way: only the other one is left
+    *s.tailnet.lock().unwrap() = vec!["::1".parse().unwrap()];
+    s.enable(json!({ "lan": false }));
+    assert_eq!(p.hello(&mut sealed), kind("ended"));
+    assert!(Client::over(open, &p.key).is_err());
+}
+
+/// The log goes back only so far: who isn't let in can't push out of it what the user may want to read.
+#[test]
+fn a_stranger_does_not_fill_the_log() {
+    let (s, p) = paired(Limits::default());
+    let mut c = Client::sealed(&p.url, &p.key).unwrap();
+    let before = s.home.log().len();
+    for _ in 0..200 {
+        let client = json!({ "name": "\u{200b}".repeat(100), "version": "" });
+        let me = json!({ "protocol": 1, "device": "x", "token": "x", "client": client });
+        assert_eq!(c.call("hello", me), kind("unauthorized"));
+        let pair = json!({ "code": "x", "name": "Phone" });
+        assert_eq!(c.call("device.pair", pair), kind("unauthorized"));
+    }
+    let log = s.home.log();
+    let more = &log[before..];
+    assert!(more.contains("not a paired device"), "{more}");
+    assert!(more.len() < 4000, "{}", more.len());
 }
 
 #[test]

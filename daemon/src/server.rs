@@ -10,13 +10,12 @@ pub mod line;
 mod rpc;
 pub mod ws;
 
-use crate::module::{Accept, Consent, Ctx, DeviceGate, ExtensionGate, Module, Opens};
+use crate::module::{Accept, Consent, Ctx, DeviceGate, ExtensionGate, Module, Opens, Way};
 use crate::safe;
 use daepilot_protocol::{ErrorKind, Failure, Grant, PROTOCOL};
 use files::Info;
 use hub::Hub;
 use line::Line;
-use rpc::Way;
 use std::collections::HashMap;
 use std::fs::File;
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
@@ -111,8 +110,10 @@ pub(crate) struct Server {
     draining: AtomicBool,
     /// new work being handed over right now
     starting: AtomicUsize,
-    /// connections that haven't said `hello`, by `rpc::Way`
-    strangers: [AtomicUsize; 3],
+    /// connections that haven't said `hello`, by `Way`
+    strangers: [AtomicUsize; 4],
+    /// refusals of strangers from the network that were logged, and since when
+    refusals: Mutex<(Instant, usize)>,
     /// `daemon.stop` was called: stops once it's answered
     stop_asked: AtomicBool,
     stop: Mutex<bool>,
@@ -272,8 +273,7 @@ pub fn serve(home: &Path, options: Options) -> Result<Daemon, Refused> {
     let mut started = vec![];
     let server = Arc::new_cyclic(|me: &Weak<Server>| {
         let me = me.clone();
-        let accept: Accept = Arc::new(move |relay, opens| {
-            let way = if relay { Way::Relay } else { Way::Network };
+        let accept: Accept = Arc::new(move |way, opens| {
             if let Some(server) = me.upgrade() {
                 spawn(move || rpc::speak(&server, opens, way));
             }
@@ -306,6 +306,7 @@ pub fn serve(home: &Path, options: Options) -> Result<Daemon, Refused> {
             draining: AtomicBool::new(false),
             starting: AtomicUsize::new(0),
             strangers: Default::default(),
+            refusals: Mutex::new((Instant::now(), 0)),
             stop_asked: AtomicBool::new(false),
             stop: Mutex::new(false),
             stopped: Condvar::new(),

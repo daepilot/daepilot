@@ -1,5 +1,6 @@
 //! A daemon's line: it shows that it has its key, then hears of the devices that call.
 
+use crate::pair::Flow;
 use crate::ws::{BINARY, CLOSE, PING, PONG, TEXT, To, Ws};
 use crate::{Count, Host, HostId, OpenId, Relay, SOON, State, knows};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -120,6 +121,7 @@ async fn talk(
     let mut ping = interval(PINGS);
     ping.reset();
     let mut heard = Instant::now();
+    let flow = Flow::new(relay.options.rate);
     loop {
         // kept until it's there: a frame can't be given up halfway
         let next = from.next();
@@ -142,6 +144,9 @@ async fn talk(
                 () = relay.stopping() => return 1001,
             }
         };
+        if let Ok(f) = &got {
+            flow.pay(f).await;
+        }
         match got {
             Ok(f) if f.opcode == PING => {
                 if !say(to, PONG, &f.data).await {

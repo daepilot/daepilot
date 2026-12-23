@@ -14,7 +14,7 @@ Version 1. The types are in `protocol/src/lib.rs`; this file says what they mean
 - A handshake with an `Origin` header is refused: web pages can't talk to the daemon.
 - A close frame is answered with one, then the socket is closed.
 - The daemon pings every 30 s. A client that hears nothing for 90 s reconnects. A client that doesn't read is dropped.
-- A frame is at most 16 MB, and 64 KB before `hello`. At most 256 connections from this computer and 32 from the network may be waiting for their `hello`; the next one is hung up on.
+- A frame is at most 16 MB, and 64 KB before `hello`. At most 256 connections from this computer, 32 from Tailscale, 32 from private networks and 32 through a relay may be waiting for their `hello`; the next one is hung up on.
 
 ## Files
 
@@ -246,8 +246,7 @@ Off until an app turns it on.
 - `host`: the base64url of the SHA-256 of the daemon's public key.
 - `GET /v1/host`: the daemon's line to the relay. The daemon sends the text `{"v":1,"key","token"?}`. The relay starts a Noise handshake with that key, the same pattern, prologue `daepilot-relay-v1`; the daemon's answer shows that it holds the key. Then text frames from the relay: `{"ready":true}`, and `{"open":"<id>"}` for each device. A later line for the same key takes the place of the earlier one; devices that are connected stay. The relay pings the line every 30 s; who hears nothing for 90 s hangs up.
 - `GET /v1/accept/<id>`: the daemon's end of one device's connection. `id` is 1 to 64 of `A-Z a-z 0-9 _ -` and works once, for 10 s.
-- `GET /v1/to/<host>`: a device. Binary messages go through unchanged, both ways. No such daemon there: closed with 4404. The daemon didn't take it: 4408. Too many: 4429.
+- `GET /v1/to/<host>`: a device. Binary messages go through unchanged, both ways. No such daemon there: closed with 4404. The daemon didn't take it: 4408. Too many: 4429. An address with too many connections is hung up on before the handshake, or closed with 4429 when a proxy is in front.
 - `token`: a relay may be set up to take only daemons that know its token. Others are closed with 4401.
 - A closed end closes the other, with the same code. A device that sends and gets nothing for 120 s is hung up on.
-- To the daemon, connections through a relay are counted apart: 32 may wait for their `hello` there, besides the 32 from the network.
 - The daemon dials again after 1, 2, 4… up to 60 s.
