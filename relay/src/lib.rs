@@ -12,6 +12,8 @@
 //!
 //! One task for each connection, not a thread: nearly all of them do nothing nearly all of the time.
 
+#[cfg(test)]
+mod fuzz;
 mod host;
 mod http;
 mod pair;
