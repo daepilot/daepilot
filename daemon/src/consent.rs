@@ -192,13 +192,31 @@ fn show(text: &str, still: &dyn Fn() -> bool) -> bool {
         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumThreadWindows, IDNO, IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_TOPMOST, MB_YESNO,
-        MessageBoxW, PostMessageW, WM_COMMAND,
+        EnumThreadWindows, GWL_EXSTYLE, GetWindowLongW, HWND_NOTOPMOST, HWND_TOPMOST, IDNO, IDYES,
+        IsWindowVisible, MB_DEFBUTTON2, MB_ICONWARNING, MB_TOPMOST, MB_YESNO, MessageBoxW,
+        PostMessageW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, WM_COMMAND,
+        WS_EX_TOPMOST,
     };
     /// Presses No.
     unsafe extern "system" fn say_no(window: HWND, _: LPARAM) -> i32 {
         // SAFETY: only posts a message; a window gone meanwhile is an error that's ignored
         unsafe { PostMessageW(window, WM_COMMAND, IDNO as usize, 0) };
+        1
+    }
+    /// Above the other windows, without the keyboard. Windows drops MB_TOPMOST for a program in the background, which a
+    /// daemon is, and the dialog opens behind what the user looks at. Asking for it once more is dropped too, unless
+    /// it's taken back first.
+    unsafe extern "system" fn on_top(window: HWND, _: LPARAM) -> i32 {
+        let how = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+        // SAFETY: plain calls on a window; one gone meanwhile is an error that's ignored
+        unsafe {
+            if IsWindowVisible(window) != 0
+                && GetWindowLongW(window, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST == 0
+            {
+                SetWindowPos(window, HWND_NOTOPMOST, 0, 0, 0, 0, how);
+                SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0, how);
+            }
+        }
         1
     }
     let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
@@ -228,7 +246,10 @@ fn show(text: &str, still: &dyn Fn() -> bool) -> bool {
             Err(RecvTimeoutError::Timeout) if !still() => unsafe {
                 EnumThreadWindows(thread, Some(say_no), 0);
             },
-            Err(RecvTimeoutError::Timeout) => {}
+            // SAFETY: as above
+            Err(RecvTimeoutError::Timeout) => unsafe {
+                EnumThreadWindows(thread, Some(on_top), 0);
+            },
         }
     }
 }
