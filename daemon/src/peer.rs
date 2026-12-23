@@ -241,7 +241,7 @@ fn owner(local: SocketAddr, remote: SocketAddr) -> Option<u32> {
         if bytes <= 0 {
             continue;
         }
-        for fd in fds[..bytes as usize / 4].chunks_exact(2) {
+        for fd in fds[..bytes as usize / 4].as_chunks::<2>().0 {
             if fd[1] != PROX_FDTYPE_SOCKET {
                 continue;
             }
