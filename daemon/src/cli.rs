@@ -2,6 +2,7 @@
 
 pub(crate) mod install;
 mod link;
+mod path;
 mod start;
 
 use crate::autostart;
@@ -230,6 +231,10 @@ fn serve(home: &Path, named: bool, file: Option<PathBuf>) -> Result<String, Stri
     let consent: Arc<dyn Consent> = match file {
         None => {
             autostart::serves(home);
+            // one that finds another running has no use for it
+            if !files::lock_held(home) {
+                path::complete(home);
+            }
             Arc::new(Dialogs::default())
         }
         Some(file) => {

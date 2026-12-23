@@ -44,7 +44,7 @@ On unix files are `0600` and folders `0700`. On Windows the daemon creates its h
 
 ## Finding and starting the daemon
 
-A client reads `daemon.json` and connects. When there is none, or nothing answers, it runs `daepilot daemon start`, which returns once the daemon answers, and reads the files again. The binary: `DAEPILOT_BIN`, then `~/.daepilot/bin/daepilot[.exe]`, then `PATH`.
+A client reads `daemon.json` and connects. When there is none, or nothing answers, it runs `daepilot daemon start`, which returns once the daemon answers, and reads the files again. The binary: `DAEPILOT_BIN`, then `~/.daepilot/bin/daepilot[.exe]`, then `PATH`. A daemon that no terminal started (at login, by an app opened from the desktop) has a short `PATH` on Linux and macOS: it asks the user's shell for the one a new terminal has, for at most 5 s, and puts that first.
 
 After a crash `daemon.json` stays, and any program, another user's too, may listen on that port since. So a client that found the daemon this way reads `daemon.token`, asks for `daemon.prove`, and compares the proof in constant time before it sends anything else or believes anything it is sent. A wrong proof, or none within a few seconds, is the same as no daemon. An extension has its address and token from the daemon itself, and a device can't read the file: they start with `hello`.
 
