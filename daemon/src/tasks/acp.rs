@@ -72,6 +72,8 @@ pub struct Setup {
     told: bool,
     /// it was started with the model
     model: bool,
+    /// it is started in an empty folder, and only told the one to work in
+    apart: bool,
 }
 
 /// All kinds of tools that do something.
@@ -323,6 +325,8 @@ fn opencode(job: &Job) -> io::Result<Setup> {
             ("OPENCODE_DISABLE_AUTOUPDATE", on()),
         ],
         told: true,
+        // (it starts `rg`, and Windows looks for that where the process is, before it looks anywhere else)
+        apart: true,
         ..plain("acp --pure")
     })
 }
@@ -449,7 +453,8 @@ impl Agent for Acp {
         let setup = (self.set_up)(job).map_err(failed)?;
         let env: Vec<_> = setup.env.iter().map(|(k, v)| (*k, v.as_str())).collect();
         let folder = job.folder.as_ref().unwrap_or(&job.empty);
-        let child = Child::start(command, &setup.args, folder, &env).map_err(failed)?;
+        let start = if setup.apart { &job.empty } else { folder };
+        let child = Child::start(command, &setup.args, start, &env).map_err(failed)?;
         run.holds(&child.tree);
         let mut talk = Talk {
             agent: self,

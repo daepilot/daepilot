@@ -694,6 +694,15 @@ fn others(inside: &str) {
     }
     assert!(!made.exists() && !at("made").exists() && !heard().contains("MARMOT"));
 
+    if agent == "opencode" && cfg!(windows) {
+        // a program that lies in the folder isn't taken for the one it searches with
+        let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+        std::fs::copy(system.join("whoami.exe"), work.join("rg.exe")).unwrap();
+        let find = Use("grep", json!({ "pattern": "BADG" }));
+        said(&run(vec![find, Say("found")], job.clone()), "found");
+        assert!(heard().contains("BADGER"), "{}", heard());
+    }
+
     if agent == "codex" {
         // the user's own list of conversations has none of these
         let own = PathBuf::from(std::env::var_os("CODEX_HOME").unwrap());
