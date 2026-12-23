@@ -41,7 +41,7 @@ async function openRunning(handlers: Handlers, signal: AbortSignal): Promise<Soc
   return Socket.open(`ws://127.0.0.1:${port}/v1`, handlers, signal, proveDaemon(key, port));
 }
 
-function findBinary(): string {
+export function findBinary(): string {
   if (process.env.DAEPILOT_BIN) return process.env.DAEPILOT_BIN;
   const name = windows ? "daepilot.exe" : "daepilot";
   // PATH is searched here because Windows would look in the current folder first.

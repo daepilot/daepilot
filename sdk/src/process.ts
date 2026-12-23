@@ -94,6 +94,11 @@ export class Process {
     return stop;
   }
 
+  /** Waits for its end: the exit code, or null as in `onExit`. */
+  ended(): Promise<number | null> {
+    return new Promise((resolve) => this.onExit(resolve));
+  }
+
   /** Done when the daemon has it. After `disconnected` it may or may not have been written. */
   write(data: string | Uint8Array): Promise<void> {
     const bytes = typeof data === "string" ? new TextEncoder().encode(data) : data;

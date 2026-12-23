@@ -1,5 +1,5 @@
 import { DaepilotError } from "./error.ts";
-import type { Link } from "./link.ts";
+import type { ConnectionState, Link } from "./link.ts";
 import { Listeners, quiet } from "./listeners.ts";
 import { Processes } from "./process.ts";
 import type { Socket } from "./socket.ts";
@@ -57,10 +57,16 @@ export class Daepilot {
   readonly remote: Remote;
   #link: Link;
   #tasks: Tasks;
+  #state: ConnectionState = "connecting";
+  #onState = new Listeners<[state: ConnectionState, why?: DaepilotError]>();
 
   /** @internal */
   constructor(link: Link) {
     this.#link = link;
+    link.onState = (state, why) => {
+      this.#state = state;
+      this.#onState.emit(state, why);
+    };
     this.#tasks = new Tasks(link);
     this.process = new Processes(link);
     this.approvals = new Approvals(link);
@@ -69,6 +75,7 @@ export class Daepilot {
     link.onBack = () => {
       this.process._back();
       this.#tasks.back();
+      this.approvals._back();
     };
     link.onEvent = (method, params) => {
       switch (method) {
@@ -81,13 +88,28 @@ export class Daepilot {
         case "task.text":
           return this.#tasks.wrote(params);
         case "approval.requested":
-          return this.approvals._requested.emit(params.approval);
+          return this.approvals._asked(params.approval);
         case "approval.resolved":
-          return this.approvals._resolved.emit(params.id, params.choice);
+          return this.approvals._settled(params.id, params.choice);
         case "extension.event":
           return this.extensions._event.emit(params.name, params.event, params.params);
       }
     };
+  }
+
+  get state(): ConnectionState {
+    return this.#state;
+  }
+
+  /**
+   * - `connected`: also after each reconnect. Events of the time between are not made up for, so lists the app shows are
+   *   to be asked for again.
+   * - `connecting`: with the reason after each try that failed.
+   * - `ended`: it won't come back. With `closed` the app called `close()`; with `consent_denied` the user removed the
+   *   app and said no when it asked again; with `unauthorized` a device is no longer paired.
+   */
+  onState(listener: (state: ConnectionState, why?: DaepilotError) => void): () => void {
+    return this.#onState.add(listener);
   }
 
   /** Gives the user's agent a task. With a `schema` the result is data that matches it, without one it is text. */
@@ -127,10 +149,11 @@ export class Daepilot {
 
 /** Questions that wait for a yes. Asking and answering need the `process` grant. */
 export class Approvals {
-  /** @internal */
-  readonly _requested = new Listeners<[approval: Approval]>();
-  /** @internal */
-  readonly _resolved = new Listeners<[id: string, choice: Choice]>();
+  #requested = new Listeners<[approval: Approval]>();
+  #resolved = new Listeners<[id: string, choice: Choice]>();
+  #onWaiting = new Listeners<[waiting: Approval[]]>();
+  /** Those that wait, once somebody wants to know. */
+  #waiting: Map<string, Approval> | undefined;
   #link: Link;
 
   /** @internal */
@@ -160,12 +183,50 @@ export class Approvals {
     return this.#link.request("approval.answer", { id, choice }, () => {});
   }
 
+  /** All that wait for an answer, the oldest first: now, after every change, and after the connection was lost. */
+  onWaiting(listener: (waiting: Approval[]) => void): () => void {
+    const stop = this.#onWaiting.add(listener);
+    this.#look();
+    return stop;
+  }
+
+  /** Each new one, not those that wait already. */
   onRequested(listener: (approval: Approval) => void): () => void {
-    return this._requested.add(listener);
+    return this.#requested.add(listener);
   }
 
   onResolved(listener: (id: string, choice: Choice) => void): () => void {
-    return this._resolved.add(listener);
+    return this.#resolved.add(listener);
+  }
+
+  /** The answer comes in order with the events, so what they add to it is right. */
+  #look(): void {
+    const take = ({ approvals }: { approvals: Approval[] }) => {
+      this.#waiting = new Map(approvals.map((approval) => [approval.id, approval]));
+      this.#tell();
+    };
+    void quiet(this.#link.request("approval.list", {}, take));
+  }
+
+  #tell(): void {
+    this.#onWaiting.emit([...this.#waiting!.values()]);
+  }
+
+  /** @internal */
+  _asked(approval: Approval): void {
+    if (this.#waiting?.set(approval.id, approval)) this.#tell();
+    this.#requested.emit(approval);
+  }
+
+  /** @internal */
+  _settled(id: string, choice: Choice): void {
+    if (this.#waiting?.delete(id)) this.#tell();
+    this.#resolved.emit(id, choice);
+  }
+
+  /** @internal Connected again. */
+  _back(): void {
+    if (this.#onWaiting.size) this.#look();
   }
 }
 

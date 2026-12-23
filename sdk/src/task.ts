@@ -75,7 +75,8 @@ function jsonSchema(schema: AnySchema): JsonSchema {
 }
 
 interface Reader {
-  read: (text: string, at: number) => void;
+  read: (text: string, added: string) => void;
+  /** How much of the text it has. */
   at: number;
 }
 
@@ -114,10 +115,10 @@ export class Task<T = string> {
   }
 
   /**
-   * The answer from its beginning, as it is written. `at` counts what came before; it goes back when the agent starts
-   * its answer over.
+   * The answer as it is written: each time all of it so far, and what was added since the last time. An agent starts
+   * its answer over when it has used a tool: `added` is then the whole text again.
    */
-  onText(listener: (text: string, at: number) => void): () => void {
+  onText(listener: (text: string, added: string) => void): () => void {
     const reader = { read: listener, at: 0 };
     this.#readers.add(reader);
     queueMicrotask(() => this.#deliver());
@@ -195,12 +196,13 @@ export class Task<T = string> {
 
   #replace(text: string): void {
     const known = this.#text;
-    let same = 0;
-    while (same < known.length && same < text.length && known[same] === text[same]) same++;
-    // not between the halves of one character
-    if (same < known.length && /[\ud800-\udbff]/.test(known[same - 1] ?? "")) same--;
     this.#text = text;
-    for (const reader of this.#readers) reader.at = Math.min(reader.at, same);
+    // Only less white space at the end is nothing to tell.
+    if (!text.startsWith(known) && text !== known.trimEnd()) this.#over();
+  }
+
+  #over(): void {
+    for (const reader of this.#readers) reader.at = 0;
   }
 
   /** @internal */
@@ -211,7 +213,7 @@ export class Task<T = string> {
     const overlap = Math.min(known.length - at, text.length);
     if (known.slice(at, at + overlap) !== text.slice(0, overlap)) {
       this.#text = known.slice(0, at) + text;
-      for (const reader of this.#readers) reader.at = Math.min(reader.at, at);
+      this.#over();
     } else {
       this.#text += text.slice(overlap);
     }
@@ -223,7 +225,8 @@ export class Task<T = string> {
       const { at } = reader;
       if (at >= this.#text.length) continue;
       reader.at = this.#text.length;
-      callback(() => reader.read(this.#text.slice(at), at));
+      const text = this.#text;
+      callback(() => reader.read(text, text.slice(at)));
     }
   }
 }
