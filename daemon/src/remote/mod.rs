@@ -1041,8 +1041,10 @@ impl Module for Remote {
             st.saved.devices.retain(|d| d.app != app);
             let mut conns = st.orphans();
             let mut ours = false;
-            // nobody is left who wanted it open
-            if st.saved.enabled && st.saved.by == app && st.saved.devices.is_empty() {
+            // nobody is left who wanted it open: the app that turned it on may have gone before the last device did
+            let by = &st.saved.by;
+            let gone = by == app || !by.is_empty() && self.ctx.out.app(by).is_none();
+            if st.saved.enabled && gone && st.saved.devices.is_empty() {
                 let (more, autostart) = st.off();
                 conns.extend(more);
                 ours = autostart;

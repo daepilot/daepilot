@@ -474,6 +474,20 @@ fn removing_a_device_or_turning_it_off_hangs_up() {
     assert!(s.at().is_none() && list(&cli(3)).is_empty());
 }
 
+#[test]
+fn it_is_off_once_nobody_is_left_who_uses_it() {
+    let s = Scene::on();
+    let invite = s.call(&app("b"), "remote.invite", json!({ "grants": ["run"] }));
+    s.pair(invite.unwrap()["code"].as_str().unwrap()).unwrap();
+    // the app that turned it on goes: another one's phone still needs it
+    s.w.out.apps.lock().unwrap().remove("a");
+    s.r.removed("a");
+    assert!(s.at().is_some());
+    s.w.out.apps.lock().unwrap().remove("b");
+    s.r.removed("b");
+    assert!(s.at().is_none());
+}
+
 // ---- its other ways in, and starting with the computer ----
 
 static STARTS: Mutex<bool> = Mutex::new(false);
