@@ -87,8 +87,13 @@ impl Model {
         if codex {
             let id = format!("resp_{n}");
             let item = match step {
-                Use(name, input) => json!({ "type": "function_call", "id": format!("fc_{n}"),
-                    "call_id": format!("call_{n}"), "name": name, "arguments": input.to_string() }),
+                Use(full, input) => {
+                    // (`collaboration.spawn_agent` is in a namespace)
+                    let (space, name) = full.rsplit_once('.').unzip();
+                    let name = name.unwrap_or(full);
+                    json!({ "type": "function_call", "id": format!("fc_{n}"), "call_id": format!("call_{n}"),
+                        "namespace": space, "name": name, "arguments": input.to_string() })
+                }
                 Text(name, input) => json!({ "type": "custom_tool_call", "id": format!("ct_{n}"),
                     "call_id": format!("call_{n}"), "name": name, "input": input }),
                 Say(text) => {
@@ -672,6 +677,15 @@ fn others(inside: &str) {
         assert!(asked() > 0);
     }
     assert!(!made.exists() && !at("made").exists() && !heard().contains("MARMOT"));
+
+    if agent == "codex" {
+        // there are no sub-agents
+        let spawn = json!({ "message": "SUBTASK", "task_name": "y" });
+        let steps = vec![Use("collaboration.spawn_agent", spawn), Say("alone")];
+        said(&run(steps, json!({ "prompt": "x" })), "alone");
+        assert_eq!(model.heard.lock().unwrap().len(), 2);
+        assert!(!heard().contains("wait_agent"));
+    }
 
     let t = run(
         (0..12)

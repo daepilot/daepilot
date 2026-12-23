@@ -610,6 +610,9 @@ fn codex_turn(act: &Act, turn: &str) {
     match act {
         Act::Say(text) => {
             say("m1", text);
+            // a sub-agent has a thread of its own
+            let item = json!({ "type": "agentMessage", "id": "m9", "text": "someone else's" });
+            tell("item/completed", json!({ "threadId": "th9", "item": item }));
             over("completed", Value::Null);
         }
         Act::Fail(words) => {

@@ -38,7 +38,9 @@ const OFF: [&str; 12] = [
 ];
 /// Off for one that only answers.
 const SHELL: [&str; 3] = ["shell_tool", "unified_exec", "code_mode_host"];
-const SETTINGS: [&str; 5] = [
+const SETTINGS: [&str; 6] = [
+    // (the features `multi_agent` leave it its tools for sub-agents)
+    "agents.enabled=false",
     "project_doc_max_bytes=0",
     "web_search=\"disabled\"",
     "skills.include_instructions=false",
@@ -119,6 +121,7 @@ impl Agent for Codex {
                 strict: self.held(job.folder.is_some()) == Held::Strict,
                 in_folder: job.folder.is_some(),
                 run: run.clone(),
+                thread: String::new(),
                 changes: HashMap::new(),
                 message: String::new(),
                 text: String::new(),
@@ -126,7 +129,6 @@ impl Agent for Codex {
                 trouble: None,
                 over: None,
             },
-            thread: String::new(),
         };
         talk.open(folder)?;
         // (it takes a schema, but only one of the strict kind: each property required, no others)
@@ -139,7 +141,7 @@ impl Agent for Codex {
         Ok(Answer {
             text,
             data,
-            session: talk.thread,
+            session: talk.heard.thread,
         })
     }
 }
@@ -164,7 +166,6 @@ struct Talk<'a> {
     job: &'a Job,
     rpc: Rpc,
     heard: Heard,
-    thread: String,
 }
 
 impl Talk<'_> {
@@ -240,14 +241,14 @@ impl Talk<'_> {
         };
         let made = self.call(method, params)?;
         let id = made["thread"]["id"].as_str().filter(|id| !id.is_empty());
-        self.thread = id.ok_or_else(|| failed("Codex made no thread"))?.into();
+        self.heard.thread = id.ok_or_else(|| failed("Codex made no thread"))?.into();
         Ok(())
     }
 
     /// A message, to the end of what it does with it.
     fn turn(&mut self, prompt: &str) -> Result<String, Failure> {
         let input = json!([{ "type": "text", "text": prompt }]);
-        let mut params = json!({ "threadId": self.thread, "input": input });
+        let mut params = json!({ "threadId": self.heard.thread, "input": input });
         if self.job.folder.is_none() {
             params["environments"] = json!([]);
         }
@@ -273,6 +274,7 @@ struct Heard {
     strict: bool,
     in_folder: bool,
     run: Arc<Run>,
+    thread: String,
     /// what it wants to change in files, by the id of the item: the question about it only has that
     changes: HashMap<String, Value>,
     /// the message `text` is of
@@ -286,13 +288,21 @@ struct Heard {
 }
 
 impl Heard {
+    /// Whether this is about another thread than ours: what a sub-agent says is no answer.
+    fn elsewhere(&self, params: &Value) -> bool {
+        params["threadId"]
+            .as_str()
+            .is_some_and(|t| t != self.thread)
+    }
+
     /// Something of it is done.
-    fn done(&mut self, rpc: &Rpc, item: &Value) -> Result<(), Failure> {
+    fn done(&mut self, rpc: &Rpc, params: &Value) -> Result<(), Failure> {
+        let item = &params["item"];
         let (kind, id) = (
             item["type"].as_str().unwrap_or(""),
             item["id"].as_str().unwrap_or(""),
         );
-        if kind == "agentMessage" {
+        if kind == "agentMessage" && !self.elsewhere(params) {
             self.message = id.into();
             self.text = item["text"].as_str().unwrap_or("").into();
         }
@@ -322,6 +332,9 @@ impl Peer for Heard {
     fn told(&mut self, rpc: &Rpc, method: &str, params: &Value) -> Result<(), Failure> {
         match method {
             "serverRequest/resolved" => rpc.withdraw(&params["requestId"]),
+            // (a tool is one, wherever it runs)
+            "item/completed" => self.done(rpc, params)?,
+            _ if self.elsewhere(params) => {}
             "item/started" if params["item"]["type"] == "fileChange" => {
                 let id = params["item"]["id"].as_str().unwrap_or("");
                 self.changes
@@ -335,7 +348,6 @@ impl Peer for Heard {
                 }
                 self.run.text(params["delta"].as_str().unwrap_or(""));
             }
-            "item/completed" => self.done(rpc, &params["item"])?,
             "error" => self.trouble = Some(what(&params["error"])),
             "turn/completed" => {
                 let turn = &params["turn"];
@@ -355,6 +367,10 @@ impl Peer for Heard {
     }
 
     fn asked(&mut self, rpc: &Rpc, id: Value, method: &str, params: &Value) -> Result<(), Failure> {
+        if self.elsewhere(params) {
+            rpc.unknown(id);
+            return Ok(());
+        }
         let (tool, given) = match method {
             "item/commandExecution/requestApproval" => (
                 "Command",
