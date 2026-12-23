@@ -1,6 +1,6 @@
 //! A device: its daemon is told to fetch it, then what one sends goes to the other.
 
-use crate::ws::{CLOSE, From, PING, PONG, TEXT, To, Ws};
+use crate::ws::{CLOSE, Frame, From, PING, PONG, TEXT, To, Ws};
 use crate::{Count, HostId, OpenId, Relay, SOON, leave};
 use std::io::ErrorKind;
 use std::sync::atomic::Ordering;
@@ -80,12 +80,7 @@ pub async fn serve(relay: Arc<Relay>, mut ws: Ws, host: HostId, waiting: Count) 
         }
     };
     let _joined = Count::of(&relay, |r| &r.joined);
-    let now = Instant::now();
-    let flow = Flow {
-        rate: relay.options.rate.max(1),
-        paid: Mutex::new(now - BURST),
-        last: Mutex::new(now),
-    };
+    let flow = Flow::new(relay.options.rate);
     let code = {
         // what comes from one goes to the other, but the answer to its pings goes back
         let (to_device, to_daemon) = (Turns::new(&mut ws.to), Turns::new(&mut daemon.to));
@@ -101,9 +96,11 @@ pub async fn serve(relay: Arc<Relay>, mut ws: Ws, host: HostId, waiting: Count) 
 
 /// After a pause, as much as goes through in this time goes at once.
 const BURST: Duration = Duration::from_secs(1);
+/// What a frame costs besides its data.
+const FRAME_COST: usize = 8;
 
 /// How much goes through and when.
-struct Flow {
+pub struct Flow {
     rate: u64,
     /// what went through is paid for up to this time
     paid: Mutex<Instant>,
@@ -111,8 +108,18 @@ struct Flow {
 }
 
 impl Flow {
-    /// Waits until `n` bytes more may go through.
-    async fn pay(&self, n: usize) {
+    pub fn new(rate: u64) -> Flow {
+        let now = Instant::now();
+        Flow {
+            rate: rate.max(1),
+            paid: Mutex::new(now - BURST),
+            last: Mutex::new(now),
+        }
+    }
+
+    /// Waits until this frame may be dealt with, whatever it is: a ping that is answered costs as much as a message.
+    pub async fn pay(&self, frame: &Frame) {
+        let n = frame.data.len() + FRAME_COST;
         let until = {
             let mut paid = self.paid.lock().unwrap_or_else(|e| e.into_inner());
             let now = Instant::now();
@@ -146,13 +153,15 @@ async fn pump(from: &mut From, to: &Turns<&mut To>, back: &Turns<&mut To>, flow:
             Err(e) if e.kind() == ErrorKind::InvalidData => return 1002,
             Err(_) => return 1001,
         };
+        if frame.opcode == CLOSE {
+            return frame.code();
+        }
+        flow.pay(&frame).await;
         let sent = match frame.opcode {
-            CLOSE => return frame.code(),
             TEXT => return 1003,
             PONG => continue,
             PING => back.lock().await.say(PONG, &frame.data).await,
             _ => {
-                flow.pay(frame.data.len()).await;
                 flow.moved();
                 to.lock().await.send(&frame).await
             }

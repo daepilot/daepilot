@@ -4,7 +4,7 @@
 mod common;
 mod running;
 
-use common::site::{Phone, Site};
+use common::site::{PING, Phone, Site, frame};
 use common::{Client, kind, wait_for};
 use daepilot::server::line::Transport;
 use daepilot::server::{Limits, ws};
@@ -385,6 +385,35 @@ fn only_so_much_in_a_second_and_not_for_nobody() {
     assert!(begun.elapsed() >= Duration::from_millis(1500));
     // the daemon's line is no device: it stays
     assert!(me.device(&url).send(b"x") && line.hear().is_some());
+}
+
+/// Answering pings costs the relay as much as passing on messages does.
+#[test]
+fn small_frames_count_too() {
+    let relay = Running::new(&["--rate", "20000"]);
+    let (url, me) = (relay.url(), Daemon::new());
+    let mut line = me.line(&url, me.hello()).ok().unwrap();
+    let device = me.device(&url);
+    let mut daemon = fetch(&url, &mut line);
+    // three seconds' worth, of which one goes at once
+    let begun = Instant::now();
+    for _ in 0..600 {
+        device.line.write(&frame(PING, &[0; 100], true)).unwrap();
+    }
+    assert!(device.send(b"x") && daemon.get().is_some());
+    let took = begun.elapsed();
+    assert!(took >= Duration::from_millis(1900), "{took:?}");
+    // a daemon's line has no more than a device
+    let begun = Instant::now();
+    for _ in 0..600 {
+        line.line.write(&frame(PING, &[0; 100], true)).unwrap();
+    }
+    line.from.binary = false;
+    for _ in 0..600 {
+        while line.from.read().unwrap() != ws::Message::Pong {}
+    }
+    let took = begun.elapsed();
+    assert!(took >= Duration::from_millis(1900), "{took:?}");
 }
 
 /// Behind a proxy it's the caller that counts, not the proxy, and not who the caller says to be.

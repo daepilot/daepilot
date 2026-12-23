@@ -50,7 +50,7 @@ pub struct Options {
     pub address: usize,
     /// connections that aren't a daemon's line or a joined device yet
     pub waiting: usize,
-    /// bytes per second between one device and its daemon, both ways together
+    /// bytes per second between one device and its daemon, both ways together, and from a daemon's line
     pub rate: u64,
     /// a device that sends and gets nothing for this long is hung up on
     pub idle: Duration,
