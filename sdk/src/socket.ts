@@ -160,8 +160,12 @@ export class Socket {
     this.#ws.send(call.frame);
   }
 
-  request<R = any>(method: string, params: object = {}): Promise<R> {
-    return new Promise((resolve, reject) => this.send(makeCall(method, params, (r) => r as R, resolve, reject)));
+  get url(): string {
+    return this.#ws.url;
+  }
+
+  request<R = any>(method: string, params: object = {}, take: (result: any) => R = (r) => r as R): Promise<R> {
+    return new Promise((resolve, reject) => this.send(makeCall(method, params, take, resolve, reject)));
   }
 
   /** What was sent before still arrives. Done when the connection is gone, or the daemon doesn't react. */

@@ -10,6 +10,8 @@ export interface Hello {
   version: string;
   app: string;
   grants: Grant[];
+  /** For a device: where the daemon is now, best first. */
+  urls?: string[];
 }
 
 export interface DaemonStatus {

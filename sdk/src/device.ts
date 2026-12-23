@@ -35,7 +35,7 @@ export interface Pairing {
   token: string;
   /** The daemon's public key. */
   key: string;
-  /** Where the daemon is, best first. */
+  /** Where the daemon is, best first. They change: see `Device.onPairing`. */
   urls: string[];
 }
 
@@ -59,22 +59,22 @@ export async function pair(invite: string | PairingInvite, { name }: { name: str
 
 /**
  * Connects a paired device. It returns at once and connects by itself, now and after every loss; what is asked meanwhile
- * waits, up to a minute. `onState` tells how it stands.
+ * waits, up to a minute. `onState` tells how it stands, `onPairing` what to store from now on.
  */
 export function connectDevice({ device, token, key, urls }: Pairing): Device {
   if (typeof device !== "string" || typeof token !== "string") throw new DaepilotError("invalid", "not a pairing");
   const daemonKey = readKey(key, urls);
   const link = new Link(async (handlers, signal) => {
-    const socket = await openFirst(urls, daemonKey, handlers, signal);
+    const socket = await openFirst(self.pairing.urls, daemonKey, handlers, signal);
     try {
-      await sayHello(socket, { device, token });
+      await sayHello(socket, { device, token }, (hello) => self._found(hello.urls, socket.url));
       return socket;
     } catch (error) {
       void socket.close();
       throw error;
     }
   });
-  const self = new Device(link);
+  const self = new Device(link, { device, token, key, urls: [...urls] });
   link.begin();
   return self;
 }
@@ -84,11 +84,21 @@ export class Device extends Daepilot {
   #link: Link;
   #state: ConnectionState = "connecting";
   #onState = new Listeners<[state: ConnectionState, why?: DaepilotError]>();
+  #pairing: Pairing;
+  #onPairing = new Listeners<[pairing: Pairing]>();
+  /** The address of the connection there is, or was last. */
+  #used = "";
 
   /** @internal */
-  constructor(link: Link) {
+  constructor(link: Link, pairing: Pairing) {
     super(link);
     this.#link = link;
+    this.#pairing = pairing;
+    const others = link.onEvent;
+    link.onEvent = (method, params) => {
+      if (method === "remote.changed") this._found(params?.urls, this.#used);
+      else others(method, params);
+    };
     link.onState = (state, why) => {
       this.#state = state;
       this.#onState.emit(state, why);
@@ -107,6 +117,31 @@ export class Device extends Daepilot {
    */
   onState(listener: (state: ConnectionState, why?: DaepilotError) => void): () => void {
     return this.#onState.add(listener);
+  }
+
+  /** As it is now. */
+  get pairing(): Pairing {
+    return this.#pairing;
+  }
+
+  /**
+   * The daemon has other addresses than before. Store this one in place of the old: a device that only knows addresses
+   * the computer no longer has must be paired again. To miss none, listen right after `connectDevice`.
+   */
+  onPairing(listener: (pairing: Pairing) => void): () => void {
+    return this.#onPairing.add(listener);
+  }
+
+  /** @internal The daemon said where it is, over a connection to `used`. */
+  _found(urls: unknown, used: string): void {
+    this.#used = used;
+    // Not after the end: the app may have forgotten the pairing, and would store it again.
+    if (this.#state === "ended" || !areUrls(urls)) return;
+    // The daemon doesn't know of every way to it, a forwarded port for one. The one that works is not given up.
+    const all = urls.some((url) => sealedUrl(url) === used) ? [...urls] : [...urls, used];
+    if (all.join(" ") === this.#pairing.urls.join(" ")) return;
+    this.#pairing = { ...this.#pairing, urls: all };
+    this.#onPairing.emit(this.#pairing);
   }
 
   /**
@@ -139,10 +174,13 @@ function readKey(key: unknown, urls: unknown): Uint8Array {
     // not base64
   }
   if (bytes?.length !== 32) throw new DaepilotError("invalid", "not a daemon's key");
-  if (!Array.isArray(urls) || !urls.length || !urls.every((url) => typeof url === "string" && /^wss?:\/\//.test(url))) {
-    throw new DaepilotError("invalid", "no address of a daemon");
-  }
+  if (!areUrls(urls)) throw new DaepilotError("invalid", "no address of a daemon");
   return bytes;
+}
+
+function areUrls(urls: unknown): urls is string[] {
+  const isUrl = (url: unknown) => typeof url === "string" && /^wss?:\/\/\S+$/.test(url);
+  return Array.isArray(urls) && urls.length > 0 && urls.every(isUrl);
 }
 
 /**

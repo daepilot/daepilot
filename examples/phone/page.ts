@@ -71,6 +71,10 @@ function showApp(pairing: Pairing): void {
   $("answer").textContent = "";
 
   const mine = (device = connectDevice(pairing));
+  // The computer has other addresses now: without them this page may not find it the next time.
+  mine.onPairing((changed) => {
+    if (mine === device) localStorage.setItem(STORED, JSON.stringify(changed));
+  });
   mine.onState((state, why) => {
     if (mine !== device) return;
     if (state === "connected") {
