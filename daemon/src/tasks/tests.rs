@@ -1074,6 +1074,22 @@ fn a_loose_agent_needs_the_users_yes_once() {
     *d.dialog.yes.lock().unwrap() = Some(true);
     assert_eq!((d.said(p("grok")).as_str(), dialogs()), ("x", 5));
 
+    // nobody can be asked: that is said, and isn't a no
+    *d.dialog.yes.lock().unwrap() = Some(false);
+    let nobody = |is| {
+        let nobody = &d.dialog.nobody;
+        nobody.store(is, std::sync::atomic::Ordering::SeqCst)
+    };
+    nobody(true);
+    let e = d.call("task.run", p("kimi")).unwrap_err();
+    assert!(
+        e.kind == ErrorKind::ConsentDenied && e.message.contains("there is no screen"),
+        "{e:?}"
+    );
+    nobody(false);
+    *d.dialog.yes.lock().unwrap() = Some(true);
+    assert_eq!((d.said(p("kimi")).as_str(), dialogs()), ("x", 7));
+
     // another daemon remembers, until the app is removed
     let again = |yes: bool| {
         let dialog = Arc::new(Dialog::default());

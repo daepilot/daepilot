@@ -70,7 +70,6 @@ impl Loose {
 
     /// Asks the user, unless they agreed before. Many who ask at once share one dialog.
     pub fn ask(&self, store: &Store, who: &Caller, agent: &dyn Agent) -> Result<(), Failure> {
-        let denied = |words| Err(Failure::new(ErrorKind::ConsentDenied, words));
         let still = || self.ctx.out.is_open(who.conn);
         let pair = (who.app.clone(), agent.id());
         let mut st = self.lock();
@@ -79,10 +78,11 @@ impl Loose {
                 return Ok(());
             }
             if st.refused.get(&pair).is_some_and(|at| at.elapsed() < LATER) {
-                return denied("the user didn't agree to this agent");
+                return Err(self.ctx.consent.denied());
             }
             if !still() {
-                return denied("nobody waits for the answer any more");
+                let words = "nobody waits for the answer any more";
+                return Err(Failure::new(ErrorKind::ConsentDenied, words));
             }
             if st.asking.insert(pair.clone()) {
                 break;
@@ -96,16 +96,17 @@ impl Loose {
             .ctx
             .consent
             .ask(&self.question(&who.app, agent), &still);
-        // (gone: nobody said no)
+        // (gone, or nobody to ask: nobody said no)
         let there = still();
+        let said_no = there && self.ctx.consent.cannot().is_none();
         let mut st = self.lock();
         let saved = if yes && there {
             self.keep(store, &who.app, agent)
         } else {
-            if there {
+            if said_no {
                 st.refused.insert(pair.clone(), Instant::now());
             }
-            denied("the user didn't agree to this agent")
+            Err(self.ctx.consent.denied())
         };
         st.asking.remove(&pair);
         self.answered.notify_all();

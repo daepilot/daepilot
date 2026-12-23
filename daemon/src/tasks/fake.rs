@@ -227,6 +227,8 @@ impl Approver for Person {
 pub struct Dialog {
     pub yes: Mutex<Option<bool>>,
     pub korean: AtomicBool,
+    /// there is no screen to ask on
+    pub nobody: AtomicBool,
     pub asked: Mutex<Vec<[String; 3]>>,
 }
 
@@ -244,6 +246,10 @@ impl Consent for Dialog {
     }
     fn korean(&self) -> bool {
         self.korean.load(Ordering::SeqCst)
+    }
+    fn cannot(&self) -> Option<&'static str> {
+        let nobody = self.nobody.load(Ordering::SeqCst);
+        nobody.then_some("there is no screen")
     }
 }
 
