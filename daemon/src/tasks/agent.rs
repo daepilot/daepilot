@@ -318,6 +318,7 @@ fn meaning(words: &str) -> ErrorKind {
         "usage limit",
         "rate limit",
         "rate_limit",
+        "too many requests",
         "hit your limit",
         "quota",
         "credit balance",

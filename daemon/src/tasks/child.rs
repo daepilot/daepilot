@@ -4,13 +4,15 @@ use serde_json::Value;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{ChildStdin, Command, ExitStatus, Stdio};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 /// How much of what it writes to stderr is kept, from the end.
 const STDERR_MAX: usize = 4000;
+/// The longest line taken from it: more than any answer, and what one line can cost the daemon.
+const LINE_MAX: usize = 64 * 1024 * 1024;
 
 /// A process and all it starts, killable as one, also after the process itself is gone. Windows: a job object, so they
 /// also end with the daemon.
@@ -132,25 +134,53 @@ fn start(command: &[String], args: &[String], folder: &Path) -> Command {
     c
 }
 
-/// Where lines go into it. Its end is the end of its input.
-pub struct Input(Mutex<Option<ChildStdin>>);
+/// Where lines go into it. Its end is the end of its input. A thread writes them: one that doesn't read must not hold up
+/// who looks whether it still says something.
+pub struct Input(Mutex<Option<Sender<Vec<u8>>>>);
 
 impl Input {
+    fn new(mut to: ChildStdin) -> Input {
+        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+        thread::spawn(move || {
+            while let Ok(bytes) = rx.recv()
+                && to.write_all(&bytes).and_then(|()| to.flush()).is_ok()
+            {}
+        });
+        Input(Mutex::new(Some(tx)))
+    }
+
     /// False: it's gone.
     pub fn line(&self, v: &Value) -> bool {
         self.write(format!("{v}\n").as_bytes())
     }
 
     pub fn write(&self, bytes: &[u8]) -> bool {
-        self.0
-            .lock()
-            .unwrap()
-            .as_mut()
-            .is_some_and(|i| i.write_all(bytes).and_then(|()| i.flush()).is_ok())
+        let to = self.0.lock().unwrap();
+        to.as_ref().is_some_and(|i| i.send(bytes.into()).is_ok())
     }
 
     pub fn close(&self) {
         self.0.lock().unwrap().take();
+    }
+}
+
+/// Passes on each line that is JSON (what isn't is some program's chatter), up to the end or one longer than `max`.
+fn listen(from: impl Read, max: usize, to: &Sender<Value>) {
+    let mut from = BufReader::new(from);
+    let mut line = vec![];
+    loop {
+        line.clear();
+        let n = (&mut from)
+            .take(max as u64 + 1)
+            .read_until(b'\n', &mut line);
+        if !n.is_ok_and(|n| 0 < n && n <= max) {
+            break;
+        }
+        if let Ok(v) = serde_json::from_slice(&line)
+            && to.send(v).is_err()
+        {
+            break;
+        }
     }
 }
 
@@ -166,7 +196,9 @@ pub struct Child {
     pub tree: Arc<Tree>,
     pub input: Arc<Input>,
     lines: Receiver<Value>,
-    stderr: Receiver<String>,
+    /// the end of what it wrote to stderr
+    tail: Arc<Mutex<Vec<u8>>>,
+    stderr: Receiver<()>,
     process: std::process::Child,
 }
 
@@ -192,35 +224,28 @@ impl Child {
             process.stdout.take().unwrap(),
             process.stderr.take().unwrap(),
         );
-        let input = Arc::new(Input(Mutex::new(process.stdin.take())));
+        let input = Arc::new(Input::new(process.stdin.take().unwrap()));
         let (tx, lines) = mpsc::channel();
-        thread::spawn(move || {
-            let mut out = BufReader::new(out);
-            let mut line = vec![];
-            while out.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
-                // what isn't JSON is some program's chatter
-                if let Ok(v) = serde_json::from_slice(&line)
-                    && tx.send(v).is_err()
-                {
-                    break;
-                }
-                line.clear();
-            }
-        });
+        thread::spawn(move || listen(out, LINE_MAX, &tx));
         let (tx, stderr) = mpsc::channel();
+        let tail: Arc<Mutex<Vec<u8>>> = Arc::default();
+        let kept = tail.clone();
         thread::spawn(move || {
             let mut err = err;
-            let (mut tail, mut buf) = (vec![], [0; 4096]);
+            let mut buf = [0; 4096];
             while let Ok(n @ 1..) = err.read(&mut buf) {
+                let mut tail = kept.lock().unwrap();
                 tail.extend_from_slice(&buf[..n]);
-                tail.drain(..tail.len().saturating_sub(STDERR_MAX));
+                let over = tail.len().saturating_sub(STDERR_MAX);
+                tail.drain(..over);
             }
-            let _ = tx.send(String::from_utf8_lossy(&tail).trim().to_string());
+            let _ = tx.send(());
         });
         Ok(Child {
             tree,
             input,
             lines,
+            tail,
             stderr,
             process,
         })
@@ -232,6 +257,12 @@ impl Child {
             Err(RecvTimeoutError::Timeout) => Next::Quiet,
             Err(RecvTimeoutError::Disconnected) => Next::End,
         }
+    }
+
+    /// The end of what it has written to stderr so far.
+    pub fn tail(&self) -> String {
+        let tail = self.tail.lock().unwrap();
+        String::from_utf8_lossy(&tail).trim().to_string()
     }
 
     /// Ends its input, gives it `max` to leave by itself (it may be saving the conversation), then ends the tree.
@@ -248,12 +279,11 @@ impl Child {
     /// Why it ended without an answer: the end of its stderr, else its exit code.
     pub fn complaint(&mut self) -> String {
         let code = self.leave(Duration::from_secs(3)).and_then(|s| s.code());
-        match self.stderr.recv_timeout(Duration::from_secs(2)) {
-            Ok(s) if !s.is_empty() => s,
-            _ => match code {
-                Some(c) => format!("the agent ended without an answer (exit code {c})"),
-                None => "the agent was ended".into(),
-            },
+        let _ = self.stderr.recv_timeout(Duration::from_secs(2));
+        match (self.tail(), code) {
+            (s, _) if !s.is_empty() => s,
+            (_, Some(c)) => format!("the agent ended without an answer (exit code {c})"),
+            (_, None) => "the agent was ended".into(),
         }
     }
 }
@@ -307,6 +337,30 @@ fn reads(mut from: impl Read + Send + 'static) -> mpsc::Receiver<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_line_without_an_end_is_the_end() {
+        let (tx, rx) = mpsc::channel();
+        listen(&b"1\nchatter\n22\n[3,3,3,3,3]\n4\n"[..], 8, &tx);
+        drop(tx);
+        assert_eq!(rx.iter().collect::<Vec<_>>(), [1, 22]);
+    }
+
+    #[test]
+    fn one_that_doesnt_read_holds_nobody_up() {
+        let dir = crate::tasks::fake::temp();
+        let pid = dir.path().join("pid").to_string_lossy().into_owned();
+        let command = crate::tasks::fake::program();
+        let env = [("DAEPILOT_FAKE_PID", pid.as_str())];
+        let child = Child::start(&command, &["sleeper".into()], dir.path(), &env).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let input = child.input.clone();
+        thread::spawn(move || {
+            input.line(&Value::from("x".repeat(4 << 20)));
+            let _ = tx.send(());
+        });
+        assert!(rx.recv_timeout(Duration::from_secs(20)).is_ok());
+    }
 
     fn names(v: &[&str]) -> impl Iterator<Item = String> {
         v.iter()

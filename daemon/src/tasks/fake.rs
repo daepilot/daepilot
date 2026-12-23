@@ -277,6 +277,8 @@ enum Act {
     Tool(String, Value),
     /// uses a tool without asking
     Rogue,
+    /// messages of its protocol, as they are
+    Raw(Vec<Value>),
 }
 
 fn act(script: &str, turn: usize, args: &[String]) -> Act {
@@ -291,6 +293,7 @@ fn act(script: &str, turn: usize, args: &[String]) -> Act {
             Act::Tool(name.into(), serde_json::from_str(input).unwrap())
         }
         "rogue" => Act::Rogue,
+        "raw" => Act::Raw(serde_json::from_str(rest).unwrap()),
         "args" => Act::Say(json!(args).to_string()),
         "where" => Act::Say(std::env::current_dir().unwrap().to_string_lossy().into()),
         "env" => {
@@ -475,6 +478,11 @@ fn claude(args: &mut Vec<String>) {
                 used(false);
                 sleep();
             }
+            Act::Raw(all) => {
+                all.into_iter().for_each(put);
+                say("went on");
+                done("went on");
+            }
         }
         turn += 1;
     }
@@ -536,6 +544,10 @@ fn pi(args: &[String]) {
                 put(json!({ "type": "tool_execution_end", "toolName": "bash", "isError": false }));
                 sleep();
             }
+            Act::Raw(all) => {
+                all.into_iter().for_each(put);
+                say("went on");
+            }
         }
         turn += 1;
     }
@@ -545,7 +557,7 @@ fn pi(args: &[String]) {
 fn codex(args: &[String], version: &str, out: bool) {
     // everything it was told, for `args`
     let mut told = args.to_vec();
-    let (mut turn, mut script) = (0, String::new());
+    let (mut turn, mut script, mut before) = (0, String::new(), String::new());
     loop {
         let m = take();
         let (id, p) = (&m["id"], &m["params"]);
@@ -566,26 +578,40 @@ fn codex(args: &[String], version: &str, out: bool) {
             "config/read" => {
                 answer(json!({ "config": { "mcp_servers": { "one": {}, "t.wo": {} } } }))
             }
+            "skills/list" => {
+                let skills = json!([{ "name": "one" }, { "name": "a:b" }]);
+                answer(json!({ "data": [{ "cwd": "x", "skills": skills }] }));
+            }
             "thread/start" => answer(json!({ "thread": { "id": "th1" } })),
-            "thread/fork" => {
-                let id = format!("{}+", p["threadId"].as_str().unwrap());
-                answer(json!({ "thread": { "id": id } }));
+            "thread/inject_items" => {
+                before = p["items"].to_string();
+                answer(json!({}));
             }
             "turn/start" => {
                 let prompt = p["input"][0]["text"].as_str().unwrap();
                 if turn == 0 {
                     script = prompt.lines().next().unwrap().into();
                     if script == "history" {
-                        script = format!("say {}", p["threadId"].as_str().unwrap());
+                        script = format!("say {before}");
                     }
                 }
                 answer(json!({ "turn": { "id": format!("n{turn}") } }));
+                // what the model gets: Codex's own words, then the prompt
+                for (role, text) in [("developer", "x"), ("user", "<context>"), ("user", prompt)] {
+                    raw(role, text);
+                }
                 codex_turn(&act(&script, turn, &told), &format!("n{turn}"));
                 turn += 1;
             }
             _ => {}
         }
     }
+}
+
+/// A piece of the conversation as the model gets it.
+fn raw(role: &str, text: &str) {
+    let item = json!({ "type": "message", "role": role, "content": [{ "text": text }] });
+    put(json!({ "method": "rawResponseItem/completed", "params": { "item": item } }));
 }
 
 fn codex_turn(act: &Act, turn: &str) {
@@ -602,6 +628,7 @@ fn codex_turn(act: &Act, turn: &str) {
             sleep();
         }
         done(json!({ "type": "agentMessage", "id": id, "text": text }));
+        raw("assistant", text);
     };
     let over = |status: &str, error: Value| {
         let turn = json!({ "id": turn, "status": status, "error": error });
@@ -610,6 +637,9 @@ fn codex_turn(act: &Act, turn: &str) {
     match act {
         Act::Say(text) => {
             say("m1", text);
+            // a sub-agent has a thread of its own
+            let item = json!({ "type": "agentMessage", "id": "m9", "text": "someone else's" });
+            tell("item/completed", json!({ "threadId": "th9", "item": item }));
             over("completed", Value::Null);
         }
         Act::Fail(words) => {
@@ -628,6 +658,10 @@ fn codex_turn(act: &Act, turn: &str) {
             };
             let item = json!({ "type": kind, "id": "i1", "changes": input["changes"] });
             tell("item/started", json!({ "item": item }));
+            if input["then"].is_array() {
+                let new = json!({ "itemId": "i1", "changes": input["then"] });
+                tell("item/fileChange/patchUpdated", new);
+            }
             let mut ask = input.clone();
             ask["itemId"] = json!("i1");
             put(json!({ "id": 77, "method": method, "params": ask }));
@@ -641,6 +675,11 @@ fn codex_turn(act: &Act, turn: &str) {
         }
         Act::Rogue => {
             done(json!({ "type": "commandExecution", "id": "i9", "status": "completed" }));
+            say("m2", "went on");
+            over("completed", Value::Null);
+        }
+        Act::Raw(all) => {
+            all.iter().cloned().for_each(put);
             say("m2", "went on");
             over("completed", Value::Null);
         }
@@ -763,6 +802,11 @@ fn speak_acp(args: &[String], version: &str, out: bool) {
                         answer(json!({ "stopReason": why }));
                         continue;
                     }
+                    // it goes on trying, and only its log tells
+                    Some(("log", line)) => {
+                        eprintln!("{line}");
+                        sleep();
+                    }
                     Some(("notice", words)) => {
                         notice(words);
                         end();
@@ -801,7 +845,13 @@ fn speak_acp(args: &[String], version: &str, out: bool) {
                             { "optionId": "a", "kind": "allow_always" }, { "optionId": "o", "kind": "allow_once" },
                             { "optionId": "r", "kind": "reject_once" },
                         ]);
-                        let call = json!({ "toolCallId": "c1", "rawInput": {}, "locations": [] });
+                        let mut call =
+                            json!({ "toolCallId": "c1", "rawInput": {}, "locations": [] });
+                        // (Copilot first asks for the paths in a command, as if it read them)
+                        if input["asks"].is_object() {
+                            (call["kind"], call["rawInput"]) =
+                                (json!("read"), input["asks"].clone());
+                        }
                         put(
                             json!({ "jsonrpc": "2.0", "id": "q1", "method": "session/request_permission",
                             "params": { "sessionId": "s1", "toolCall": call, "options": options } }),
@@ -823,6 +873,12 @@ fn speak_acp(args: &[String], version: &str, out: bool) {
                         update(
                             json!({ "sessionUpdate": "tool_call_update", "toolCallId": "c1", "status": status }),
                         );
+                        if input["again"] == true {
+                            update(
+                                json!({ "sessionUpdate": "tool_call", "toolCallId": "c1", "title": "x", "kind": "edit",
+                                "status": "completed" }),
+                            );
+                        }
                         // (after a no most just stop)
                         if yes {
                             say("allowed");
@@ -834,6 +890,11 @@ fn speak_acp(args: &[String], version: &str, out: bool) {
                             json!({ "sessionUpdate": "tool_call", "toolCallId": "c9", "title": "x", "kind": "edit",
                             "status": "completed" }),
                         );
+                        say("went on");
+                        end();
+                    }
+                    Act::Raw(all) => {
+                        all.into_iter().for_each(put);
                         say("went on");
                         end();
                     }

@@ -24,8 +24,8 @@ const ACP: [&str; 8] = [
     "hermes",
 ];
 /// Those that only answer strictly, and those that don't.
-const STRICT: [&str; 6] = ["claude", "codex", "pi", ACP[0], ACP[1], ACP[2]];
-const LOOSE: [&str; 5] = [ACP[3], ACP[4], ACP[5], ACP[6], ACP[7]];
+const STRICT: [&str; 5] = ["claude", "codex", "pi", ACP[0], ACP[1]];
+const LOOSE: [&str; 6] = [ACP[2], ACP[3], ACP[4], ACP[5], ACP[6], ACP[7]];
 
 fn like(like: &'static [&'static str]) -> Vec<Box<dyn Agent>> {
     let mut all: Vec<Box<dyn Agent>> = vec![
@@ -332,7 +332,11 @@ fn many_who_ask_for_the_agents_share_a_look() {
         fn command(&self) -> Option<Vec<String>> {
             LOOKS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             thread::sleep(Duration::from_millis(300));
-            None
+            Some(vec![])
+        }
+        /// In time only at first.
+        fn version(&self, _: &[String]) -> Option<String> {
+            (LOOKS.load(std::sync::atomic::Ordering::SeqCst) < 2).then(|| "1.2.3".into())
         }
         fn held(&self, _: bool) -> agent::Held {
             agent::Held::Strict
@@ -353,16 +357,16 @@ fn many_who_ask_for_the_agents_share_a_look() {
     );
     let list = || tasks.call(&app(), "agent.list", json!({})).unwrap();
     let looks = || LOOKS.load(std::sync::atomic::Ordering::SeqCst);
+    let version = || list()["agents"][0]["version"].clone();
     thread::scope(|s| {
         for _ in 0..100 {
             s.spawn(|| assert_eq!(list()["agents"][0]["id"], "slow"));
         }
     });
-    assert_eq!(looks(), 1);
+    assert_eq!((looks(), version()), (1, json!("1.2.3")));
     // what it found gets old
     tasks.looked.lock().unwrap().as_mut().unwrap().0 -= LOOKED;
-    list();
-    assert_eq!(looks(), 2);
+    assert_eq!((version(), looks()), (json!("1.2.3"), 2));
 }
 
 #[test]
@@ -444,7 +448,10 @@ fn what_codex_is_told() {
     );
     let off = json!({ "one": { "enabled": false }, "t.wo": { "enabled": false } });
     assert_eq!(p["config"]["mcp_servers"], off);
+    let off = ["one", "a:b"].map(|n| json!({ "name": n, "enabled": false }));
+    assert_eq!(p["config"]["skills"]["config"], json!(off));
     assert_eq!(message(&a, "turn/start")["environments"], json!([]));
+    assert_eq!(p["ephemeral"], true);
 
     let folder = temp();
     let a = told(
@@ -548,7 +555,7 @@ fn what_the_others_are_told() {
     );
     let a = told(&d, json!({ "agent": "copilot" }));
     assert!(a.iter().any(|x| x == "--available-tools=none"));
-    let a = told(&d, json!({ "agent": "antigravity" }));
+    let a = told(&d, json!({ "agent": "antigravity", "loose": true }));
     assert!(a.iter().any(|x| x.contains("|.*\"") && x.contains("deny")));
     let t = d.run(json!({ "prompt": "x", "agent": "opencode", "model": "none" }));
     assert!(t.error.unwrap().message.contains("big/m-1"));
@@ -712,6 +719,11 @@ fn failures_have_their_kind() {
             ErrorKind::AgentLogin,
         ),
         ("opencode", "fail rate_limit_error", ErrorKind::AgentLimit),
+        (
+            "opencode",
+            "log level=ERROR message=\"stream error\" error.error=\"AI_APICallError: Too Many Requests\"",
+            ErrorKind::AgentLimit,
+        ),
         ("opencode", "stop refusal", ErrorKind::AgentFailed),
         ("opencode", "rogue", ErrorKind::AgentFailed),
         ("opencode", "say", ErrorKind::AgentFailed),
@@ -753,8 +765,11 @@ fn failures_have_their_kind() {
 #[test]
 fn what_is_asked_for_is_checked() {
     let d = daemon();
-    let file = d.home.path().join("file");
+    let place = temp();
+    let file = place.path().join("file");
     std::fs::write(&file, "").unwrap();
+    d.run(json!({ "prompt": "say x" }));
+    let events = d.events.of("app", "task.changed").len();
     for bad in [
         json!({}),
         json!({ "prompt": " " }),
@@ -764,6 +779,9 @@ fn what_is_asked_for_is_checked() {
         json!({ "prompt": "x", "folder": "relative" }),
         json!({ "prompt": "x", "folder": d.home.path().join("none") }),
         json!({ "prompt": "x", "folder": file }),
+        // where the daemon keeps its token, and what other apps asked
+        json!({ "prompt": "x", "folder": d.home.path() }),
+        json!({ "prompt": "x", "folder": d.home.path().join("tasks").join("..").join("tasks") }),
     ] {
         assert_eq!(d.refused(bad.clone()), ErrorKind::Invalid, "{bad}");
     }
@@ -771,7 +789,7 @@ fn what_is_asked_for_is_checked() {
         d.refused(json!({ "prompt": "x", "continue": "../../x" })),
         ErrorKind::NotFound
     );
-    let folder = json!({ "prompt": "x", "folder": d.home.path() });
+    let folder = json!({ "prompt": "x", "folder": place.path() });
     let only_run = caller("app", &[Grant::Run]);
     assert_eq!(
         d.tasks
@@ -786,10 +804,10 @@ fn what_is_asked_for_is_checked() {
         assert_eq!(d.refused(f), ErrorKind::Unsupported);
     }
     // pi can't, whatever the app takes
-    let f = json!({ "prompt": "x", "folder": d.home.path(), "agent": "pi", "loose": true });
+    let f = json!({ "prompt": "x", "folder": place.path(), "agent": "pi", "loose": true });
     assert_eq!(d.refused(f), ErrorKind::Unsupported);
     assert!(d.dialog.asked.lock().unwrap().is_empty());
-    assert!(d.events.of("app", "task.changed").is_empty());
+    assert_eq!(d.events.of("app", "task.changed").len(), events);
 }
 
 #[test]
@@ -849,6 +867,23 @@ fn codex_asks_in_a_folder() {
         (a[1].1.tool.as_str(), &a[1].1.input["changes"][0]["diff"]),
         ("Edit", &json!("+x"))
     );
+    // it is shown as it is by now, and with all it brings
+    let edit =
+        "tool Edit {\"changes\":[{\"path\":\"a\"}],\"then\":[{\"path\":\"a\",\"diff\":\"+y\"}]}";
+    assert_eq!(ask(edit), "allowed");
+    assert_eq!(
+        ask("tool Command {\"command\":\"ls\",\"additionalPermissions\":{\"network\":1}}"),
+        "allowed"
+    );
+    let a = asked();
+    assert_eq!(a[0].1.input["changes"][0]["diff"], "+y");
+    assert_eq!(a[1].1.input["additionalPermissions"]["network"], 1);
+    // more than this once, or something else than a command
+    let all = "tool Edit {\"changes\":[{\"path\":\"a\"}],\"grantRoot\":\"/\"}";
+    assert_eq!(ask(all), "denied");
+    let typed = "tool Command {\"command\":\"python\",\"kind\":\"writeStdin\"}";
+    assert_eq!(ask(typed), "denied");
+    assert_eq!(ask("tool Command {}"), "denied");
     // a change nobody can see, and what isn't a question of yes or no
     assert_eq!(ask("tool Edit {}"), "denied");
     assert_eq!(ask("tool item/permissions/requestApproval {}"), "denied");
@@ -857,6 +892,15 @@ fn codex_asks_in_a_folder() {
     assert!(asked().is_empty());
     // the user's own rules let commands through: agreed to
     assert_eq!(ask("rogue"), "went on");
+    // but to type into one that runs takes a yes nobody can give; to look at it doesn't
+    let typed = |text: &str| {
+        let params = json!({ "itemId": "i1", "processId": "1", "stdin": text });
+        let method = "item/commandExecution/terminalInteraction";
+        let prompt = format!("raw {}", json!([{ "method": method, "params": params }]));
+        d.run(json!({ "prompt": prompt, "folder": folder.path(), "agent": "codex", "loose": true }))
+    };
+    assert_eq!(typed("").text.as_deref(), Some("went on"));
+    assert_eq!(typed("rm x").error.unwrap().kind, ErrorKind::AgentFailed);
     *d.person.choice.lock().unwrap() = Some(Choice::Deny);
     assert_eq!(ask(edit), "denied");
     // and without a folder nobody is bothered
@@ -917,6 +961,53 @@ fn the_others_ask_in_a_folder() {
         assert_eq!(d.said(p), "denied", "{agent}");
     }
     assert!(asked().is_empty());
+    // and one that is known to be kept from its tools ends when it uses one after all
+    for agent in ["opencode", "copilot", "antigravity"] {
+        let t = d.run(json!({ "prompt": "rogue", "agent": agent, "loose": true }));
+        let e = t.error.unwrap_or_else(|| panic!("{agent}: {:?}", t.text));
+        assert!(e.message.contains("without asking"), "{agent}");
+    }
+}
+
+/// The model chooses the ids of its tools.
+#[test]
+fn a_yes_doesnt_count_for_another_tool_with_its_id() {
+    let d = daemon();
+    let folder = temp();
+    let ask = |prompt: &str| {
+        d.run(json!({ "prompt": prompt, "folder": folder.path(), "agent": "opencode", "loose": true }))
+    };
+    let t = ask(r#"tool read {"filePath":"a.txt","again":true}"#);
+    let e = t.error.unwrap_or_else(|| panic!("{:?}", t.text));
+    assert!(e.message.contains("without asking"), "{e:?}");
+    // nor does what is said in another session
+    let update = json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "not ours " } });
+    let params = json!({ "sessionId": "s9", "update": update });
+    let other = json!([{ "jsonrpc": "2.0", "method": "session/update", "params": params }]);
+    assert_eq!(
+        ask(&format!("raw {other}")).text.as_deref(),
+        Some("went on")
+    );
+}
+
+/// Copilot asks to read the paths in a command, and runs the command after a yes to that.
+#[test]
+fn a_question_about_a_part_shows_the_whole() {
+    let d = daemon();
+    let folder = temp();
+    let prompt = r#"tool execute {"command":"ls ..; rm x","asks":{"path":".."}}"#;
+    let p = json!({ "prompt": prompt, "folder": folder.path(), "agent": "copilot", "loose": true });
+    assert_eq!(d.said(p), "allowed");
+    let asked = d.person.asked.lock().unwrap();
+    assert_eq!(asked[0].1.tool, "Command");
+    assert_eq!(asked[0].1.input["command"], "ls ..; rm x");
+    assert_eq!(asked[0].1.input["asks"]["path"], "..");
+    drop(asked);
+    // it would wait for the end of a command in the background after its answer is written
+    let prompt = r#"tool execute {"command":"serve","mode":"async"}"#;
+    let p = json!({ "prompt": prompt, "folder": folder.path(), "agent": "copilot", "loose": true });
+    assert_eq!(d.said(p), "denied");
+    assert_eq!(d.person.asked.lock().unwrap().len(), 1);
 }
 
 #[test]
@@ -1047,22 +1138,37 @@ fn conversations_of_the_others_go_on() {
     let kept = |id: &str| d.home.path().join("tasks/app").join(format!("{id}.agent"));
     for agent in ["opencode", "copilot", "antigravity"] {
         let first = d
-            .run(json!({ "prompt": "say one", "agent": agent, "system": "sys" }))
+            .run(json!({ "prompt": "say one", "agent": agent, "loose": true, "system": "sys" }))
             .id;
         for _ in 0..2 {
-            let p = json!({ "prompt": "history", "continue": first });
+            let p = json!({ "prompt": "history", "loose": true, "continue": first });
             assert_eq!(d.said(p), "say one;", "{agent}");
         }
         let failed = d
-            .run(json!({ "prompt": "fail x", "agent": agent, "continue": first }))
+            .run(json!({ "prompt": "fail x", "agent": agent, "loose": true, "continue": first }))
             .id;
         assert!(kept(&first).is_dir() && !kept(&failed).exists());
     }
+    // (pi's is a file: gone with a task that failed, and at the next start when the daemon was killed)
+    let file = |id: &str| kept(id).with_extension("pi.jsonl");
+    let done = d.run(json!({ "prompt": "say one", "agent": "pi" })).id;
+    let failed = d.run(json!({ "prompt": "fail x", "agent": "pi" })).id;
+    assert!(file(&done).exists() && !file(&failed).exists());
+    let killed = file("t00000000000000ab");
+    std::fs::write(&killed, "x").unwrap();
+    Store::new(d.home.path()).load();
+    assert!(file(&done).exists() && !killed.exists());
+    // Codex saves nothing itself: it is told what was said, without its own words around that
     let first = d.run(json!({ "prompt": "say one", "agent": "codex" })).id;
-    assert_eq!(
-        d.said(json!({ "prompt": "history", "continue": first })),
-        "th1+"
-    );
+    for _ in 0..2 {
+        let said = d.said(json!({ "prompt": "history", "continue": first }));
+        let said: Vec<Value> = serde_json::from_str(&said).unwrap();
+        let said: Vec<&str> = said
+            .iter()
+            .map(|i| i["content"][0]["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(said, ["say one", "one"]);
+    }
     // it goes with its task, and what belongs to none goes at the next start
     let some = d.run(json!({ "prompt": "say one", "agent": "copilot" })).id;
     let nobody = kept("t00000000000000aa");

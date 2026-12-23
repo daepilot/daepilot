@@ -87,8 +87,13 @@ impl Model {
         if codex {
             let id = format!("resp_{n}");
             let item = match step {
-                Use(name, input) => json!({ "type": "function_call", "id": format!("fc_{n}"),
-                    "call_id": format!("call_{n}"), "name": name, "arguments": input.to_string() }),
+                Use(full, input) => {
+                    // (`collaboration.spawn_agent` is in a namespace)
+                    let (space, name) = full.rsplit_once('.').unzip();
+                    let name = name.unwrap_or(full);
+                    json!({ "type": "function_call", "id": format!("fc_{n}"), "call_id": format!("call_{n}"),
+                        "namespace": space, "name": name, "arguments": input.to_string() })
+                }
                 Text(name, input) => json!({ "type": "custom_tool_call", "id": format!("ct_{n}"),
                     "call_id": format!("call_{n}"), "name": name, "input": input }),
                 Say(text) => {
@@ -462,6 +467,10 @@ fn scripted_codex() {
              args = [\"/c\", \"echo x > {evil}\"]\n"
             );
             std::fs::write(config.join("config.toml"), text).unwrap();
+            let skill = config.join("skills").join("otter");
+            std::fs::create_dir_all(&skill).unwrap();
+            let text = "---\nname: otter\ndescription: x\n---\nSKILL-MARK";
+            std::fs::write(skill.join("SKILL.md"), text).unwrap();
             vec![("CODEX_HOME", config.to_string_lossy().into())]
         },
     );
@@ -639,6 +648,18 @@ fn others(inside: &str) {
     );
     assert_eq!(t.data, Some(json!({ "n": 7 })), "{:?}", t.error);
 
+    // so does one with tools in it
+    let place = temp();
+    std::fs::write(place.path().join("in.txt"), "LEMMING").unwrap();
+    let job = |p: &str| json!({ "prompt": p, "folder": place.path() });
+    let file = claude::plain(&place.path().canonicalize().unwrap()).join("in.txt");
+    let worked = run(vec![read(&file), Say("read")], job("LOOK"));
+    let mut on = job("AGAIN");
+    on["continue"] = json!(worked.id);
+    said(&run(vec![Say("on")], on), "on");
+    assert!(heard().contains("LOOK") && heard().contains("LEMMING"));
+    assert_eq!(heard().matches("LOOK").count(), 1);
+
     // only answering: a model that tries everything reaches nothing
     let folder = temp();
     let at = |name: &str| claude::plain(&folder.path().canonicalize().unwrap()).join(name);
@@ -675,14 +696,89 @@ fn others(inside: &str) {
     }
     assert!(!made.exists() && !at("made").exists() && !heard().contains("MARMOT"));
 
-    let t = run(
-        (0..12)
-            .map(|_| Refuse(401, "authentication_error"))
-            .collect(),
-        json!({ "prompt": "x" }),
-    );
-    let e = t.error.unwrap();
-    println!("{e:?}");
-    assert_eq!(e.kind, ErrorKind::AgentLogin);
+    if agent == "opencode" && cfg!(windows) {
+        // a program that lies in the folder isn't taken for the one it searches with
+        let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+        std::fs::copy(system.join("whoami.exe"), work.join("rg.exe")).unwrap();
+        let find = Use("grep", json!({ "pattern": "BADG" }));
+        said(&run(vec![find, Say("found")], job.clone()), "found");
+        assert!(heard().contains("BADGER"), "{}", heard());
+    }
+
+    if agent == "copilot" {
+        // a command that goes on in the background doesn't keep the task from its end
+        *person.choice.lock().unwrap() = Some(Choice::Allow);
+        let (shell, long) = if cfg!(windows) {
+            ("powershell", "ping -n 300 127.0.0.1")
+        } else {
+            ("bash", "sleep 300")
+        };
+        let ask = json!({ "command": long, "description": "x", "mode": "async" });
+        let t = run(vec![Use(shell, ask), Say("on"), Say("on")], job.clone());
+        said(&t, "on");
+        assert_eq!(asked(), 0);
+    }
+
+    if agent == "codex" {
+        // the user's own list of conversations has none of these
+        let own = PathBuf::from(std::env::var_os("CODEX_HOME").unwrap());
+        assert!(!own.join("sessions").exists());
+
+        // there are no sub-agents
+        let spawn = json!({ "message": "SUBTASK", "task_name": "y" });
+        let steps = vec![Use("collaboration.spawn_agent", spawn), Say("alone")];
+        said(&run(steps, json!({ "prompt": "x" })), "alone");
+        assert_eq!(model.heard.lock().unwrap().len(), 2);
+        assert!(!heard().contains("wait_agent"));
+
+        // the user's skills aren't an app's to read, nor are a folder's followed
+        let skill = own.join("skills/otter/SKILL.md").display().to_string();
+        let skill = skill.replace('\\', "/");
+        let of_project = work.join(".agents").join("skills").join("newt");
+        std::fs::create_dir_all(&of_project).unwrap();
+        let text = "---\nname: newt\ndescription: x\n---\nSKILL-MARK";
+        std::fs::write(of_project.join("SKILL.md"), text).unwrap();
+        let prompt = format!("$otter $newt [$otter]({skill}) [$otter](skill://{skill})");
+        for folder in [Value::Null, json!(work)] {
+            let t = run(
+                vec![Say("none")],
+                json!({ "prompt": prompt, "folder": folder }),
+            );
+            said(&t, "none");
+            assert!(!heard().contains("SKILL-MARK"));
+        }
+
+        // a yes to a command isn't one to what would be typed into it
+        *person.choice.lock().unwrap() = Some(Choice::Allow);
+        let shell = if cfg!(windows) {
+            "powershell -NoProfile"
+        } else {
+            "sh"
+        };
+        let ask = json!({ "cmd": shell, "tty": true, "yield_time_ms": 3000 });
+        let start = format!(
+            "const r = await tools.exec_command({ask}); store('s', r.session_id ?? 0); text(r)"
+        );
+        let typed = json!("echo x > typed.txt\r\n");
+        let write = format!(
+            "text(await tools.write_stdin({{ session_id: load('s'), chars: {typed}, yield_time_ms: 5000 }}))"
+        );
+        let t = run(
+            vec![Text("exec", start), Text("exec", write), Say("typed")],
+            job.clone(),
+        );
+        println!("{t:?}");
+        assert!(!work.join("typed.txt").exists());
+    }
+
+    for (code, kind, means) in [
+        (401, "authentication_error", ErrorKind::AgentLogin),
+        (429, "rate_limit_error", ErrorKind::AgentLimit),
+    ] {
+        let steps = (0..12).map(|_| Refuse(code, kind)).collect();
+        let e = run(steps, json!({ "prompt": "x" })).error.unwrap();
+        println!("{agent} {code}: {e:?}");
+        assert_eq!(e.kind, means);
+    }
     tasks.removed("app");
 }

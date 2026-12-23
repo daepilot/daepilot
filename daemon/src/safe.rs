@@ -48,7 +48,7 @@ pub fn now_ms() -> u64 {
 pub fn visible(s: &str) -> String {
     s.chars().fold(String::new(), |mut out, c| {
         let hidden = c.is_control()
-            || matches!(c, '\u{ad}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{feff}' | '\u{ffa0}' | '\u{e0000}'..='\u{e0fff}');
+            || matches!(c, '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0d}' | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}' | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}');
         if hidden { out.extend(c.escape_unicode()) } else { out.push(c) }
         out
     })
@@ -515,6 +515,12 @@ mod tests {
             visible("rm\u{202e}\n x\u{200b}é한"),
             "rm\\u{202e}\\u{a} x\\u{200b}é한"
         );
+        for c in "\u{34f}\u{17b4}\u{180b}\u{180f}\u{2800}\u{fe00}\u{fff9}\u{1bca0}\u{1d173}".chars()
+        {
+            assert_ne!(visible(&c.to_string()), c.to_string(), "{c:?}");
+        }
+        // (what makes a heart red says nothing)
+        assert_eq!(visible("❤\u{fe0f}"), "❤\u{fe0f}");
     }
 
     #[test]

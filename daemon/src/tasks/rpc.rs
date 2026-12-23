@@ -16,6 +16,10 @@ pub trait Peer {
     fn told(&mut self, rpc: &Rpc, method: &str, params: &Value) -> Result<(), Failure>;
     /// It waits for an answer to `id`: `Rpc::answer`, `Rpc::put` or `Rpc::unknown`.
     fn asked(&mut self, rpc: &Rpc, id: Value, method: &str, params: &Value) -> Result<(), Failure>;
+    /// It has said nothing for a moment.
+    fn quiet(&mut self, _rpc: &Rpc) -> Result<(), Failure> {
+        Ok(())
+    }
 }
 
 /// What came of one look: an answer to a request of ours.
@@ -137,6 +141,7 @@ impl Rpc {
                     silence.heard();
                 }
                 silence.check()?;
+                peer.quiet(self)?;
                 return Ok(None);
             }
             Next::End => return Err(failure(&self.child.complaint())),
@@ -201,6 +206,11 @@ impl Rpc {
 
     pub fn agreed(&self, item: &str) -> bool {
         self.asks.agreed.lock().unwrap().contains(item)
+    }
+
+    /// The next thing with this id is another one.
+    pub fn forget(&self, item: &str) {
+        self.asks.agreed.lock().unwrap().remove(item);
     }
 
     pub fn noes(&self) -> usize {

@@ -9,7 +9,8 @@
 //! - Copilot 1.0.122: `--available-tools=none` leaves none. In a folder it reads AGENTS.md in spite of
 //!   `--no-custom-instructions`, runs the commands in `.github/hooks`, and doesn't ask for `echo` or `Get-ChildItem`
 //! - Antigravity 1.5.28 (with its real model): its `deny` settings don't hold, a hook of ours before every tool does
-//!   (tried with names; that `.*` fits the ones it may get later is what its documentation says)
+//!   (tried with names; that `.*` fits the ones it may get later is what its documentation says). But since 1.5.25 a
+//!   hook that fails or takes too long lets the tool through, and what it did is known only afterwards: not strict
 //!
 //! Droid 1.28.0 isn't logged in here and the others aren't installed. What they do is known only from their
 //! documentation and from Maestro, which drives them, so nothing is promised for them.
@@ -20,16 +21,18 @@ use super::rpc::{Peer, Question, Rpc, words};
 use super::{claude, find, store};
 use daepilot_protocol::{ErrorKind, Failure};
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How long it may take to start, and to make or load a conversation.
 const SETUP: Duration = Duration::from_secs(120);
 /// What some leave in the folder that is a task's own, and make again: megabytes each time.
 const WASTE: [&str; 2] = ["tmp", "antigravity-cli/builtin"];
+/// How long it may try again by itself after its provider said that the limit is reached.
+const STUCK: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
 /// How often it is told to go on after it stopped at something that wasn't allowed.
 const NUDGES: usize = 5;
 
@@ -72,6 +75,8 @@ pub struct Setup {
     told: bool,
     /// it was started with the model
     model: bool,
+    /// it is started in an empty folder, and only told the one to work in
+    apart: bool,
 }
 
 /// All kinds of tools that do something.
@@ -171,10 +176,13 @@ pub fn agents() -> Vec<Acp> {
                 "AppData/Local/Microsoft/WinGet/Links",
             ],
             oldest: "1.5.28",
-            answers: Held::Strict,
+            answers: Held::Loose(
+                "It has all its tools, and only a hook keeps it from them. If that hook fails, it can read a file or run a command before it is ended.",
+                "도구를 모두 가지고 있고 훅 하나로만 막아 둬요. 훅이 실패하면, 종료되기 전에 파일을 읽거나 명령을 실행할 수 있어요.",
+            ),
             folder: Held::Loose(
-                "It follows the instructions, hooks and plugins that are in the folder (AGENTS.md, GEMINI.md, .agents) without asking.",
-                "폴더에 있는 지침, 훅, 플러그인(AGENTS.md, GEMINI.md, .agents)을 묻지 않고 따르고 실행해요.",
+                "It follows the instructions, hooks and plugins that are in the folder (AGENTS.md, GEMINI.md, .agents) without asking. Only a hook makes it ask: if that fails, it can read a file or run a command before it is ended.",
+                "폴더에 있는 지침, 훅, 플러그인(AGENTS.md, GEMINI.md, .agents)을 묻지 않고 따르고 실행해요. 묻게 하는 것도 훅 하나라서, 훅이 실패하면 종료되기 전에 파일을 읽거나 명령을 실행할 수 있어요.",
             ),
             login: Login {
                 files: &[],
@@ -323,7 +331,9 @@ fn opencode(job: &Job) -> io::Result<Setup> {
             ("OPENCODE_DISABLE_AUTOUPDATE", on()),
         ],
         told: true,
-        ..plain("acp --pure")
+        // (it starts `rg`, and Windows looks for that where the process is, before it looks anywhere else)
+        apart: true,
+        ..plain("acp --pure --print-logs --log-level ERROR")
     })
 }
 
@@ -449,7 +459,8 @@ impl Agent for Acp {
         let setup = (self.set_up)(job).map_err(failed)?;
         let env: Vec<_> = setup.env.iter().map(|(k, v)| (*k, v.as_str())).collect();
         let folder = job.folder.as_ref().unwrap_or(&job.empty);
-        let child = Child::start(command, &setup.args, folder, &env).map_err(failed)?;
+        let start = if setup.apart { &job.empty } else { folder };
+        let child = Child::start(command, &setup.args, start, &env).map_err(failed)?;
         run.holds(&child.tree);
         let mut talk = Talk {
             agent: self,
@@ -460,14 +471,17 @@ impl Agent for Acp {
                 job,
                 run: run.clone(),
                 live: false,
+                session: String::new(),
                 tools: HashMap::new(),
+                ended: HashSet::new(),
                 text: String::new(),
                 message: Value::Null,
                 anew: true,
+                stuck: None,
+                refusal: String::new(),
                 noes: 0,
                 trouble: None,
             },
-            session: String::new(),
         };
         talk.open(folder, &setup, || self.version(command))?;
         let mut first = job.prompt.clone();
@@ -489,7 +503,7 @@ impl Agent for Acp {
         Ok(Answer {
             text,
             data,
-            session: talk.session,
+            session: talk.heard.session,
         })
     }
 }
@@ -499,7 +513,6 @@ struct Talk<'a> {
     job: &'a Job,
     rpc: Rpc,
     heard: Heard<'a>,
-    session: String,
 }
 
 impl Talk<'_> {
@@ -560,12 +573,12 @@ impl Talk<'_> {
                 return Err(self.fail("can't go on with an earlier conversation"));
             }
             params["sessionId"] = json!(earlier);
-            self.session = earlier.clone();
+            self.heard.session = earlier.clone();
             self.call("session/load", params)?
         } else {
             let s = self.call("session/new", params)?;
             let id = s["sessionId"].as_str().filter(|id| !id.is_empty());
-            self.session = id.ok_or_else(|| self.fail("made no session"))?.into();
+            self.heard.session = id.ok_or_else(|| self.fail("made no session"))?.into();
             s
         };
         restrained(self.agent, &session["configOptions"])?;
@@ -601,7 +614,7 @@ impl Talk<'_> {
     }
 
     fn set(&mut self, offer: &Offer, method: &str, key: &str, id: &str) -> Result<(), Failure> {
-        let session = &self.session;
+        let session = &self.heard.session;
         match &offer.option {
             Some(option) => {
                 let params = json!({ "sessionId": session, "configId": option, "value": id });
@@ -620,7 +633,7 @@ impl Talk<'_> {
             self.heard.anew = true;
             self.heard.noes = self.rpc.noes();
             let content = json!([{ "type": "text", "text": prompt }]);
-            let params = json!({ "sessionId": self.session, "prompt": content });
+            let params = json!({ "sessionId": self.heard.session, "prompt": content });
             let answer = self
                 .rpc
                 .call(&mut self.heard, "session/prompt", params, None)?
@@ -733,13 +746,20 @@ struct Heard<'a> {
     run: Arc<Run>,
     /// a message of ours is being answered. Before, it only repeats an earlier conversation
     live: bool,
+    session: String,
     /// what is known of each tool it uses, by its id
     tools: HashMap<String, Map<String, Value>>,
+    /// those that have ended. The model chooses the ids: one that comes again is another tool
+    ended: HashSet<String>,
     text: String,
     /// the message `text` is of
     message: Value,
     /// the next text begins the answer anew
     anew: bool,
+    /// since when it only tries again, and why
+    stuck: Option<(Instant, Failure)>,
+    /// the last refusal in its log that was looked at
+    refusal: String,
     /// how many questions had got a no when it last wrote something
     noes: usize,
     /// an error it sent as a notice
@@ -750,6 +770,20 @@ impl Heard<'_> {
     fn end(&self, words: String) -> Result<(), Failure> {
         let words = format!("{} {words} and was ended", self.agent.name);
         Err(Failure::new(ErrorKind::AgentFailed, words))
+    }
+
+    /// Whether this is about another session than ours.
+    fn elsewhere(&self, params: &Value) -> bool {
+        let session = params["sessionId"].as_str();
+        session.is_some_and(|s| s != self.session)
+    }
+
+    /// A tool with this id comes: what is known of one that has ended isn't about it.
+    fn begins(&mut self, rpc: &Rpc, id: &str) {
+        if self.ended.remove(id) {
+            self.tools.remove(id);
+            rpc.forget(id);
+        }
     }
 
     fn wrote(&mut self, rpc: &Rpc, u: &Value) {
@@ -779,15 +813,7 @@ impl Heard<'_> {
     fn tool(&mut self, new: &Value) -> Value {
         let id = new["toolCallId"].as_str().unwrap_or("").to_string();
         let known = self.tools.entry(id).or_default();
-        for key in ["name", "title", "kind", "rawInput", "locations"] {
-            let v = &new[key];
-            let empty = v.is_null()
-                || v.as_array().is_some_and(Vec::is_empty)
-                || v.as_object().is_some_and(Map::is_empty);
-            if !empty {
-                known.insert(key.into(), v.clone());
-            }
-        }
+        add(known, new);
         Value::Object(known.clone())
     }
 
@@ -796,17 +822,42 @@ impl Heard<'_> {
         let tool = self.tool(u);
         let held = self.agent.held(self.job.folder.is_some());
         let kind = tool["kind"].as_str().unwrap_or("other");
-        if rpc.agreed(u["toolCallId"].as_str().unwrap_or(""))
-            || (held != Held::Strict
-                && (self.job.folder.is_none() || !self.agent.asks.contains(&kind)))
-        {
+        // it was kept from it, or asks before it
+        let asks = self.agent.asks;
+        let known = asks.contains(&kind) || self.job.folder.is_none() && !asks.is_empty();
+        if rpc.agreed(u["toolCallId"].as_str().unwrap_or("")) || held != Held::Strict && !known {
             return Ok(());
         }
         self.end(format!("used a tool ({}) without asking", tool_name(&tool)))
     }
 }
 
+/// The last time OpenCode's log says that its provider refused: the line, and why.
+fn refusal(log: &str) -> Option<(&str, Failure)> {
+    let mut lines = log.lines().rev();
+    let line = lines.find(|l| l.contains("message=\"stream error\""))?;
+    let why = line.split_once("error.error=")?.1;
+    Some((line, failure(why.trim_matches('"'))))
+}
+
 impl Peer for Heard<'_> {
+    /// With a used-up limit OpenCode tries again for as long as it takes, and only its log tells.
+    fn quiet(&mut self, rpc: &Rpc) -> Result<(), Failure> {
+        let log = rpc.child.tail();
+        let Some((line, why)) = refusal(&log).filter(|(_, f)| f.kind == ErrorKind::AgentLimit)
+        else {
+            return Ok(());
+        };
+        if line != self.refusal {
+            self.refusal = line.into();
+            self.stuck.get_or_insert((Instant::now(), why));
+        }
+        match &self.stuck {
+            Some((since, why)) if since.elapsed() > STUCK => Err(why.clone()),
+            _ => Ok(()),
+        }
+    }
+
     fn told(&mut self, rpc: &Rpc, method: &str, params: &Value) -> Result<(), Failure> {
         if method == "$/cancel_request" {
             rpc.withdraw(&params["requestId"]);
@@ -815,6 +866,10 @@ impl Peer for Heard<'_> {
             return Ok(());
         }
         let u = &params["update"];
+        let kind = u["sessionUpdate"].as_str().unwrap_or("");
+        if kind.starts_with("agent_") || kind.starts_with("tool_") {
+            self.stuck = None;
+        }
         match u["sessionUpdate"].as_str().unwrap_or("") {
             "config_option_update" => restrained(self.agent, &u["configOptions"]),
             "current_mode_update" => {
@@ -825,14 +880,24 @@ impl Peer for Heard<'_> {
                 Ok(())
             }
             _ if !self.live => Ok(()),
+            // (a tool is one, whatever session it is in)
+            "agent_message_chunk" if self.elsewhere(params) => Ok(()),
             "agent_message_chunk" => {
                 self.wrote(rpc, u);
                 Ok(())
             }
-            "tool_call" | "tool_call_update" => {
+            kind @ ("tool_call" | "tool_call_update") => {
                 self.anew = true;
+                let id = u["toolCallId"].as_str().unwrap_or("");
+                if kind == "tool_call" {
+                    self.begins(rpc, id);
+                }
                 self.tool(u);
-                if u["status"] == "completed" {
+                let status = u["status"].as_str().unwrap_or("");
+                if ["completed", "failed"].contains(&status) {
+                    self.ended.insert(id.into());
+                }
+                if status == "completed" {
                     return self.used(rpc, u);
                 }
                 Ok(())
@@ -846,7 +911,16 @@ impl Peer for Heard<'_> {
             rpc.unknown(id);
             return Ok(());
         }
-        let call = self.tool(&params["toolCall"]);
+        let ask = &params["toolCall"];
+        let item = ask["toolCallId"].as_str().unwrap_or("");
+        self.begins(rpc, item);
+        let first = self.tools.get(item).cloned().unwrap_or_default();
+        let mut call = first.clone();
+        add(&mut call, ask);
+        // a yes to one part of a tool is one to the tool: Copilot asks to read a path that is in a command, and then runs
+        // the command
+        let part = first.get("kind").is_some_and(|k| *k != call["kind"]);
+        let (first, call) = (Value::Object(first), Value::Object(call));
         let options = params["options"].as_array();
         let option = |kind: &str| {
             let o = options.into_iter().flatten().find(|o| o["kind"] == kind)?;
@@ -857,22 +931,42 @@ impl Peer for Heard<'_> {
         let no = option("reject_once")
             .or_else(|| option("reject_always"))
             .unwrap_or_else(|| json!({ "outcome": { "outcome": "cancelled" } }));
-        let folder = self.job.folder.as_ref().filter(|_| yes.is_some());
+        // Copilot doesn't end while a command of its goes on in the background, and has no tool here to look at one
+        let behind =
+            |c: &Value| c["rawInput"]["mode"] == "async" || c["rawInput"]["detach"] == true;
+        let ends = self.agent.id != "copilot" || !behind(&first) && !behind(&call);
+        let ours = yes.is_some() && ends && !self.elsewhere(params);
+        let folder = self.job.folder.as_ref().filter(|_| ours);
         let q = Question {
             id,
-            item: params["toolCall"]["toolCallId"]
-                .as_str()
-                .unwrap_or("")
-                .into(),
+            item: item.into(),
             yes: yes.unwrap_or_default(),
             no,
         };
         match folder {
             None => rpc.answer(q, false),
+            Some(_) if part => {
+                let mut all = given(&first);
+                all["asks"] = given(ask);
+                rpc.put(q, tool_name(&first), all);
+            }
             Some(f) if self.agent.reads && reads_inside(&call, f) => rpc.answer(q, true),
             Some(_) => rpc.put(q, tool_name(&call), given(&call)),
         }
         Ok(())
+    }
+}
+
+/// Adds what is new of a tool to what is known.
+fn add(known: &mut Map<String, Value>, new: &Value) {
+    for key in ["name", "title", "kind", "rawInput", "locations"] {
+        let v = &new[key];
+        let empty = v.is_null()
+            || v.as_array().is_some_and(Vec::is_empty)
+            || v.as_object().is_some_and(Map::is_empty);
+        if !empty {
+            known.insert(key.into(), v.clone());
+        }
     }
 }
 
