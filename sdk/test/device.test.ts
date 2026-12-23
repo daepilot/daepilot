@@ -246,9 +246,9 @@ test("a dead first address holds nothing up", async () => {
   const urls = [`ws://127.0.0.1:${await listening(silent)}/v1/sealed`, "ws://127.0.0.1:1/v1/sealed", daemon.sealedUrl];
   const pairing = await paired(urls);
   assert.deepEqual(pairing.urls, urls);
-  // Still no answer from the first, and it was let go.
-  assert.equal(hung.length, 1);
-  if (!hung[0]!.destroyed) await once(hung[0]!, "close");
+  // Still no answer from the first, and it was let go. Node 22 dials it twice.
+  assert.ok(hung.length);
+  await waitFor(() => hung.every((socket) => socket.destroyed));
   await connected(pairing).tasks();
 });
 
@@ -270,6 +270,74 @@ test("the network changes: it goes on at another address", async () => {
   home.open = true;
   away.cut();
   assert.equal((await device.tasks()).length, 1);
+});
+
+test("other addresses: told to the app, and used for the next connection", async () => {
+  const [old, next, last] = [await road(), await road(), await road()];
+  const pairing = await paired([old.url]);
+  daemon.urls = [next.url, old.url];
+  const device = connected(pairing);
+  const stored: Pairing[] = [];
+  device.onPairing((changed) => stored.push(changed));
+  await device.tasks();
+  assert.deepEqual(stored, [{ ...pairing, urls: [next.url, old.url] }]);
+  old.cut();
+  await waitFor(() => hellos() === 2);
+  await device.tasks();
+  // The same again is no news.
+  assert.equal(stored.length, 1);
+
+  daemon.move([last.url, next.url]);
+  await waitFor(() => stored.length === 2);
+  next.cut();
+  await waitFor(() => hellos() === 3);
+  await device.tasks();
+  assert.deepEqual(device.pairing, { ...pairing, urls: [last.url, next.url] });
+  assert.deepEqual(stored.at(-1), device.pairing);
+
+  // What was stored is enough for an app that starts anew: the first address is gone for good.
+  await device.close();
+  await connected(JSON.parse(JSON.stringify(stored.at(-1)))).tasks();
+});
+
+test("news that changes nothing, and never the key", async () => {
+  const pairing = await paired();
+  const device = connected(pairing);
+  let changes = 0;
+  device.onPairing(() => changes++);
+  await device.tasks();
+  for (const urls of [undefined, null, [], "ws://a", [1], ["https://a"], [daemon.url, ""], [daemon.sealedUrl]]) daemon.move(urls);
+  daemon.event("ide", "remote.changed", { key: "x", device: "x", token: "x", urls: [daemon.sealedUrl] });
+  daemon.event("ide", "remote.changed", undefined as any);
+  await device.tasks();
+  assert.equal(changes, 0);
+  daemon.event("ide", "remote.changed", { key: "x", device: "x", token: "x", urls: ["ws://127.0.0.1:1/v1", daemon.sealedUrl] });
+  await device.tasks();
+  assert.equal(changes, 1);
+  assert.deepEqual(device.pairing, { ...pairing, urls: ["ws://127.0.0.1:1/v1", daemon.sealedUrl] });
+});
+
+test("the address in use is kept when the daemon doesn't know it", async () => {
+  const forwarded = await road();
+  daemon.urls = [`${daemon.url}`];
+  const device = connected(await paired([forwarded.url]));
+  await device.tasks();
+  assert.deepEqual(device.pairing.urls, [daemon.url, forwarded.url]);
+  forwarded.cut();
+  await waitFor(() => hellos() === 2);
+  await device.tasks();
+  // Now the plain address is in use, as the sealed one it stands for.
+  assert.deepEqual(device.pairing.urls, [daemon.url]);
+});
+
+test("an app that closed isn't told to store anything", async () => {
+  const device = connected(await paired());
+  await device.tasks();
+  let told = false;
+  device.onPairing(() => (told = true));
+  daemon.move(["ws://127.0.0.1:1/v1"]);
+  await device.close();
+  assert.ok(!told);
 });
 
 test("messages of any size up to 16 MB, both ways", async () => {

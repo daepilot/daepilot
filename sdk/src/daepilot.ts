@@ -26,10 +26,11 @@ import {
 const HELLO_MS = 10_000;
 const APPROVAL_WAIT_MS = 60_000;
 
-/** @internal */
-export function sayHello(socket: Socket, who: object): Promise<Hello> {
+/** @internal `heard` gets the answer before any event that follows it. */
+export function sayHello(socket: Socket, who: object, heard = (_: Hello) => {}): Promise<Hello> {
   const client = { name: "@daepilot/sdk", version: VERSION };
-  return soon(socket.request<Hello>("hello", { protocol: PROTOCOL, ...who, client }));
+  const take = (hello: Hello) => (heard(hello), hello);
+  return soon(socket.request("hello", { protocol: PROTOCOL, ...who, client }, take));
 }
 
 /** @internal For what is asked before the connection is in use: nothing else notices a silent daemon then. */

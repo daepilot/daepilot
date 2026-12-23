@@ -86,6 +86,8 @@ export class FakeDaemon {
   paths: string[] = [];
   /** Where the next start listens. 0: anywhere. */
   port = 0;
+  /** Where it tells devices it is. An older daemon doesn't. */
+  urls: string[] | undefined;
   /** The relay hangs up on a device with this code. */
   relayCloses: number | undefined;
   #codes = new Map<string, { app: string; grants: Grant[] }>();
@@ -235,6 +237,12 @@ export class FakeDaemon {
       this.#requests.set(id, done);
       this.#send(conn, { id, method, params });
     });
+  }
+
+  /** Its addresses are others now. */
+  move(urls: unknown): void {
+    this.urls = urls as string[];
+    for (const conn of this.#conns) if (conn.device) this.#send(conn, { method: "remote.changed", params: { urls } });
   }
 
   changeTask(id: string, change: Partial<TaskInfo>): void {
@@ -476,7 +484,7 @@ export class FakeDaemon {
       conn.app = app;
       conn.grants = known.grants;
     }
-    return { protocol: 1, version: VERSION, app: conn.app!, grants: conn.grants };
+    return { protocol: 1, version: VERSION, app: conn.app!, grants: conn.grants, ...(device && { urls: this.urls }) };
   }
 
   #task(app: string, id: string) {
