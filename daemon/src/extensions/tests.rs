@@ -283,6 +283,20 @@ fn installed_started_called_and_stopped() {
     );
 }
 
+/// Its folder may hold what the app was given: a key, a name.
+#[cfg(windows)]
+#[test]
+fn others_cannot_read_it_in_a_home_open_to_them() {
+    use crate::safe::fakes::{is_open_to_all, open_to_all};
+    let s = Scene::new(FAST);
+    open_to_all(&s.w.home);
+    s.install(&app("a"), &s.folder(json!({}))).unwrap();
+    for file in ["", "phone", "phone/port", "phone.json"] {
+        let file = s.w.home.join("extensions").join(file);
+        assert!(!is_open_to_all(&file), "{file:?}");
+    }
+}
+
 #[test]
 fn nothing_is_installed_without_a_yes() {
     let s = Scene::new(FAST);

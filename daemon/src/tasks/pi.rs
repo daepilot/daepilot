@@ -3,7 +3,8 @@
 
 use super::agent::{Agent, Answer, Held, Job, Run, Silence, TICK, converse, failure};
 use super::child::{Child, Next};
-use super::{find, store};
+use super::find;
+use crate::safe;
 use daepilot_protocol::{ErrorKind, Failure};
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -58,7 +59,7 @@ impl Agent for Pi {
             std::fs::copy(earlier, &session).map_err(failed)?;
         }
         // a file of our own: pi would take a system prompt that is a path for the file it names
-        store::write(&system, job.answering().as_bytes()).map_err(failed)?;
+        safe::write_bytes(&system, job.answering().as_bytes()).map_err(failed)?;
         let fixed = "--mode rpc --no-tools --no-extensions --no-skills --no-prompt-templates --no-context-files \
                      --no-themes --append-system-prompt";
         let mut args: Vec<String> = fixed.split_whitespace().map(String::from).collect();

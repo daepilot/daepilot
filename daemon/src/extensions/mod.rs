@@ -253,7 +253,7 @@ impl Extensions {
 
     /// Copies the folder, and goes on with the copy.
     fn copied(&self, who: &Caller, from: &Path) -> Result<Value, Failure> {
-        std::fs::create_dir_all(&self.dir).map_err(Failure::internal)?;
+        safe::create_dir(&self.dir).map_err(Failure::internal)?;
         let new = self.dir.join(format!(".new-{}", safe::id()));
         let done = folder::copy(from, &new, LIMIT).and_then(|()| self.agreed(who, from, &new));
         let _ = std::fs::remove_dir_all(&new);

@@ -424,6 +424,22 @@ pub mod fakes {
         }
     }
 
+    /// Lets everybody read a folder and what is made in it, as one of the user's may.
+    #[cfg(windows)]
+    pub fn open_to_all(dir: &std::path::Path) {
+        let icacls = std::process::Command::new("icacls")
+            .arg(dir)
+            .args(["/grant", "*S-1-1-0:(OI)(CI)R"])
+            .output();
+        assert!(icacls.unwrap().status.success());
+        assert!(is_open_to_all(dir));
+    }
+
+    #[cfg(windows)]
+    pub fn is_open_to_all(path: &std::path::Path) -> bool {
+        super::private::access(path).contains(";;;WD)")
+    }
+
     /// A temporary `DAEPILOT_HOME`, gone with the test.
     pub struct World {
         pub out: Arc<Out>,
@@ -556,13 +572,9 @@ mod tests {
         // a folder open to everybody, as one of the user's may be
         let open = w.home.join("open");
         std::fs::create_dir(&open).unwrap();
-        let icacls = std::process::Command::new("icacls")
-            .arg(&open)
-            .args(["/grant", "*S-1-1-0:(OI)(CI)R"])
-            .output();
-        assert!(icacls.unwrap().status.success());
+        fakes::open_to_all(&open);
         std::fs::write(open.join("plain"), "").unwrap();
-        assert!(private::access(&open.join("plain")).contains(";;;WD)"));
+        assert!(fakes::is_open_to_all(&open.join("plain")));
 
         let before = private::access(&open);
         create_dir(&open).unwrap();

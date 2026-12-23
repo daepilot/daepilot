@@ -13,8 +13,9 @@ use super::agent::{
     ASKED, Agent, Answer, Held, Job, Run, Silence, converse, failure as meaning_of,
 };
 use super::child::{self, Child};
+use super::find;
 use super::rpc::{Peer, Question, Rpc, words};
-use super::{find, store};
+use crate::safe;
 use daepilot_protocol::{ErrorKind, Failure};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
@@ -147,7 +148,7 @@ impl Agent for Codex {
         let (text, data) = converse(job, &first, run, |p| talk.turn(p).map(|t| (t, None)))?;
         talk.rpc.child.leave(Duration::from_secs(5));
         let items = json!(talk.heard.items).to_string();
-        store::write(&talk_file, items.as_bytes())
+        safe::write_bytes(&talk_file, items.as_bytes())
             .map_err(|e| failed(format!("the conversation isn't saved: {e}")))?;
         Ok(Answer {
             text,
@@ -255,7 +256,7 @@ impl Talk<'_> {
         let id = made["thread"]["id"].as_str().filter(|id| !id.is_empty());
         self.heard.thread = id.ok_or_else(|| failed("Codex made no thread"))?.into();
         if self.job.resume.is_some() {
-            let items: Option<Vec<Value>> = crate::safe::read(talk);
+            let items: Option<Vec<Value>> = safe::read(talk);
             let items = items.ok_or_else(|| failed("Codex's earlier conversation is gone"))?;
             let params = json!({ "threadId": self.heard.thread, "items": items });
             self.call("thread/inject_items", params)?;

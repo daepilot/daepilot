@@ -19,6 +19,7 @@ mod store;
 mod tests;
 
 use crate::module::{Approver, Caller, Ctx, Method, Module, Outbox};
+use crate::safe::now_ms as now;
 use agent::{Agent, Answer, Held, Job, Run};
 use daepilot_protocol::{AgentInfo, ErrorKind, Failure, Grant, Hold, Task, TaskRun, TaskState};
 use loose::Loose;
@@ -29,7 +30,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use store::{Record, Store, Talk};
 
 /// Tasks that run at a time, over all apps.
@@ -127,12 +128,6 @@ impl Entry {
         }
         t
     }
-}
-
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
 }
 
 fn not_found() -> Failure {
@@ -717,7 +712,8 @@ impl Module for Tasks {
                 .wait_timeout_while(st, Duration::from_secs(10), still),
         );
         if let Err(e) = self.store.delete_app(app) {
-            eprintln!("tasks: {app}: {e}");
+            self.store
+                .log(&format!("the tasks of {app} can't be removed: {e}"));
         }
     }
 

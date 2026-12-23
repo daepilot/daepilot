@@ -19,6 +19,7 @@ use super::agent::{Agent, Answer, Held, Job, Run, converse, failure};
 use super::child::Child;
 use super::rpc::{Peer, Question, Rpc, words};
 use super::{claude, find, store};
+use crate::safe;
 use daepilot_protocol::{ErrorKind, Failure};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
@@ -293,7 +294,7 @@ fn text(path: &Path) -> String {
 fn opencode(job: &Job) -> io::Result<Setup> {
     let own = job.own()?;
     let (config, system) = (own.join("config"), own.join("system.md"));
-    crate::safe::create_dir(&config)?;
+    safe::create_dir(&config)?;
     let mut rules = json!({ "*": "deny" });
     // a title costs a request of its own; formatters and language servers are programs of the project
     let mut settings = json!({
@@ -310,7 +311,7 @@ fn opencode(job: &Job) -> io::Result<Setup> {
     }
     if let Some(s) = job.instructions() {
         // (a file: a variable holds only so much)
-        store::write(&system, s.as_bytes())?;
+        safe::write_bytes(&system, s.as_bytes())?;
         settings["instructions"] = json!([system]);
     }
     settings["permission"] = rules;
@@ -353,11 +354,11 @@ fn copilot(job: &Job) -> io::Result<Setup> {
         s.args.push(format!("--model={m}"));
     }
     if let Some(system) = job.instructions() {
-        store::write(&own.join("copilot-instructions.md"), system.as_bytes())?;
+        safe::write_bytes(&own.join("copilot-instructions.md"), system.as_bytes())?;
     }
     // it reads in the temporary folder without asking
     let temp = own.join("tmp");
-    crate::safe::create_dir(&temp)?;
+    safe::create_dir(&temp)?;
     s.env = vec![
         ("COPILOT_HOME", text(&own)),
         ("COPILOT_AUTO_UPDATE", "false".into()),
@@ -394,9 +395,9 @@ fn antigravity(job: &Job) -> io::Result<Setup> {
         json!([hook(&format!("{asked}|{never}|.*"), "deny")])
     };
     let config = own.join("config");
-    crate::safe::create_dir(&config)?;
+    safe::create_dir(&config)?;
     let hooks = json!({ "daepilot": { "PreToolUse": hooks } });
-    store::write(&config.join("hooks.json"), hooks.to_string().as_bytes())?;
+    safe::write_bytes(&config.join("hooks.json"), hooks.to_string().as_bytes())?;
     let mut s = plain(
         "acp --include-default-customizations=false --sandbox --disable-telemetry --gemini-dir",
     );

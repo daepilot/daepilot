@@ -1,9 +1,10 @@
 //! Tasks on disk: `tasks/<app>/<id>.json`, the agent's own files of a task beside it.
 
 use super::pi::SESSION;
+use crate::safe;
+use crate::server::files;
 use daepilot_protocol::Task;
 use serde::{Deserialize, Serialize};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// A task and what a later one needs to go on with it.
@@ -36,9 +37,7 @@ pub fn is_id(id: &str) -> bool {
 }
 
 pub fn new_id() -> String {
-    let mut b = [0u8; 8];
-    getrandom::fill(&mut b).expect("the system has random numbers");
-    format!("t{:016x}", u64::from_le_bytes(b))
+    format!("t{}", safe::id())
 }
 
 /// An app's folder name: its id; for an extension (`ext:<name>`) and the command line (empty) one with a `+`, which no
@@ -84,18 +83,6 @@ pub fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Writes a file whole or not at all, readable by this user only.
-pub fn write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let mut new = path.as_os_str().to_owned();
-    new.push(".tmp");
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options.open(&new)?.write_all(bytes)?;
-    std::fs::rename(&new, path)
-}
-
 impl Store {
     pub fn new(home: &Path) -> Store {
         Store(home.join("tasks"))
@@ -114,6 +101,12 @@ impl Store {
         home.is_some_and(|h| real.is_ok_and(|f| f.starts_with(h)))
     }
 
+    pub fn log(&self, line: &str) {
+        if let Some(home) = self.0.parent() {
+            files::log(home, line);
+        }
+    }
+
     /// Where a task's files start.
     pub fn files(&self, app: &str, id: &str) -> std::io::Result<PathBuf> {
         if !is_id(id) {
@@ -130,12 +123,11 @@ impl Store {
     /// The folder in which an app's tasks only answer: always the same one, since an agent finds a conversation again by
     /// its folder. No task can write in it.
     pub fn empty(&self, app: &str) -> std::io::Result<PathBuf> {
-        let dir = self.dir(app)?.join("empty");
-        let mut b = std::fs::DirBuilder::new();
-        b.recursive(true);
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
-        b.create(&dir)?;
+        let app = self.dir(app)?;
+        let dir = app.join("empty");
+        for dir in [&self.0, &app, &dir] {
+            safe::create_dir(dir)?;
+        }
         match std::fs::read_dir(&dir)?.next() {
             None => Ok(dir),
             Some(_) => Err(std::io::Error::other(format!(
@@ -149,9 +141,9 @@ impl Store {
         let bytes = serde_json::to_vec(r).expect("a record is JSON");
         let saved = self
             .files(&r.app, &r.task.id)
-            .and_then(|f| write(&f.with_extension("json"), &bytes));
+            .and_then(|f| safe::write_bytes(&f.with_extension("json"), &bytes));
         if let Err(e) = saved {
-            eprintln!("tasks: {}: {e}", r.task.id);
+            self.log(&format!("task {} can't be saved: {e}", r.task.id));
         }
     }
 
@@ -269,6 +261,83 @@ mod tests {
             assert!(store.empty(bad).is_err() && store.delete_app(bad).is_err());
         }
         assert_eq!(folder_name(&"a".repeat(65)), None);
+    }
+
+    fn record(app: &str) -> Record {
+        let task = Task {
+            id: new_id(),
+            agent: "fake".into(),
+            state: daepilot_protocol::TaskState::Done,
+            created_at: 1,
+            ended_at: Some(2),
+            text: Some("the answer".into()),
+            data: None,
+            error: None,
+        };
+        Record {
+            app: app.into(),
+            task,
+            talk: None,
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn others_cannot_read_a_task_in_a_home_open_to_them() {
+        use crate::safe::fakes::{is_open_to_all, open_to_all};
+        let dir = crate::tasks::fake::temp();
+        open_to_all(dir.path());
+        let store = Store::new(dir.path());
+        let r = record("a");
+        store.empty("a").unwrap();
+        store.save(&r);
+        // what an agent makes for itself has it from the folder
+        let files = store.files("a", &r.task.id).unwrap();
+        std::fs::write(files.with_extension("pi.jsonl"), "").unwrap();
+        for end in ["", "a", "a/empty"] {
+            assert!(
+                !is_open_to_all(&dir.path().join("tasks").join(end)),
+                "{end}"
+            );
+        }
+        for end in ["json", "pi.jsonl"] {
+            assert!(!is_open_to_all(&files.with_extension(end)), "{end}");
+        }
+    }
+
+    /// Windows: a virus scanner looks at each new file for a moment, and lets nobody replace it meanwhile.
+    #[cfg(windows)]
+    #[test]
+    fn an_answer_is_saved_though_somebody_reads_the_file() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = crate::tasks::fake::temp();
+        let store = Store::new(dir.path());
+        let mut r = record("a");
+        store.empty("a").unwrap();
+        store.save(&r);
+        let file = store.files("a", &r.task.id).unwrap().with_extension("json");
+        // (1: others may read, not replace)
+        let mut held = std::fs::OpenOptions::new();
+        let held = held.read(true).share_mode(1).open(file).unwrap();
+        let reader = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            drop(held);
+        });
+        r.task.text = Some("the new answer".into());
+        store.save(&r);
+        reader.join().unwrap();
+        let text = store.load()[0].task.text.clone();
+        assert_eq!(text.as_deref(), Some("the new answer"));
+    }
+
+    #[test]
+    fn what_cannot_be_saved_is_in_the_log() {
+        let dir = crate::tasks::fake::temp();
+        // (its folder isn't there)
+        Store::new(dir.path()).save(&record("a"));
+        let log = std::fs::read_to_string(dir.path().join("daemon.log")).unwrap();
+        assert!(log.contains("can't be saved"), "{log}");
+        assert!(!log.contains("the answer"), "{log}");
     }
 
     #[test]
