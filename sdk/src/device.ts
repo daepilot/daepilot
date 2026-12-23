@@ -10,6 +10,7 @@ import { Link, type ConnectionState } from "./link.ts";
 import { Listeners } from "./listeners.ts";
 import { Sealed } from "./sealed.ts";
 import { Socket, type Handlers } from "./socket.ts";
+import { Utf8 } from "./utf8.ts";
 
 /** An address that doesn't answer holds up the next one this long. */
 const HEAD_START_MS = 250;
@@ -156,7 +157,7 @@ export class Device extends Daepilot {
 function readLink(link: string): PairingInvite {
   try {
     if (link.length > MAX_LINK) throw new Error("too long");
-    const text = new TextDecoder().decode(fromBase64Url(link.slice(link.lastIndexOf("#") + 1).trim()));
+    const text = new Utf8().decode(fromBase64Url(link.slice(link.lastIndexOf("#") + 1).trim()));
     const { v, code, key, urls } = JSON.parse(text);
     if (v === 1) return { code, key, urls };
   } catch {

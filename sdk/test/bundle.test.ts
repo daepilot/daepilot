@@ -31,8 +31,9 @@ test("the device entry runs without anything of Node", async () => {
       throw new Error("not from this page");
     }
   }
-  const { crypto, TextEncoder, TextDecoder, AbortController, performance, setTimeout, clearTimeout, atob, btoa } = globalThis;
-  const page = { crypto, TextEncoder, TextDecoder, AbortController, performance, setTimeout, clearTimeout, atob, btoa, WebSocket };
+  const { crypto, TextEncoder, AbortController, performance, setTimeout, clearTimeout, atob, btoa } = globalThis;
+  // No TextDecoder: React Native may have none.
+  const page = { crypto, TextEncoder, AbortController, performance, setTimeout, clearTimeout, atob, btoa, WebSocket };
   const invite = { code: "c", key: "A".repeat(42) + "E", urls: ["ws://a/v1", "wss://b/v1/to/x"] };
   const failed = runInNewContext(`${text}; sdk.pair(${JSON.stringify(invite)}, { name: "x" }).catch((error) => error)`, page);
   assert.equal((await failed).message, "can't connect to wss://b: not from this page");

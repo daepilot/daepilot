@@ -1,6 +1,7 @@
 import { DaepilotError } from "./error.ts";
 import { Initiator, MAX_MESSAGE, TAG, type Cipher } from "./noise.ts";
 import { MAX_FRAME, origin, type Wire } from "./socket.ts";
+import { Utf8 } from "./utf8.ts";
 
 const PROLOGUE = "daepilot-sealed-v1";
 /** The first byte of what is sealed. */
@@ -33,7 +34,7 @@ export class Sealed implements Wire {
   onclose: Wire["onclose"] = null;
   #ws: WebSocket;
   #handshake: Initiator;
-  #decoder = new TextDecoder("utf-8", { fatal: true });
+  #decoder = new Utf8(true);
   #send: Cipher | undefined;
   #receive: Cipher | undefined;
   #parts: Uint8Array[] = [];
