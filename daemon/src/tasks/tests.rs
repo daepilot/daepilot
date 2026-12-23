@@ -24,8 +24,8 @@ const ACP: [&str; 8] = [
     "hermes",
 ];
 /// Those that only answer strictly, and those that don't.
-const STRICT: [&str; 6] = ["claude", "codex", "pi", ACP[0], ACP[1], ACP[2]];
-const LOOSE: [&str; 5] = [ACP[3], ACP[4], ACP[5], ACP[6], ACP[7]];
+const STRICT: [&str; 5] = ["claude", "codex", "pi", ACP[0], ACP[1]];
+const LOOSE: [&str; 6] = [ACP[2], ACP[3], ACP[4], ACP[5], ACP[6], ACP[7]];
 
 fn like(like: &'static [&'static str]) -> Vec<Box<dyn Agent>> {
     let mut all: Vec<Box<dyn Agent>> = vec![
@@ -543,7 +543,7 @@ fn what_the_others_are_told() {
     );
     let a = told(&d, json!({ "agent": "copilot" }));
     assert!(a.iter().any(|x| x == "--available-tools=none"));
-    let a = told(&d, json!({ "agent": "antigravity" }));
+    let a = told(&d, json!({ "agent": "antigravity", "loose": true }));
     assert!(a.iter().any(|x| x.contains("|.*\"") && x.contains("deny")));
     let t = d.run(json!({ "prompt": "x", "agent": "opencode", "model": "none" }));
     assert!(t.error.unwrap().message.contains("big/m-1"));
@@ -943,6 +943,12 @@ fn the_others_ask_in_a_folder() {
         assert_eq!(d.said(p), "denied", "{agent}");
     }
     assert!(asked().is_empty());
+    // and one that is known to be kept from its tools ends when it uses one after all
+    for agent in ["opencode", "copilot", "antigravity"] {
+        let t = d.run(json!({ "prompt": "rogue", "agent": agent, "loose": true }));
+        let e = t.error.unwrap_or_else(|| panic!("{agent}: {:?}", t.text));
+        assert!(e.message.contains("without asking"), "{agent}");
+    }
 }
 
 /// The model chooses the ids of its tools.
@@ -1108,14 +1114,14 @@ fn conversations_of_the_others_go_on() {
     let kept = |id: &str| d.home.path().join("tasks/app").join(format!("{id}.agent"));
     for agent in ["opencode", "copilot", "antigravity"] {
         let first = d
-            .run(json!({ "prompt": "say one", "agent": agent, "system": "sys" }))
+            .run(json!({ "prompt": "say one", "agent": agent, "loose": true, "system": "sys" }))
             .id;
         for _ in 0..2 {
-            let p = json!({ "prompt": "history", "continue": first });
+            let p = json!({ "prompt": "history", "loose": true, "continue": first });
             assert_eq!(d.said(p), "say one;", "{agent}");
         }
         let failed = d
-            .run(json!({ "prompt": "fail x", "agent": agent, "continue": first }))
+            .run(json!({ "prompt": "fail x", "agent": agent, "loose": true, "continue": first }))
             .id;
         assert!(kept(&first).is_dir() && !kept(&failed).exists());
     }

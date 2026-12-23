@@ -9,7 +9,8 @@
 //! - Copilot 1.0.122: `--available-tools=none` leaves none. In a folder it reads AGENTS.md in spite of
 //!   `--no-custom-instructions`, runs the commands in `.github/hooks`, and doesn't ask for `echo` or `Get-ChildItem`
 //! - Antigravity 1.5.28 (with its real model): its `deny` settings don't hold, a hook of ours before every tool does
-//!   (tried with names; that `.*` fits the ones it may get later is what its documentation says)
+//!   (tried with names; that `.*` fits the ones it may get later is what its documentation says). But since 1.5.25 a
+//!   hook that fails or takes too long lets the tool through, and what it did is known only afterwards: not strict
 //!
 //! Droid 1.28.0 isn't logged in here and the others aren't installed. What they do is known only from their
 //! documentation and from Maestro, which drives them, so nothing is promised for them.
@@ -175,10 +176,13 @@ pub fn agents() -> Vec<Acp> {
                 "AppData/Local/Microsoft/WinGet/Links",
             ],
             oldest: "1.5.28",
-            answers: Held::Strict,
+            answers: Held::Loose(
+                "It has all its tools, and only a hook keeps it from them. If that hook fails, it can read a file or run a command before it is ended.",
+                "도구를 모두 가지고 있고 훅 하나로만 막아 둬요. 훅이 실패하면, 종료되기 전에 파일을 읽거나 명령을 실행할 수 있어요.",
+            ),
             folder: Held::Loose(
-                "It follows the instructions, hooks and plugins that are in the folder (AGENTS.md, GEMINI.md, .agents) without asking.",
-                "폴더에 있는 지침, 훅, 플러그인(AGENTS.md, GEMINI.md, .agents)을 묻지 않고 따르고 실행해요.",
+                "It follows the instructions, hooks and plugins that are in the folder (AGENTS.md, GEMINI.md, .agents) without asking. Only a hook makes it ask: if that fails, it can read a file or run a command before it is ended.",
+                "폴더에 있는 지침, 훅, 플러그인(AGENTS.md, GEMINI.md, .agents)을 묻지 않고 따르고 실행해요. 묻게 하는 것도 훅 하나라서, 훅이 실패하면 종료되기 전에 파일을 읽거나 명령을 실행할 수 있어요.",
             ),
             login: Login {
                 files: &[],
@@ -818,10 +822,10 @@ impl Heard<'_> {
         let tool = self.tool(u);
         let held = self.agent.held(self.job.folder.is_some());
         let kind = tool["kind"].as_str().unwrap_or("other");
-        if rpc.agreed(u["toolCallId"].as_str().unwrap_or(""))
-            || (held != Held::Strict
-                && (self.job.folder.is_none() || !self.agent.asks.contains(&kind)))
-        {
+        // it was kept from it, or asks before it
+        let asks = self.agent.asks;
+        let known = asks.contains(&kind) || self.job.folder.is_none() && !asks.is_empty();
+        if rpc.agreed(u["toolCallId"].as_str().unwrap_or("")) || held != Held::Strict && !known {
             return Ok(());
         }
         self.end(format!("used a tool ({}) without asking", tool_name(&tool)))
