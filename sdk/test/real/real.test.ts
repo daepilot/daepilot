@@ -41,7 +41,7 @@ describe("against the real daemon and relay", { skip: unready }, () => {
   beforeEach(async () => {
     after = [];
     daemon = await startTestDaemon({ agent, program: program("daepilot") });
-    folder = join(daemon.home, "folder of the test");
+    folder = join(daemon.folder, "folder of the test");
     mkdirSync(folder);
   });
   afterEach(async () => {

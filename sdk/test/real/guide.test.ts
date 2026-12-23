@@ -22,8 +22,7 @@ describe("the code in docs/guide.md, run", { skip: unready }, () => {
 
   beforeEach(async () => {
     daemon = await startTestDaemon({ program: program("daepilot") });
-    folder = join(daemon.home, "app");
-    mkdirSync(folder);
+    folder = daemon.folder;
     writeFileSync(join(folder, "package.json"), '{ "type": "module" }');
   });
   afterEach(async () => {
@@ -80,6 +79,13 @@ describe("the code in docs/guide.md, run", { skip: unready }, () => {
     answers(({ prompt, earlier }) => [...earlier, prompt].join(" / "));
     const name = "Suggest a name for a small bakery.";
     assert.equal(await run("continue"), `${name}\n${name} / Shorter, please.\n`);
+  });
+
+  test("choose", async () => {
+    answers(() => "Rhine, Danube, Loire");
+    const [list, answer] = (await run("choose")).split("\n");
+    assert.match(list!, /^\[\["Claude Code"/);
+    assert.equal(answer, "Rhine, Danube, Loire");
   });
 
   test("folder: a no and a yes in the terminal", async () => {

@@ -81,6 +81,8 @@ export class TestDaemon {
   agent: ScriptedAgent;
   /** Its own folder, in place of `~/.daepilot`. */
   readonly home: string;
+  /** An empty one for tasks to work in, gone after `close`. */
+  readonly folder: string;
   #root = mkdtempSync(join(tmpdir(), "daepilot-test-"));
   #program: string;
   #env: NodeJS.ProcessEnv;
@@ -95,8 +97,9 @@ export class TestDaemon {
     this.#program = program;
     this.agent = agent ?? (({ prompt }) => prompt);
     this.home = join(this.#root, "home");
+    this.folder = join(this.#root, "folder");
     const [bin, user] = [join(this.#root, "bin"), join(this.#root, "user")];
-    for (const folder of [this.home, bin, user]) mkdirSync(folder);
+    for (const folder of [this.home, this.folder, bin, user]) mkdirSync(folder);
     this.consent = "allow";
     this.#agents = createServer((socket) => void this.#play(socket).catch(() => socket.destroy()));
     // Another home and a short PATH: no agent of this computer is found.

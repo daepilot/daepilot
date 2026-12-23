@@ -17,6 +17,7 @@ const AROUND: Record<string, [before: string, after: string]> = {
   stream: [CONNECTED + SHOW, `console.log(answer);${CLOSE}`],
   schema: [CONNECTED, CLOSE],
   continue: [CONNECTED, CLOSE],
+  choose: [CONNECTED + SHOW, CLOSE],
   waiting: [
     CONNECTED + SHOW,
     `daepilot.approvals.onRequested(({ id }) => daepilot.approvals.answer(id, "allow"));

@@ -102,7 +102,28 @@ console.log(await second.result());
 
 The earlier task must be done. You can go on from the same one twice, for two different ways. Without `continue`, a task knows nothing of the others.
 
-`system` sets what holds for the whole conversation, such as the tone. `agent` and `model` choose which one does it; `daepilot.agents()` lists the agents. Leave them out unless your user chose.
+`system` sets what holds for the whole conversation, such as the tone.
+
+## Let the user choose the agent
+
+Without `agent`, daepilot takes an installed one that can be held to all its limits. `daepilot.agents()` lists what is there, for a choice in your settings:
+
+```ts choose part
+const agents = (await daepilot.agents()).filter((a) => a.installed && a.answers.hold !== "no");
+show(agents.map(({ name, answers }) => (answers.why ? `${name} (${answers.why})` : name)));
+
+const chosen = agents[0];
+if (chosen) {
+  const task = await daepilot.run("Name three rivers in Europe.", { agent: chosen.id, loose: true });
+  console.log(await task.result());
+}
+```
+
+- `answers` is for tasks without a folder, `folder` for those with one. An agent may do the one and not the other.
+- `hold` says how far the agent can be held to what this guide promises. `strict`: to all of it. `loose`: not to all, and `why` says what it may do. `no`: it can't do such a task.
+- A `loose` agent runs only with `loose: true`, and after the user agreed in a dialog of the system. They are asked once for your app and that agent. For a `strict` one `loose: true` changes nothing.
+- `loggedIn` is `null` when that can't be told without running the agent.
+- `model` is passed on as it is. Its names are the agent's own.
 
 ## Work in a folder
 
@@ -385,7 +406,7 @@ test("the user allows a change", async () => {
     const daepilot = await connect({ app: "my-app", name: "My App", grants: ["run", "folder", "process"] });
     assert.match(daemon.asked[0]!, /My App/);
     daepilot.approvals.onRequested(({ id }) => daepilot.approvals.answer(id, "allow"));
-    const task = await daepilot.run("Write a README.", { folder: "." });
+    const task = await daepilot.run("Write a README.", { folder: daemon.folder });
     assert.equal(await task.result(), "Written.");
     await daepilot.close();
   } finally {
@@ -397,6 +418,7 @@ test("the user allows a change", async () => {
 - From `startTestDaemon` on, `connect` finds this daemon and no other, also in programs that the test starts. After `close` it finds none.
 - `agent` returns a text, or data for a schema. To see how your app takes a failure, throw one: `throw new DaepilotError("agent_limit", "resets at 3 pm")`.
 - `daemon.consent = "deny"` is a user who says no. `daemon.asked` holds what they were asked.
+- `daemon.folder` is an empty folder for tasks to work in.
 - `daemon.stop()`, `daemon.stop({ crash: true })` and `daemon.start()` show what your app does when the daemon goes away.
 - The program is the one `connect` would start; `startTestDaemon({ program })` takes another.
 
