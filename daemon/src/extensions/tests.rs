@@ -478,6 +478,40 @@ fn a_lost_connection_may_come_back() {
     assert_eq!(*s.w.out.closed.lock().unwrap(), [9]);
 }
 
+/// The daemon ended after the old folder was put aside and before the new one was in its place.
+#[test]
+fn a_replacement_cut_off_leaves_the_old_one() {
+    let s = Scene::new(FAST);
+    s.install(&app("a"), &s.folder(json!({ "autostart": false })))
+        .unwrap();
+    s.x.stop();
+    let place = s.x.dir.join("phone");
+    let aside = aside(&s.x.dir, "phone");
+    std::fs::rename(&place, &aside).unwrap();
+    let next = Extensions::with(s.w.ctx(), FAST);
+    assert!(place.join(folder::MANIFEST).is_file() && !aside.exists());
+    next.stop();
+    // one that was replaced goes
+    std::fs::create_dir(&aside).unwrap();
+    Extensions::with(s.w.ctx(), FAST);
+    assert!(place.join(folder::MANIFEST).is_file() && !aside.exists());
+}
+
+/// Windows doesn't move a folder somebody reads a file in.
+#[cfg(windows)]
+#[test]
+fn one_that_cannot_be_replaced_goes_on() {
+    let s = Scene::new(FAST);
+    s.install(&app("a"), &s.folder(json!({}))).unwrap();
+    s.kid();
+    let read = std::fs::File::open(s.x.dir.join("phone").join("port")).unwrap();
+    let again = s.install(&app("a"), &s.folder(json!({ "version": "2" })));
+    assert_eq!(again, Err(ErrorKind::Internal));
+    drop(read);
+    s.kid();
+    assert_eq!(s.state().0, "starting");
+}
+
 #[test]
 fn a_new_daemon_runs_what_was_agreed_to() {
     let s = Scene::new(FAST);

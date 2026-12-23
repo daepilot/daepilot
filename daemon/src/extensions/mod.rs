@@ -162,6 +162,7 @@ impl Extensions {
     fn with(ctx: Ctx, times: Times) -> Arc<Extensions> {
         let dir = ctx.home.join("extensions");
         let mut state = State::default();
+        put_back(&dir);
         for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
             let file = entry.file_name().to_string_lossy().into_owned();
             // left by a daemon that ended in the middle
@@ -334,10 +335,13 @@ impl Extensions {
         }
         let ran = self.halt(&m.name);
         let place = self.dir.join(&m.name);
-        let old = self.dir.join(format!(".old-{}", safe::id()));
+        let old = aside(&self.dir, &m.name);
         let had = place.exists();
-        if had {
-            rename(&place, &old)?;
+        if had && let Err(e) = rename(&place, &old) {
+            if ran {
+                self.start(&m.name);
+            }
+            return Err(e);
         }
         let record = Record {
             name: m.name.clone(),
@@ -374,7 +378,7 @@ impl Extensions {
     fn remove(&self, name: &str) -> Result<(), Failure> {
         self.halt(name);
         let place = self.dir.join(name);
-        let old = self.dir.join(format!(".old-{}", safe::id()));
+        let old = self.dir.join(format!(".gone-{}", safe::id()));
         if place.exists() {
             rename(&place, &old)?;
         }
@@ -596,6 +600,24 @@ impl Extensions {
             let _ = to.send(Msg::Ended(format!("it ended ({how}){colon}{said}")));
         });
         Ok(tree)
+    }
+}
+
+/// Where the folder of extension `name` is while another takes its place.
+fn aside(dir: &Path, name: &str) -> PathBuf {
+    dir.join(format!(".old-{name}.{}", safe::id()))
+}
+
+/// Puts back the folders whose replacement never came: the daemon ended in the middle.
+fn put_back(dir: &Path) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let file = entry.file_name().to_string_lossy().into_owned();
+        if let Some((name, _)) = file.strip_prefix(".old-").and_then(|f| f.split_once('.'))
+            && folder::name_ok(name)
+            && !dir.join(name).exists()
+        {
+            let _ = std::fs::rename(entry.path(), dir.join(name));
+        }
     }
 }
 
