@@ -456,9 +456,12 @@ impl Drop for Daemon {
             thread::sleep(Duration::from_millis(5));
         }
         // a part that hangs doesn't keep the daemon here
-        let modules = s.modules.clone();
+        let (modules, room) = (s.modules.clone(), s.makes_room());
         let (done, wait) = std::sync::mpsc::channel();
         spawn(move || {
+            if room {
+                modules.iter().for_each(|m| m.makes_room());
+            }
             for m in modules.iter().rev() {
                 m.stop();
             }

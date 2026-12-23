@@ -208,6 +208,7 @@ A program of its own that the daemon keeps running, so it works while the app is
 - An extension: `{name, version, app, state: "stopped" \| "starting" \| "running" \| "failed", error, grants}`.
 - `install` copies the folder and asks the person at the computer, naming the command and its grants. One at a time per app: a second one meanwhile is `exists`. It belongs to the app that installed it; only that app and the command line see it.
 - It is started in its folder with `DAEPILOT_URL`, `DAEPILOT_EXTENSION` and `DAEPILOT_TOKEN` (new at every start), and says `hello` with them within 30 s. It has its own tasks and processes, as an app named `ext:<name>`.
+- `autostart`: it starts with the daemon. When a newer daemon takes over, those that ran go on there and the others don't start, whatever `autostart` says.
 - One that ends by itself is started again after 1, 2, 4… up to 60 s. After 5 ends within 5 minutes it is `failed`.
 - One whose last connection is gone has 30 s to say `hello` again.
 - The daemon asks it `extension.invoke {app, method, params}`; it answers within 60 s. When it has no connection, `extension.call` is `unsupported`.

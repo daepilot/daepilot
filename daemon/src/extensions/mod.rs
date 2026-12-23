@@ -36,6 +36,8 @@ const ON_ITS_WAY: usize = 4 * 1024 * 1024;
 const HELD_UP: Duration = Duration::from_secs(10);
 /// This many ends within `Times::window`: it is failed.
 const ENDS: usize = 5;
+/// What ran in a daemon that made room for a newer one: a list of names, in `extensions/` until that one starts.
+const RAN: &str = ".ran.json";
 /// The end of what it wrote to stderr, kept to say why it ended.
 const TAIL: usize = 600;
 
@@ -129,6 +131,8 @@ struct State {
     all: BTreeMap<String, Ext>,
     /// apps with an install under way: one at a time, each is a copy on disk and a question to the person
     installing: HashSet<String>,
+    /// what ran in the daemon this one took the place of: that goes on, whatever `autostart` says
+    ran: Option<Vec<String>>,
     stopped: bool,
 }
 
@@ -163,6 +167,8 @@ impl Extensions {
         let dir = ctx.home.join("extensions");
         let mut state = State::default();
         put_back(&dir);
+        state.ran = safe::read(&dir.join(RAN));
+        let _ = std::fs::remove_file(dir.join(RAN));
         for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
             let file = entry.file_name().to_string_lossy().into_owned();
             // left by a daemon that ended in the middle
@@ -185,12 +191,17 @@ impl Extensions {
         })
     }
 
-    /// The daemon answers on `url`: starts those that start by themselves.
+    /// The daemon answers on `url`: starts those that start by themselves, or after an update those that ran.
     pub fn started(&self, url: &str) {
         let names: Vec<(String, String)> = {
             let mut st = self.lock();
             st.url = url.into();
-            let own = st.all.values().map(|e| &e.record).filter(|r| r.autostart);
+            let ran = st.ran.take();
+            let goes = |r: &&Record| {
+                ran.as_ref()
+                    .map_or(r.autostart, |ran| ran.contains(&r.name))
+            };
+            let own = st.all.values().map(|e| &e.record).filter(goes);
             own.map(|r| (r.name.clone(), r.app.clone())).collect()
         };
         let _op = self.ops.lock().unwrap();
@@ -785,6 +796,15 @@ impl Module for Extensions {
                 )
             }
             _ => Err(Failure::new(ErrorKind::UnknownMethod, method)),
+        }
+    }
+
+    fn makes_room(&self) {
+        let st = self.lock();
+        let ran = st.all.iter().filter(|(_, e)| e.is != Is::Stopped);
+        let ran: Vec<&String> = ran.map(|(name, _)| name).collect();
+        if !st.all.is_empty() {
+            let _ = safe::write(&self.dir.join(RAN), &ran);
         }
     }
 
