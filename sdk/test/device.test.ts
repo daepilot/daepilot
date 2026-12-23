@@ -246,9 +246,9 @@ test("a dead first address holds nothing up", async () => {
   const urls = [`ws://127.0.0.1:${await listening(silent)}/v1/sealed`, "ws://127.0.0.1:1/v1/sealed", daemon.sealedUrl];
   const pairing = await paired(urls);
   assert.deepEqual(pairing.urls, urls);
-  // Still no answer from the first, and it was let go. Node 22 dials it twice.
-  assert.ok(hung.length);
-  await waitFor(() => hung.every((socket) => socket.destroyed));
+  // Still no answer from the first, and it was let go. Node itself may dial once more after that: it isn't counted.
+  assert.ok(hung.length > 0);
+  if (!hung[0]!.destroyed) await once(hung[0]!, "close");
   await connected(pairing).tasks();
 });
 

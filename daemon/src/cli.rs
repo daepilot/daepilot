@@ -5,7 +5,7 @@ mod link;
 mod start;
 
 use crate::autostart;
-use crate::consent::{Dialogs, FromFile, cannot};
+use crate::consent::{Dialogs, FromFile};
 use crate::module::Consent;
 use crate::safe;
 use crate::server::{self, Limits, Options, Refused, VERSION, files};
@@ -138,8 +138,12 @@ fn on_home(c: Command, home: &Path, named: bool) -> Result<String, String> {
             } else {
                 ""
             };
+            let nobody = match s["cannotAsk"].as_str() {
+                Some(why) => format!("\nnobody can be asked, so every app is refused: {why}"),
+                None => String::new(),
+            };
             Ok(format!(
-                "the daemon runs: version {}, pid {}, {} connected, {} busy{draining}",
+                "the daemon runs: version {}, pid {}, {} connected, {} busy{draining}{nobody}",
                 s["version"].as_str().unwrap_or("?"),
                 s["pid"],
                 // not this command itself
@@ -213,7 +217,6 @@ fn serve(home: &Path, named: bool, file: Option<PathBuf>) -> Result<String, Stri
     // a new one wouldn't know of it, and would ask in a dialog
     let alone = file.is_some();
     let file = file.or_else(answers_from);
-    let asks = file.is_none();
     let consent: Arc<dyn Consent> = match file {
         None => {
             autostart::serves(home);
@@ -243,6 +246,7 @@ fn serve(home: &Path, named: bool, file: Option<PathBuf>) -> Result<String, Stri
         }
     };
     start::take_ctrl_c();
+    let nobody = consent.cannot();
     let options = Options {
         consent,
         modules: Box::new(crate::wiring::modules),
@@ -251,7 +255,7 @@ fn serve(home: &Path, named: bool, file: Option<PathBuf>) -> Result<String, Stri
     match server::serve(home, options) {
         Ok(daemon) => {
             install::tidy(home);
-            if asks && let Some(why) = cannot() {
+            if let Some(why) = nobody {
                 let line = format!("nobody can be asked, so every app is refused: {why}");
                 eprintln!("{line}");
                 files::log(home, &line);

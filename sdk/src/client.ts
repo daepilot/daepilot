@@ -1,6 +1,6 @@
 import { resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { daemonToken, reach, readToken, saveToken } from "./daemon.ts";
+import { daemonToken, daepilotHome, reach, readToken, saveToken } from "./daemon.ts";
 import { Daepilot, sayHello } from "./daepilot.ts";
 import { DaepilotError, hasKind } from "./error.ts";
 import { Link, type Dial } from "./link.ts";
@@ -42,11 +42,14 @@ export async function connect({ app, name, grants = ["run"], program }: ConnectO
 }
 
 function dialAsApp(app: string, name: string, grants: Grant[], program: string | undefined): Dial {
+  const home = daepilotHome();
   return async (handlers, signal, downMs, stopped) => {
     const start = !stopped && (downMs === 0 || downMs > RESTART_MS);
     const open = () => reach(start, handlers, signal, program);
     let wanted = grants;
     let refused: string | undefined;
+    // A connection that a test forgot must not go on to the user's own daemon.
+    if (daepilotHome() !== home) throw new DaepilotError("closed", "DAEPILOT_HOME is another folder now");
     for (let registered = false; ; registered = true) {
       for (let token = await readToken(app); token; token = await otherToken(app, refused)) {
         const socket = await open();

@@ -59,8 +59,12 @@ pub fn log(home: &Path, line: &str) {
     }
 }
 
+pub fn lock_file(home: &Path) -> PathBuf {
+    home.join("daemon.lock")
+}
+
 fn open_lock(home: &Path) -> std::io::Result<File> {
-    let file = home.join("daemon.lock");
+    let file = lock_file(home);
     match safe::create(&file) {
         Err(e) if !file.exists() => Err(e),
         _ => OpenOptions::new().write(true).open(file),
@@ -84,7 +88,7 @@ pub fn take_lock(home: &Path) -> std::io::Result<Option<File>> {
 }
 
 pub fn lock_held(home: &Path) -> bool {
-    if !home.join("daemon.lock").exists() {
+    if !lock_file(home).exists() {
         return false;
     }
     open_lock(home).is_ok_and(|f| matches!(f.try_lock(), Err(TryLockError::WouldBlock)))

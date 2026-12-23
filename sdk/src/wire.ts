@@ -22,6 +22,8 @@ export interface DaemonStatus {
   connections: number;
   busy: number;
   draining: boolean;
+  /** Why nobody can be asked for consent there (no screen, say), so that it is always denied. */
+  cannotAsk?: string | null;
 }
 
 export interface TerminalSize {
@@ -68,6 +70,18 @@ export interface AgentInfo {
   version: string | null;
   /** null: can't tell without running it. */
   loggedIn: boolean | null;
+  /** Tasks without a folder. */
+  answers: AgentWay;
+  /** Tasks in a folder. */
+  folder: AgentWay;
+}
+
+/** How far an agent can be held to what a task promises. */
+export interface AgentWay {
+  /** `loose`: not to all of it, so it runs only with `loose: true`. `no`: it can't do such a task. */
+  hold: "strict" | "loose" | "no";
+  /** What it can't be held to, for people. null: strict. */
+  why: string | null;
 }
 
 export interface ApprovalAsk {

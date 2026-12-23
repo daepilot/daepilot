@@ -20,6 +20,9 @@ const windows = process.platform === "win32";
 const START_MS = 30_000;
 const STOP_MS = 10_000;
 
+/** Found before the environment was changed. */
+let usual: string | undefined;
+
 /** What the agent is asked, and what it can do before it answers. */
 export interface Turn {
   prompt: string;
@@ -56,12 +59,12 @@ export interface TestDaemonOptions {
 }
 
 /**
- * Starts one. From then on `connect` in this process, and in those it starts, finds this daemon and no other, until
- * `close`: so one at a time.
+ * Starts one. From then on `connect` in this process, and in those it starts, finds this daemon and no other: so one at
+ * a time. After `close` it finds none.
  */
 export async function startTestDaemon(options: TestDaemonOptions = {}): Promise<TestDaemon> {
   // The app's own copy, as `connect` would install it, before an installed one.
-  const program = options.program ?? ((!process.env.DAEPILOT_BIN && packaged()) || findBinary());
+  const program = options.program ?? (usual ??= (!process.env.DAEPILOT_BIN && packaged()) || findBinary());
   const daemon = new TestDaemon(program, options);
   try {
     await daemon._listen();
@@ -86,7 +89,6 @@ export class TestDaemon {
   #said = "";
   #agents: Server;
   #conversations = new Map<string, string[]>();
-  #before: Record<string, string | undefined> = {};
 
   /** @internal */
   constructor(program: string, { agent, env }: TestDaemonOptions) {
@@ -103,7 +105,7 @@ export class TestDaemon {
     const path = [bin, dirname(process.execPath), ...system].join(delimiter);
     this.#env = { ...Object.fromEntries(rest), PATH: path, HOME: user, USERPROFILE: user, ...env, DAEPILOT_HOME: this.home };
     // No program there: `connect` would start a daemon that asks the person.
-    this.#set({ DAEPILOT_HOME: this.home, DAEPILOT_BIN: join(this.#root, "started by the test") });
+    Object.assign(process.env, { DAEPILOT_HOME: this.home, DAEPILOT_BIN: join(this.#root, "started by the test") });
   }
 
   /** What the user says to every question from now on. */
@@ -166,17 +168,7 @@ export class TestDaemon {
   async close(): Promise<void> {
     await this.stop();
     this.#agents.close();
-    this.#set(this.#before);
-    this.#before = {};
     await rm(this.#root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
-  }
-
-  #set(env: Record<string, string | undefined>): void {
-    for (const [name, value] of Object.entries(env)) {
-      this.#before[name] = process.env[name];
-      if (value === undefined) delete process.env[name];
-      else process.env[name] = value;
-    }
   }
 
   /** @internal Puts the agent in place: a program that only passes on what it's told, to here. */

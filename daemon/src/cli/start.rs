@@ -29,8 +29,10 @@ pub fn start(home: &Path, exe: &Path) -> Result<Info, String> {
     safe::write_bytes(&probe, &[0; 4096])
         .and_then(|()| std::fs::remove_file(&probe))
         .map_err(|e| format!("{} can't be written: {e}", home.display()))?;
-    let launch = || Child::start(exe, home).map_err(|e| format!("can't start the daemon: {e}"));
-    let mut child = launch()?;
+    let launch =
+        |apart| Child::start(exe, home, apart).map_err(|e| format!("can't start the daemon: {e}"));
+    let mut apart = in_a_service();
+    let mut child = launch(apart).or_else(|_| launch(false))?;
     let see = || format!("see {}", files::log_file(home).display());
     let until = Instant::now() + Duration::from_secs(20);
     while Instant::now() < until {
@@ -44,7 +46,12 @@ pub fn start(home: &Path, exe: &Path) -> Result<Info, String> {
         match child.ended() {
             // the one that ran was about to end, and took longer than ours waits
             Some(code) if code == ALREADY_RUNNING as i64 && !files::lock_held(home) => {
-                child = launch()?;
+                child = launch(apart)?;
+            }
+            // systemd didn't want to, or it's the daemon: then it ends again
+            Some(code) if apart && code != ALREADY_RUNNING as i64 => {
+                apart = false;
+                child = launch(false)?;
             }
             Some(code) if code != ALREADY_RUNNING as i64 => {
                 return Err(format!("the daemon ended with code {code}, {}", see()));
@@ -54,6 +61,25 @@ pub fn start(home: &Path, exe: &Path) -> Result<Info, String> {
     }
     child.kill();
     Err(format!("the daemon didn't answer, {}", see()))
+}
+
+/// Whether a service of the user's systemd runs this, as KDE runs each app: all it started ends with it, a daemon in a
+/// session of its own too.
+#[cfg(target_os = "linux")]
+fn in_a_service() -> bool {
+    std::fs::read_to_string("/proc/self/cgroup").is_ok_and(|c| c.lines().any(is_service))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn in_a_service() -> bool {
+    false
+}
+
+/// `0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-x.service`; "….scope" stays until it's empty.
+#[cfg(target_os = "linux")]
+fn is_service(cgroup: &str) -> bool {
+    let mut units = cgroup.split('/');
+    units.any(|u| u.starts_with("user@")) && units.any(|u| u.ends_with(".service"))
 }
 
 /// Ctrl+C ends the daemon in a terminal. On Windows the daemon may be started with Ctrl+C ignored, which every program
@@ -78,7 +104,7 @@ struct Child {
 impl Child {
     /// No console, no inherited handle (std would pass this command's pipes on, and whoever reads them would wait for
     /// the daemon), and outside the job of the app that ran the command, where the job allows it.
-    fn start(exe: &Path, home: &Path) -> std::io::Result<Child> {
+    fn start(exe: &Path, home: &Path, _apart: bool) -> std::io::Result<Child> {
         use std::os::windows::ffi::OsStrExt;
         use std::os::windows::io::{FromRawHandle, OwnedHandle};
         use windows_sys::Win32::System::Threading::{
@@ -162,11 +188,16 @@ struct Child(std::process::Child);
 #[cfg(unix)]
 impl Child {
     /// A session of its own: closing the terminal doesn't reach it. Nor does it keep what this command was handed: a
-    /// pipe or a lock of the app or script that ran it would stay open as long as the daemon.
-    fn start(exe: &Path, home: &Path) -> std::io::Result<Child> {
+    /// pipe or a lock of the app or script that ran it would stay open as long as the daemon. With `apart` systemd
+    /// gives it a place of its own first; the program there then becomes the daemon, so the number stays.
+    fn start(exe: &Path, home: &Path, apart: bool) -> std::io::Result<Child> {
         use std::os::unix::process::CommandExt;
         use std::process::Stdio;
-        let mut c = std::process::Command::new(exe);
+        let mut c = std::process::Command::new(if apart { "systemd-run".as_ref() } else { exe });
+        if apart {
+            c.args(["--user", "--scope", "--quiet", "--collect", "--"])
+                .arg(exe);
+        }
         c.args(["daemon", "run"]).current_dir(home);
         c.stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -200,5 +231,28 @@ impl Child {
     fn kill(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::is_service;
+
+    #[test]
+    fn services_of_the_user_only() {
+        let at = "0::/user.slice/user-1000.slice";
+        assert!(is_service(&format!(
+            "{at}/user@1000.service/app.slice/app-x@1.service"
+        )));
+        for stays in [
+            "/user@1000.service/app.slice/app-gnome-x-1.scope",
+            "/user@1000.service/app.slice/vte-spawn-1.scope",
+            "/session-3.scope",
+            "",
+        ] {
+            assert!(!is_service(&format!("{at}{stays}")), "{stays}");
+        }
+        // one of the system: it's meant to end with it, and there may be no systemd of this user
+        assert!(!is_service("0::/system.slice/ssh.service"));
     }
 }

@@ -1,7 +1,7 @@
 //! pi, through `pi --mode rpc`: JSON lines in and out. It can be started with no tools, extensions, skills or context
 //! files at all (checked with 0.73.1 and a scripted model). It never asks before it uses a tool, so it gets no folder.
 
-use super::agent::{Agent, Answer, Job, Run, Silence, TICK, converse, failure};
+use super::agent::{Agent, Answer, Held, Job, Run, Silence, TICK, converse, failure};
 use super::child::{Child, Next};
 use super::{find, store};
 use daepilot_protocol::{ErrorKind, Failure};
@@ -30,8 +30,12 @@ impl Agent for Pi {
         find::command("pi", &[])
     }
 
-    fn cannot(&self, folder: bool) -> Option<&'static str> {
-        folder.then_some("pi doesn't ask before it changes a file or runs a command, so it can't work in a folder")
+    fn held(&self, folder: bool) -> Held {
+        if folder {
+            Held::No("It doesn't ask before it changes a file or runs a command.")
+        } else {
+            Held::Strict
+        }
     }
 
     /// Its login file is there and isn't empty (`{}`). Without one it may still have a key it doesn't tell about.

@@ -59,7 +59,9 @@ test("extensions and remote say what the protocol says", async () => {
   };
   for (const [method, answer] of Object.entries(answers)) daemon.canned.set(method, answer);
 
+  daemon.canned.set("extension.install", { extension: { ...one, state: "starting" } });
   assert.deepEqual(await daepilot.extensions.install("."), one);
+  assert.equal(daemon.seen.at(-1)!.method, "extension.list");
   assert.deepEqual(await daepilot.extensions.start("phone"), one);
   assert.deepEqual(await daepilot.extensions.stop("phone"), one);
   assert.deepEqual(await daepilot.extensions.list(), [one]);
@@ -86,13 +88,11 @@ test("an extension: hello from its environment, invoke, emit, and the end", asyn
   await daemon.start();
   Object.assign(process.env, { DAEPILOT_URL: daemon.url, DAEPILOT_EXTENSION: "phone", DAEPILOT_TOKEN: "extension-token" });
   let lost = false;
-  const self = await extension({
-    onCall(method, params, app) {
-      if (method === "add") return Promise.resolve(params.a + params.b);
-      if (method === "refuse") throw new DaepilotError("not_found", `nothing for ${app}`);
-      throw new TypeError("a bug");
-    },
-    onLost: () => (lost = true),
+  const self = await extension({ onLost: () => (lost = true) });
+  self.onCall((method, params, app) => {
+    if (method === "add") return Promise.resolve(params.a + params.b);
+    if (method === "refuse") throw new DaepilotError("not_found", `nothing for ${app}`);
+    throw new TypeError("a bug");
   });
   const invoke = (method: string, params = {}) => daemon.request("ext:phone", "extension.invoke", { app: "ide", method, params });
   assert.equal((await invoke("add", { a: 1, b: 2 })).result, 3);

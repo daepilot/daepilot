@@ -8,8 +8,10 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { afterEach, beforeEach, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { build } from "esbuild";
 import { VERSION } from "../src/index.ts";
 import { waitFor } from "./fake-daemon.ts";
+import { code } from "./guide.ts";
 
 const root = fileURLToPath(new URL("../..", import.meta.url));
 const exe = process.platform === "win32" ? "daepilot.exe" : "daepilot";
@@ -169,6 +171,65 @@ test("an app's own tests run with the package's program, and install nothing", o
   const said = execFileSync(process.execPath, ["main.mjs"], { cwd: app, env, encoding: "utf8" });
   assert.equal(said.trim(), VERSION);
   assert.ok(!existsSync(home));
+});
+
+for (const format of ["esm", "cjs"] as const) {
+  test(`an app bundled into one file (${format}), with the program beside it`, options, async () => {
+    const app = make("bundled");
+    const main = join(app, "main.mjs");
+    // Without `await` outside of a function, which CommonJS doesn't have.
+    writeFileSync(
+      main,
+      `import { connect } from "@daepilot/sdk";
+       connect({ app: "bundled", name: "Bundled", program: process.env.PROGRAM })
+         .then(async (daepilot) => {
+           console.log((await daepilot.status()).version);
+           await daepilot.close();
+         })
+         .catch(({ kind }) => console.log(kind));`,
+    );
+    const alone = join(folder, "alone");
+    const file = join(alone, format === "esm" ? "main.mjs" : "main.cjs");
+    await build({ entryPoints: [main], outfile: file, bundle: true, platform: "node", format, logLevel: "silent" });
+    const program = join(alone, exe);
+    renameSync(join(app, "node_modules", "@daepilot", `bin-${target}`, "bin", exe), program);
+    const run = (more: NodeJS.ProcessEnv) =>
+      execFileSync(process.execPath, [file], { cwd: alone, env: { ...env, ...more }, encoding: "utf8" }).trim();
+    assert.equal(run({}), "daemon_missing");
+    assert.equal(run({ PROGRAM: program }), VERSION);
+  });
+}
+
+test("the guide's Electron app: the SDK in app.asar, the program beside it", options, () => {
+  // A folder stands in for the archive, and a few lines for Electron.
+  const resources = join(folder, "resources");
+  const app = join(resources, "app.asar");
+  const modules = join(app, "node_modules");
+  mkdirSync(resources);
+  renameSync(make("packed"), app);
+  const unpacked = join(resources, "app.asar.unpacked", "node_modules", "@daepilot");
+  mkdirSync(unpacked, { recursive: true });
+  renameSync(join(modules, "@daepilot", `bin-${target}`), join(unpacked, `bin-${target}`));
+  mkdirSync(join(modules, "electron"));
+  writeFileSync(join(modules, "electron", "package.json"), '{ "type": "module", "exports": "./index.js" }');
+  writeFileSync(
+    join(modules, "electron", "index.js"),
+    `export const app = { isPackaged: true };
+     export const ipcMain = { handle: (_, answer) => (globalThis.ask = answer) };
+     process.resourcesPath = ${JSON.stringify(resources)};`,
+  );
+  const more = `globalThis.explain = (error) => error.kind;
+    console.log(JSON.stringify(await globalThis.ask({}, "hi")));
+    await connection.close();`;
+  writeFileSync(join(app, "main.ts"), `// @ts-nocheck\n${code("electron")}\n${more}`);
+  writeFileSync(join(app, "package.json"), '{ "type": "module" }');
+  // No agent of this computer is found: that is how far it gets.
+  const user = join(folder, "user");
+  mkdirSync(user);
+  const options = { cwd: app, env: { ...env, HOME: user, USERPROFILE: user }, encoding: "utf8" } as const;
+  const said = execFileSync(process.execPath, ["main.ts"], options);
+  assert.deepEqual(JSON.parse(said), { problem: "agent_missing" });
+  assert.ok(existsSync(join(home, "bin", exe)));
 });
 
 test("an app packed without the package gives the path", options, async () => {

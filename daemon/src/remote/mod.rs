@@ -609,7 +609,7 @@ impl Remote {
         let yes = self.ctx.consent.ask(&q, &still) && still();
         self.lock().asking.remove(&who.app);
         if !yes {
-            return Err(Failure::new(ErrorKind::ConsentDenied, "the user said no"));
+            return Err(self.ctx.consent.denied());
         }
 
         let ips = self.find(lan);

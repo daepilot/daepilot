@@ -75,6 +75,10 @@ impl Consent for Dialogs {
     fn korean(&self) -> bool {
         korean()
     }
+
+    fn cannot(&self) -> Option<&'static str> {
+        cannot()
+    }
 }
 
 /// For automated runs: the answer is in a file, `allow` or anything else. Only `daemon run --consent` makes one.
@@ -329,7 +333,7 @@ fn show(text: &str, still: &dyn Fn() -> bool) -> bool {
 }
 
 /// Why nobody can be asked here, so that every question is a no.
-pub fn cannot() -> Option<&'static str> {
+fn cannot() -> Option<&'static str> {
     #[cfg(not(any(windows, target_os = "macos")))]
     {
         let set = |v: &&str| std::env::var_os(v).is_some_and(|v| !v.is_empty());

@@ -110,17 +110,21 @@ export class Link {
     this.#socket?.check();
   }
 
+  /** The app wants something new: a daemon that the user stopped may be started for it. */
+  restart(): void {
+    if (!this.#stopped || !this.#starts) return;
+    this.#stopped = false;
+    this.#hurry = true;
+    this.#wake();
+  }
+
   request<R = any>(method: string, params: object = {}, take: (result: any) => R = (r) => r as R): Promise<R> {
     return new Promise((resolve, reject) => {
       if (this.#ended) throw this.#ended;
       const call = makeCall(method, params, take, resolve, reject);
       if (this.#socket) this.#socket.send(call);
       else this.#waiting.push(call);
-      if (this.#stopped && this.#starts && NEW.has(method)) {
-        this.#stopped = false;
-        this.#hurry = true;
-        this.#wake();
-      }
+      if (NEW.has(method)) this.restart();
     });
   }
 

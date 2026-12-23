@@ -259,6 +259,12 @@ pub async fn serve(
     }
 }
 
+/// A line of its log. `println!` would end the relay when whoever reads it has gone.
+pub fn tell(line: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stdout(), "{line}");
+}
+
 /// Numbers, once a minute when they changed. No address, no id.
 async fn say(relay: &Relay) {
     let mut said = String::new();
@@ -272,7 +278,7 @@ async fn say(relay: &Relay) {
             relay.refused.load(Ordering::SeqCst),
         );
         if now != said {
-            println!("{now}");
+            tell(&now);
             said = now;
         }
     }

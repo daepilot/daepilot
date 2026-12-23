@@ -38,13 +38,18 @@ interface Shared {
 export interface RunOptions {
   /** Instructions that come before the prompt. */
   system?: string;
-  /** "claude", "codex" or "pi". Without it: the first one installed. */
+  /** An `id` of `agents()`. Without it: the first one installed that does this task strictly. */
   agent?: string;
   model?: string;
   /** The folder it may work in (needs the `folder` grant). Without it, it only answers. */
   folder?: string;
   /** The id of an earlier task whose conversation goes on. */
   continue?: string;
+  /**
+   * Takes an agent that does this task only loosely, see `AgentInfo`. The user is asked once, in a system dialog, and
+   * `run` waits for that; a no is `consent_denied`.
+   */
+  loose?: boolean;
 }
 
 export type JsonSchema = { readonly [key: string]: unknown };
