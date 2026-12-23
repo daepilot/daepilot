@@ -1057,7 +1057,9 @@ impl Module for Remote {
     fn stop(&self) {
         let mut st = self.lock();
         st.stopped = true;
-        st.shut();
+        // nobody new. Who is connected is told why it ends, after this
+        st.doors.clear();
+        st.turn_over();
     }
 }
 
