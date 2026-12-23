@@ -154,6 +154,9 @@ pub fn keep(me: Weak<Remote>, turn: u64, relay: Relay) {
         let mut said = String::new();
         loop {
             let Some(r) = me.upgrade() else { return };
+            let Some(moves) = r.with_turn(turn, |st| st.moves) else {
+                return;
+            };
             let begun = Instant::now();
             let why = r.host(turn, &relay, &dials, &mut said);
             if r.with_turn(turn, |st| (st.line, st.missed) = (None, turn))
@@ -173,16 +176,19 @@ pub fn keep(me: Weak<Remote>, turn: u64, relay: Relay) {
             let tick = r.net.tick;
             drop(r);
             let until = Instant::now() + wait;
-            while Instant::now() < until {
+            let mut hurry = false;
+            while Instant::now() < until && !hurry {
                 std::thread::sleep(tick.min(until.saturating_duration_since(Instant::now())));
-                if me
-                    .upgrade()
-                    .is_none_or(|r| r.with_turn(turn, |_| ()).is_none())
-                {
-                    return;
-                }
+                let now = me.upgrade().and_then(|r| r.with_turn(turn, |st| st.moves));
+                let Some(now) = now else { return };
+                // what the last calls met with says nothing about the network there is now
+                hurry = now != moves;
             }
-            wait = after(wait, begun.elapsed().saturating_sub(wait));
+            wait = if hurry {
+                Duration::from_secs(1)
+            } else {
+                after(wait, begun.elapsed().saturating_sub(wait))
+            };
         }
     });
 }
@@ -214,7 +220,7 @@ impl Drop for Dial {
 
 impl Remote {
     /// `f` with the state, unless it was turned on or off since.
-    fn with_turn<T>(&self, turn: u64, f: impl FnOnce(&mut State) -> T) -> Option<T> {
+    pub(super) fn with_turn<T>(&self, turn: u64, f: impl FnOnce(&mut State) -> T) -> Option<T> {
         let mut st = self.lock();
         (st.turn == turn).then(|| f(&mut st))
     }
@@ -247,13 +253,16 @@ impl Remote {
         let key = self.key()?;
         let line = Arc::new(relay.url.dial("/v1/host", DIAL)?);
         // turned off meanwhile; from here on that ends the line at once
-        if self
-            .with_turn(turn, |st| st.line = Some((line.clone(), false)))
-            .is_none()
-        {
+        let Some(moved) = self.with_turn(turn, |st| {
+            st.line = Some((line.clone(), false));
+            st.moved
+        }) else {
             return Ok(());
-        }
+        };
         let mut hello = json!({ "v": 1, "key": key.public });
+        if moved {
+            hello["moved"] = json!(true);
+        }
         if let Some(t) = &relay.token {
             hello["token"] = json!(t);
         }
@@ -271,7 +280,10 @@ impl Remote {
                 Ok(Message::Text(t)) => {
                     let v: Value = serde_json::from_str(&t).unwrap_or_default();
                     if v["ready"] == true {
-                        self.with_turn(turn, |st| st.line = Some((line.clone(), true)));
+                        self.with_turn(turn, |st| {
+                            st.line = Some((line.clone(), true));
+                            st.moved = false;
+                        });
                         let up = "the relay is connected";
                         if said != up {
                             files::log(&self.ctx.home, up);

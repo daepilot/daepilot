@@ -384,12 +384,15 @@ fn a_stranger_does_not_fill_the_log() {
     let (s, p) = paired(Limits::default());
     let mut c = Client::sealed(&p.url, &p.key).unwrap();
     let before = s.home.log().len();
-    for _ in 0..200 {
+    for n in 0..200 {
         let client = json!({ "name": "\u{200b}".repeat(100), "version": "" });
         let me = json!({ "protocol": 1, "device": "x", "token": "x", "client": client });
         assert_eq!(c.call("hello", me), kind("unauthorized"));
-        let pair = json!({ "code": "x", "name": "Phone" });
-        assert_eq!(c.call("device.pair", pair), kind("unauthorized"));
+        // these take a second each
+        if n % 80 == 0 {
+            let pair = json!({ "code": "x", "name": "Phone" });
+            assert_eq!(c.call("device.pair", pair), kind("unauthorized"));
+        }
     }
     let log = s.home.log();
     let more = &log[before..];
@@ -587,4 +590,50 @@ fn a_device_hears_where_the_daemon_is_now() {
     // no app is told: nothing came before the answer to this
     app.call("test.echo", json!(1)).unwrap();
     assert!(app.events.is_empty());
+}
+
+/// The network is back: the relay is called at once, however long the wait had become.
+#[test]
+fn back_in_a_network_it_calls_the_relay_at_once() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let (tx, calls) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        // hung up on, each of them
+        while listener.accept().is_ok() && tx.send(Instant::now()).is_ok() {}
+    });
+    let s = Site::new(Limits::default());
+    let next = || calls.recv_timeout(MAX).unwrap();
+    s.enable(json!({ "relay": url }));
+    // after 1, 2 and 4 s; the next one would be 8 s later
+    let mut last = next();
+    for _ in 0..3 {
+        last = next();
+    }
+    let mine = std::mem::take(&mut *s.outgoing.lock().unwrap());
+    std::thread::sleep(Duration::from_millis(100));
+    *s.outgoing.lock().unwrap() = mine;
+    let again = next();
+    assert!(again - last < Duration::from_secs(4), "{:?}", again - last);
+    // and the waits start small again
+    let after = next() - again;
+    assert!(after < Duration::from_secs(4), "{after:?}");
+    // the computer slept
+    let last = next();
+    s.slept.fetch_add(3600, Ordering::SeqCst);
+    assert!(next() - last < Duration::from_secs(3));
+}
+
+#[test]
+fn a_refused_pairing_takes_a_while() {
+    let (s, p) = paired(Limits::default());
+    let mut c = Client::sealed(&p.url, &p.key).unwrap();
+    let begun = Instant::now();
+    for _ in 0..2 {
+        let wrong = json!({ "code": "AAAAAAAAAAAAAAAAAAAAAA", "name": "x" });
+        assert_eq!(c.call("device.pair", wrong), kind("unauthorized"));
+    }
+    assert!(begun.elapsed() >= Duration::from_secs(2));
+    // others aren't held up, and the right code still counts
+    Phone::pair(&s, 0);
 }

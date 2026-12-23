@@ -147,7 +147,7 @@ export class FakeDaemon {
   }
 
   invite(app: string, grants: Grant[], urls = [this.sealedUrl]): Invite {
-    const code = randomBytes(5).toString("hex");
+    const code = randomBytes(16).toString("base64url");
     this.#codes.set(code, { app, grants });
     const { key } = this;
     const link = `daepilot://pair#${Buffer.from(JSON.stringify({ v: 1, code, key, urls })).toString("base64url")}`;

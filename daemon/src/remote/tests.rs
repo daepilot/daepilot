@@ -39,6 +39,8 @@ fn remote(
             find: Box::new(Vec::new),
             of_it,
         },
+        outgoing: Box::new(Vec::new),
+        clock: Box::new(SystemTime::now),
         look: quick,
         tick: quick,
         autostart: None,
@@ -144,6 +146,7 @@ fn off_until_the_person_says_yes() {
         s.call(&app("a"), "remote.enable", json!({})),
         Err(ErrorKind::ConsentDenied)
     );
+    s.r.lock().refused.clear();
     // the app leaves before the person decides
     *s.w.person.yes.lock().unwrap() = None;
     std::thread::scope(|t| {
@@ -259,10 +262,7 @@ fn a_code_works_once() {
         .call(&app("a"), "remote.invite", json!({ "grants": ["run"] }))
         .unwrap();
     let code = invite["code"].as_str().unwrap();
-    assert!(
-        code.len() == CODE && code.bytes().all(|b| LETTERS.contains(&b)),
-        "{code}"
-    );
+    assert_eq!(URL_SAFE_NO_PAD.decode(code).unwrap().len(), 16);
     let left = invite["expiresAt"].as_u64().unwrap() - safe::now_ms();
     assert!(
         (290_000..=300_000).contains(&left)
@@ -279,9 +279,7 @@ fn a_code_works_once() {
             ErrorKind::Invalid
         );
     }
-    // as somebody types it
-    let typed = format!("{}-{} ", code[..5].to_lowercase(), &code[5..]);
-    let got = s.pair(&typed).unwrap();
+    let got = s.pair(code).unwrap();
     assert_eq!(
         (&got["app"], &got["grants"]),
         (&json!("a"), &json!(["run"]))
@@ -294,27 +292,19 @@ fn a_code_works_once() {
 }
 
 #[test]
-fn a_code_is_gone_after_five_wrong_ones_or_five_minutes() {
+fn a_code_holds_five_minutes_and_nobody_can_spoil_it() {
     let s = Scene::on();
-    let code = s.code(&[Grant::Run]);
-    for _ in 0..TRIES - 1 {
-        assert_eq!(s.pair("AAAAAAAAAA"), Err(ErrorKind::Unauthorized));
-    }
-    s.pair(&code).unwrap();
-    // counted for each code there is, whoever tries
+    // whoever tries, however often: others can pair
     let mine = s.code(&[Grant::Run]);
-    let theirs = s
-        .call(&app("b"), "remote.invite", json!({ "grants": ["run"] }))
-        .unwrap()["code"]
-        .clone();
-    for _ in 0..TRIES {
-        assert_eq!(s.pair(""), Err(ErrorKind::Unauthorized));
+    let invite = s.call(&app("b"), "remote.invite", json!({ "grants": ["run"] }));
+    let theirs = invite.unwrap()["code"].as_str().unwrap().to_string();
+    for wrong in ["", "AAAAAAAAAA", &mine[1..], &mine.to_uppercase()] {
+        for _ in 0..50 {
+            assert_eq!(s.pair(wrong), Err(ErrorKind::Unauthorized));
+        }
     }
-    assert_eq!(s.pair(&mine), Err(ErrorKind::Unauthorized));
-    assert_eq!(
-        s.pair(theirs.as_str().unwrap()),
-        Err(ErrorKind::Unauthorized)
-    );
+    assert_eq!(s.pair(&mine).unwrap()["app"], "a");
+    assert_eq!(s.pair(&theirs).unwrap()["app"], "b");
     // a new one takes the place of the last
     let (old, new) = (s.code(&[Grant::Run]), s.code(&[Grant::Run]));
     assert_eq!(s.pair(&old), Err(ErrorKind::Unauthorized));
@@ -327,11 +317,51 @@ fn a_code_is_gone_after_five_wrong_ones_or_five_minutes() {
 }
 
 #[test]
-fn codes_use_every_letter_and_differ() {
-    let codes: HashSet<String> = (0..500).map(|_| new_code()).collect();
-    assert_eq!(codes.len(), 500);
-    let used: HashSet<char> = codes.iter().flat_map(|c| c.chars()).collect();
-    assert_eq!(used.len(), LETTERS.len());
+fn after_a_no_the_person_has_peace() {
+    let s = Scene::new();
+    let ask = |who: &str| s.call(&app(who), "remote.enable", json!({}));
+    *s.w.person.yes.lock().unwrap() = Some(false);
+    assert_eq!(ask("a"), Err(ErrorKind::ConsentDenied));
+    *s.w.person.yes.lock().unwrap() = Some(true);
+    assert_eq!(ask("a"), Err(ErrorKind::ConsentDenied));
+    assert_eq!(s.w.asked(), 1);
+    // that no was for this app
+    ask("b").unwrap();
+    s.call(&app("b"), "remote.disable", json!({})).unwrap();
+    assert_eq!(ask("a"), Err(ErrorKind::ConsentDenied));
+    // (a computer just started has no time that long ago)
+    match Instant::now().checked_sub(LATER) {
+        Some(before) => s.r.lock().refused.insert("a".into(), before),
+        None => s.r.lock().refused.remove("a"),
+    };
+    ask("a").unwrap();
+    assert_eq!(s.w.asked(), 3);
+}
+
+/// `daepilot remote reset`
+#[test]
+fn starting_over() {
+    let s = Scene::on();
+    let (id, token) = s.phone();
+    let key = s.r.key().unwrap().public.clone();
+    s.r.stop();
+    assert_eq!(reset(&s.w.home).unwrap(), 1);
+    let (r, _came) = remote(&s.w, &s.ips, |ip| ip.is_loopback());
+    r.started();
+    let status = r.call(&app("a"), "remote.status", json!({})).unwrap()["remote"].take();
+    assert_eq!(
+        (&status["enabled"], &status["urls"]),
+        (&json!(false), &json!([]))
+    );
+    assert_ne!(status["key"], json!(key));
+    assert!(r.hello(&id, &token).is_none());
+    r.call(&app("a"), "remote.enable", json!({})).unwrap();
+    assert!(r.hello(&id, &token).is_none());
+    r.stop();
+    // files nobody can read any more
+    std::fs::write(s.w.home.join("devices.json"), "{").unwrap();
+    std::fs::write(s.w.home.join("remote.key"), "?").unwrap();
+    assert_eq!(reset(&s.w.home).unwrap(), 0);
 }
 
 #[test]
@@ -466,6 +496,8 @@ fn wide(w: &World, autostart: Autostart) -> Arc<Remote> {
             find: Box::new(|| vec![HERE]),
             of_it,
         },
+        outgoing: Box::new(Vec::new),
+        clock: Box::new(SystemTime::now),
         look: quick,
         tick: quick,
         autostart: Some(autostart),
@@ -526,7 +558,9 @@ fn other_options_are_asked_for_again_and_take_the_place_of_the_old() {
             && detail.contains("private network")
             && detail.contains("127.0.0.1")
             && detail.contains("starts with the computer")
-            && !detail.contains("relay"),
+            && detail.contains("without asking you again")
+            && !detail.contains("relay")
+            && !detail.contains("No longer"),
         "{detail}"
     );
     // the same, or nothing said: nothing to ask
@@ -561,6 +595,14 @@ fn other_options_are_asked_for_again_and_take_the_place_of_the_old() {
         enable(&r, json!({ "lan": false })),
         Err(ErrorKind::ConsentDenied)
     );
+    let (_, _, detail) = asked(3).unwrap();
+    let (_, gone) = detail.split_once("No longer:").expect("what goes away");
+    let (gone, _) = gone.split_once("If you allow it:").unwrap();
+    assert!(
+        gone.contains("private network") && !gone.contains("relay"),
+        "{gone}"
+    );
+    r.lock().refused.clear();
     *w.person.yes.lock().unwrap() = Some(true);
     assert_eq!(enable(&r, json!({})).unwrap(), both);
     // a port somebody has: likewise
@@ -611,6 +653,7 @@ fn it_starts_with_the_computer_while_it_is_on() {
     *w.person.yes.lock().unwrap() = Some(false);
     enable(&r, json!({ "lan": true })).unwrap_err();
     assert!(!starts());
+    r.lock().refused.clear();
     *w.person.yes.lock().unwrap() = Some(true);
     enable(&r, json!({ "lan": true })).unwrap();
     assert!(starts());
@@ -670,18 +713,32 @@ fn the_question_in_korean() {
     let mut ctx = w.ctx();
     ctx.consent = Arc::new(Korean);
     let r = Remote::new(ctx, Arc::new(|_, _| {}));
-    let relay = Relay {
-        url: Url::parse("wss://r.example.com").unwrap(),
-        token: None,
+    let ways = |lan, relay: &str| Ways {
+        lan,
+        relay: Url::parse(relay),
     };
-    let ips = [(HERE, false)];
-    let q = r.question(&app("a"), &ips, true, Some(&relay));
+    let had = ways(false, "wss://old.example.com");
+    let will = ways(true, "wss://r.example.com");
+    let q = r.question(&app("a"), &[(HERE, false)], &had, &will);
     assert!(q.text.contains("허락할까요?"));
-    // Tailscale, the private networks, the relay. Not the usual home: nothing about starting
-    assert_eq!(q.detail.lines().count(), 3, "{}", q.detail);
-    for part in ["(지금은 없음)", "(127.0.0.1)", "(wss://r.example.com)"] {
+    for part in [
+        "(지금은 없음)",
+        "(127.0.0.1)",
+        "(wss://r.example.com)",
+        "없어지는 길:\n- 중계 서버를 거쳐서 (wss://old.example.com)\n",
+        "다시 묻지 않고",
+        "모든 앱에",
+    ] {
         assert!(q.detail.contains(part), "{}", q.detail);
     }
+    // not the usual home: nothing about starting
+    assert!(!q.detail.contains("컴퓨터를 켜면"));
+    // a dialog leaves out the middle of a long one
+    assert!(
+        q.detail.lines().count() <= 20 && q.detail.len() < 1500,
+        "{}",
+        q.detail.len()
+    );
 }
 
 #[test]

@@ -5,6 +5,7 @@ mod start;
 
 use crate::consent::{Dialogs, FromFile};
 use crate::module::Consent;
+use crate::remote;
 use crate::safe;
 use crate::server::{self, Limits, Options, Refused, VERSION, files};
 use link::Link;
@@ -23,6 +24,9 @@ Usage: daepilot <command>
   daemon run                run it here, in this terminal
   apps                      the apps you allowed
   apps remove <id>          take back what you allowed an app
+  remote reset              a phone is lost, or a key: turn remote access off,
+                            remove all devices and make a new key. The daemon
+                            restarts, which ends what it runs
   --version, --help
 
 Its files are in ~/.daepilot, or in the folder DAEPILOT_HOME names.";
@@ -40,6 +44,7 @@ enum Command {
     Status,
     Apps,
     Remove(String),
+    Reset,
 }
 
 fn parse(args: &[String]) -> Result<Command, String> {
@@ -58,6 +63,7 @@ fn parse(args: &[String]) -> Result<Command, String> {
         ["daemon", "status"] => Command::Status,
         ["apps"] => Command::Apps,
         ["apps", "remove", id] => Command::Remove(id.to_string()),
+        ["remote", "reset"] => Command::Reset,
         other => return Err(format!("unknown command: {}\n\n{HELP}", other.join(" "))),
     })
 }
@@ -144,6 +150,7 @@ fn on_home(c: Command, home: &Path, named: bool) -> Result<String, String> {
             Link::open(home)?.call("app.remove", json!({ "app": id }))?;
             Ok(format!("{id} is removed"))
         }
+        Command::Reset => reset(home),
         Command::Help | Command::Version => Ok(String::new()),
     }
 }
@@ -256,6 +263,49 @@ fn stop(home: &Path, when_idle: bool) -> Result<String, String> {
         std::thread::sleep(Duration::from_millis(20));
     }
     Ok("the daemon stopped".into())
+}
+
+/// Not a method of the daemon: an app has no business here, and it works when the daemon doesn't. The daemon has it all
+/// in its memory, so it's stopped, and its lock keeps out the one an app may start meanwhile.
+fn reset(home: &Path) -> Result<String, String> {
+    if !home.is_dir() {
+        return Ok("there is nothing to reset".into());
+    }
+    let ran = files::lock_held(home);
+    let until = Instant::now() + Duration::from_secs(60);
+    let lock = loop {
+        // it may end by itself meanwhile
+        if files::lock_held(home)
+            && let Err(e) = stop(home, false)
+            && files::lock_held(home)
+        {
+            return Err(format!("nothing is reset: {e}"));
+        }
+        match files::take_lock(home).map_err(|e| e.to_string())? {
+            Some(lock) => break lock,
+            None if Instant::now() > until => {
+                return Err("nothing is reset: a daemon keeps running".into());
+            }
+            None => {}
+        }
+    };
+    let done = remote::reset(home);
+    drop(lock);
+    let again = if ran {
+        start::start(home).map(|_| ())
+    } else {
+        Ok(())
+    };
+    let n = done.map_err(|e| e.to_string())?;
+    again.map_err(|e| format!("it is reset, but the daemon doesn't start again: {e}"))?;
+    let devices = if n == 1 {
+        "1 device is"
+    } else {
+        &format!("{n} devices are")
+    };
+    Ok(format!(
+        "remote access is off, {devices} removed, and there is a new key. To use a device again, turn it on in the app and pair it"
+    ))
 }
 
 #[cfg(test)]

@@ -12,7 +12,7 @@ use std::io::{BufReader, Write};
 use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 struct Yes;
 
@@ -46,6 +46,10 @@ pub struct Site {
     pub ips: Arc<Mutex<Vec<IpAddr>>>,
     /// its Tailscale addresses
     pub tailnet: Arc<Mutex<Vec<IpAddr>>>,
+    /// the address it calls from
+    pub outgoing: Arc<Mutex<Vec<IpAddr>>>,
+    /// seconds its computer slept
+    pub slept: Arc<AtomicUsize>,
     /// calls of `test.echo`
     pub calls: Arc<AtomicUsize>,
     /// app `one`'s
@@ -60,6 +64,8 @@ impl Site {
             limits,
             ips: Arc::new(Mutex::new(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)])),
             tailnet: Arc::default(),
+            outgoing: Arc::new(Mutex::new(vec!["10.0.0.1".parse().unwrap()])),
+            slept: Arc::default(),
             calls: Arc::default(),
             token: String::new(),
             home: Home::new(),
@@ -72,6 +78,7 @@ impl Site {
     pub fn start(&mut self) {
         let (calls, ips) = (self.calls.clone(), self.ips.clone());
         let tailnet = self.tailnet.clone();
+        let (outgoing, slept) = (self.outgoing.clone(), self.slept.clone());
         let modules = move |ctx: Ctx, accept: Accept| {
             let echo = Arc::new(Echo(calls, ctx.clone()));
             let processes = Processes::new(ctx.clone());
@@ -85,6 +92,10 @@ impl Site {
                     find: Box::new(move || ips.lock().unwrap().clone()),
                     of_it: |ip| ip.is_loopback(),
                 },
+                outgoing: Box::new(move || outgoing.lock().unwrap().clone()),
+                clock: Box::new(move || {
+                    SystemTime::now() + Duration::from_secs(slept.load(Ordering::SeqCst) as u64)
+                }),
                 look: quick,
                 tick: quick,
                 autostart: None,

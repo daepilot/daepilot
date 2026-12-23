@@ -25,6 +25,8 @@ const NEW_WORK: [&str; 3] = ["process.start", "task.run", "extension.start"];
 /// Connections waiting for their `hello`, by `Way`, and the largest message of one.
 const STRANGERS_MAX: [usize; 4] = [256, 32, 32, 32];
 const STRANGER_MESSAGE_MAX: usize = 64 * 1024;
+/// How long a refused `device.pair` takes.
+const REFUSED: Duration = Duration::from_secs(1);
 /// Refusals in the log per minute, for all who come over the network.
 const REFUSALS_MAX: usize = 10;
 /// Connections of one app, one device, one extension: each has threads and a queue.
@@ -589,6 +591,8 @@ fn pair(server: &Server, conn: &Conn, params: Value) -> Answer {
         .ok_or_else(|| unauthorized("pairing refused"))?;
     gate.pair(&p.code, name).map_err(|e| {
         log_refusal(server, conn, &format!("pairing refused: {e}"));
+        // on the connection's own thread. With the places there are for strangers that is a limit for them all
+        std::thread::sleep(REFUSED);
         unauthorized("pairing refused")
     })
 }

@@ -4,7 +4,7 @@ mod common;
 
 use common::{Client, Home, MAX, kind, wait_for};
 use daepilot::server::{files, ws};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
@@ -437,4 +437,52 @@ fn a_client_that_never_reads_slows_nobody_down() {
         "{:?}",
         begun.elapsed()
     );
+}
+
+/// A phone is lost: one command, whether the daemon runs or not.
+#[test]
+fn remote_access_starts_over() {
+    let d = run();
+    let (home, _stopped) = (&d.home, Stopped(&d.home));
+    let token = home.register("one", json!(["remote"]));
+    let connect = || {
+        let mut c = home.connect();
+        c.hello("one", &token).unwrap();
+        c
+    };
+    let mut app = connect();
+    let key = |app: &mut Client| {
+        let status = app.call("remote.status", json!({})).unwrap();
+        status["remote"]["key"].as_str().unwrap().to_string()
+    };
+    let old = key(&mut app);
+    // as if one had been paired; nothing here opens a network
+    let kept = json!({ "enabled": false, "by": "one", "port": 1, "devices": [{
+        "id": "p", "name": "Phone", "app": "one", "grants": [], "tokenHash": "x", "pairedAt": 1, "seenAt": 1 }] });
+    let file = home.0.join("devices.json");
+    std::fs::write(&file, kept.to_string()).unwrap();
+
+    let (ok, text) = output(home, &["remote", "reset"]);
+    assert!(
+        ok && text.contains("1 device") && text.contains("new key"),
+        "{text}"
+    );
+    assert!(app.ended());
+    let kept: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(
+        (&kept["enabled"], &kept["devices"]),
+        (&json!(false), &json!([]))
+    );
+    // the daemon is there again
+    let (ok, _) = output(home, &["daemon", "status"]);
+    assert!(ok);
+    assert_ne!(key(&mut connect()), old);
+    let first = std::fs::read(home.0.join("remote.key")).unwrap();
+    assert!(output(home, &["daemon", "stop"]).0);
+
+    // without one: none is started
+    let (ok, text) = output(home, &["remote", "reset"]);
+    assert!(ok && text.contains("0 devices"), "{text}");
+    assert!(!files::lock_held(&home.0));
+    assert_ne!(first, std::fs::read(home.0.join("remote.key")).unwrap());
 }
