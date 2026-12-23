@@ -83,6 +83,11 @@ fn environment(req: &ProcessStart) -> Env {
         // Windows keeps each drive's folder in hidden variables called `=C:`
         None => std::env::vars_os()
             .filter(|(k, _)| !k.to_string_lossy().starts_with('='))
+            .map(|(k, v)| {
+                let path = cfg!(unix) && k == "PATH";
+                let v = if path { crate::path::path() } else { v };
+                (k, v)
+            })
             .collect(),
     };
     for (k, v) in &req.env {

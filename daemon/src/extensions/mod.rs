@@ -578,6 +578,9 @@ impl Extensions {
         cmd.env("DAEPILOT_URL", url)
             .env("DAEPILOT_EXTENSION", &r.name)
             .env("DAEPILOT_TOKEN", token);
+        if cfg!(unix) {
+            cmd.env("PATH", crate::path::path());
+        }
         let (mut child, tree) = tree::spawn(&mut cmd)?;
         let tree = Arc::new(tree);
         let (read, done) = channel::<()>();

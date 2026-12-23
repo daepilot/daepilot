@@ -2,13 +2,13 @@
 
 pub(crate) mod install;
 mod link;
-mod path;
 mod start;
 mod uninstall;
 
 use crate::autostart;
 use crate::consent::{Dialogs, FromFile};
 use crate::module::Consent;
+use crate::path;
 use crate::remote;
 use crate::safe;
 use crate::server::{self, Limits, Options, Refused, VERSION, files};
@@ -236,13 +236,10 @@ fn serve(home: &Path, named: bool, file: Option<PathBuf>) -> Result<String, Stri
     // a new one wouldn't know of it, and would ask in a dialog
     let alone = file.is_some();
     let file = file.or_else(answers_from);
+    let answered = file.is_some();
     let consent: Arc<dyn Consent> = match file {
         None => {
             autostart::serves(home);
-            // one that finds another running has no use for it
-            if !files::lock_held(home) {
-                path::complete(home);
-            }
             Arc::new(Dialogs::default())
         }
         Some(file) => {
@@ -275,6 +272,10 @@ fn serve(home: &Path, named: bool, file: Option<PathBuf>) -> Result<String, Stri
         modules: Box::new(crate::wiring::modules),
         limits: Limits::default(),
     };
+    // before the extensions start. Never in a test: it runs the user's own files
+    if !answered {
+        path::ask_ahead(home);
+    }
     match server::serve(home, options) {
         Ok(daemon) => {
             install::tidy(home);

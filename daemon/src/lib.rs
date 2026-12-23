@@ -5,6 +5,7 @@ pub mod cli;
 pub mod consent;
 pub mod extensions;
 pub mod module;
+pub mod path;
 pub mod peer;
 pub mod process;
 pub mod remote;

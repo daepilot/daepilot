@@ -4,36 +4,44 @@
 //! Linux and macOS only. What Windows starts at login has the PATH from the registry.
 
 use crate::safe;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-/// Who starts the daemon waits meanwhile.
-const MAX: Duration = Duration::from_secs(5);
+/// Long: at login everything starts at once. Only who needs a program in these first seconds waits.
+const MAX: Duration = Duration::from_secs(10);
 /// Around the answer: what else these files print is of no interest.
 const AROUND: &str = "daepilot:path:";
 
-/// Puts what the user's shell has first. Called before the daemon has a second thread.
-pub fn complete(home: &Path) {
+/// The home of a daemon whose shell is to be asked.
+static HOME: OnceLock<PathBuf> = OnceLock::new();
+static MORE: OnceLock<Option<String>> = OnceLock::new();
+
+/// Asks the user's shell in the background: the daemon doesn't wait for it.
+pub fn ask_ahead(home: &Path) {
     // in a terminal it's complete
-    if !cfg!(unix) || std::env::var_os("TERM").is_some() {
-        return;
-    }
-    let Some(shell) = std::env::var_os("SHELL").map(PathBuf::from) else {
-        return;
-    };
-    let has = std::env::var_os("PATH").unwrap_or_default();
-    if let Some(more) = asked(&shell, home, MAX)
-        && let Ok(all) = std::env::join_paths(both(&more, &has))
-    {
-        // SAFETY: there is no other thread
-        unsafe { std::env::set_var("PATH", all) };
+    if cfg!(unix) && std::env::var_os("TERM").is_none() && HOME.set(home.into()).is_ok() {
+        std::thread::spawn(path);
     }
 }
 
-fn both(first: &str, then: &std::ffi::OsStr) -> Vec<PathBuf> {
+/// The PATH to look for programs in, and for what the daemon starts. What the shell has comes first. Waits for its
+/// answer if that isn't there yet.
+pub fn path() -> OsString {
+    let has = std::env::var_os("PATH").unwrap_or_default();
+    let more = HOME.get().and_then(|home| {
+        let ask = || asked(Path::new(&std::env::var_os("SHELL")?), home, MAX);
+        MORE.get_or_init(ask).as_ref()
+    });
+    more.and_then(|more| std::env::join_paths(both(more, &has)).ok())
+        .unwrap_or(has)
+}
+
+fn both(first: &str, then: &OsStr) -> Vec<PathBuf> {
     let mut all: Vec<PathBuf> = vec![];
     for dir in std::env::split_paths(first).chain(std::env::split_paths(then)) {
         if dir.is_absolute() && !all.contains(&dir) {
