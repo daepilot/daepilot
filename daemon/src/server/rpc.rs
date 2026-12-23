@@ -379,6 +379,10 @@ fn hello(server: &Server, conn: &Conn, params: Value) -> Answer {
             }
             Ok(result)
         }
+        // its part lets nobody in any more, and a device takes a refusal for the end of its pairing
+        Err(_) if h.device.is_some() && server.stopping() => {
+            Err(Failure::new(ErrorKind::Draining, "the daemon is stopping"))
+        }
         Err(why) => {
             // the reason is for the user's log, not for who asks
             let line = format!("connection {}: hello refused, {why} ({client})", conn.id);

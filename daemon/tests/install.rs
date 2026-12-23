@@ -4,24 +4,12 @@ mod common;
 #[path = "common/place.rs"]
 mod place;
 
-use common::{Client, wait_for};
+use common::{goodbye, wait_for};
 use daepilot::server::{VERSION, files};
 use place::{EXE, Place, like, mine, said};
 use serde_json::json;
-use std::io::Read;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
-
-/// The code the daemon ends a connection with.
-fn goodbye(mut c: Client) -> u16 {
-    let mut got = vec![];
-    // Windows may end it with an error after the last byte
-    let _ = c.socket.read_to_end(&mut got);
-    match got.as_slice() {
-        [.., 0x88, 2, a, b] => u16::from_be_bytes([*a, *b]),
-        _ => panic!("no close frame: {got:?}"),
-    }
-}
 
 /// A command that runs until it's killed.
 fn endless() -> Vec<&'static str> {

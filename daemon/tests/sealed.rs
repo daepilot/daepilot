@@ -419,6 +419,24 @@ fn a_restart_changes_nothing_for_a_device() {
     assert!(p.connect().is_some());
 }
 
+/// However long the daemon's parts need for it.
+#[test]
+fn a_device_is_told_that_the_user_stopped_the_daemon() {
+    let (mut s, p) = paired(Limits::default());
+    s.stops.store(1000, Ordering::SeqCst);
+    let c = p.connect().unwrap();
+    let mut late = Client::sealed(&p.url, &p.key).unwrap();
+    s.home.cli().call("daemon.stop", json!({})).unwrap();
+    let stops = s.stops.clone();
+    std::thread::scope(|scope| {
+        scope.spawn(|| s.stop());
+        wait_for("the slow part", || stops.load(Ordering::SeqCst) == 0);
+        // one that comes meanwhile: its pairing is as good as before
+        assert_eq!(p.hello(&mut late), kind("draining"));
+    });
+    assert_eq!(common::goodbye(c), daepilot_protocol::CLOSE_STOPPED);
+}
+
 // ---- a relay that isn't honest ----
 
 /// Turns the relay on besides the private addresses, and waits until `is`.

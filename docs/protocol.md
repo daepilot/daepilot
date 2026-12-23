@@ -78,7 +78,7 @@ Only these are answered on a new connection. The rest get `unauthorized`. A conn
 - The daemon asks the OS which executable is at the other end of a local connection and keeps it with the app. A later `hello` from another executable is `unauthorized`: the client registers again. When the OS can't tell, `hello` is refused. An AppImage runs from another place at each start, so there the user is asked each time.
 - After `app.register` or `device.pair` the connection still has to say `hello`.
 - An app, a device and an extension have at most 64 connections each; `hello` on one more is `invalid`.
-- `hello` and `device.pair` never say which part was wrong.
+- `hello` and `device.pair` never say which part was wrong. A device takes `unauthorized` as the end of its pairing; a daemon that is just stopping answers its `hello` with `draining`.
 
 ## Grants
 

@@ -261,3 +261,14 @@ impl Client {
 pub fn kind(k: &str) -> Result<Value, String> {
     Err(k.into())
 }
+
+/// The code the daemon ends a connection with.
+pub fn goodbye(mut c: Client) -> u16 {
+    let mut got = vec![];
+    // Windows may end it with an error after the last byte
+    let _ = c.socket.read_to_end(&mut got);
+    match got.as_slice() {
+        [.., 0x88, 2, a, b] => u16::from_be_bytes([*a, *b]),
+        _ => panic!("no close frame: {got:?}"),
+    }
+}

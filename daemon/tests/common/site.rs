@@ -23,7 +23,7 @@ impl Consent for Yes {
 }
 
 /// Gives back what it gets, and counts.
-struct Echo(Arc<AtomicUsize>, Ctx);
+struct Echo(Arc<AtomicUsize>, Ctx, Arc<AtomicUsize>);
 
 impl Module for Echo {
     fn methods(&self) -> &'static [Method] {
@@ -36,6 +36,11 @@ impl Module for Echo {
             while self.1.out.to_conn(who.conn, "test.much", much.clone()) {}
         }
         Ok(params)
+    }
+    fn stop(&self) {
+        std::thread::sleep(Duration::from_millis(
+            self.2.swap(0, Ordering::SeqCst) as u64
+        ));
     }
 }
 
@@ -52,6 +57,8 @@ pub struct Site {
     pub slept: Arc<AtomicUsize>,
     /// calls of `test.echo`
     pub calls: Arc<AtomicUsize>,
+    /// milliseconds one of its parts, the last one, needs to stop: 0 once it began
+    pub stops: Arc<AtomicUsize>,
     /// app `one`'s
     token: String,
     pub home: Home,
@@ -67,6 +74,7 @@ impl Site {
             outgoing: Arc::new(Mutex::new(vec!["10.0.0.1".parse().unwrap()])),
             slept: Arc::default(),
             calls: Arc::default(),
+            stops: Arc::default(),
             token: String::new(),
             home: Home::new(),
         };
@@ -77,10 +85,11 @@ impl Site {
 
     pub fn start(&mut self) {
         let (calls, ips) = (self.calls.clone(), self.ips.clone());
+        let stops = self.stops.clone();
         let tailnet = self.tailnet.clone();
         let (outgoing, slept) = (self.outgoing.clone(), self.slept.clone());
         let modules = move |ctx: Ctx, accept: Accept| {
-            let echo = Arc::new(Echo(calls, ctx.clone()));
+            let echo = Arc::new(Echo(calls, ctx.clone(), stops));
             let processes = Processes::new(ctx.clone());
             let quick = Duration::from_millis(5);
             let around = Around {
