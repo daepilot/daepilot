@@ -145,6 +145,9 @@ impl DeviceGate for Gates {
             grants,
         })
     }
+    fn urls(&self, _: u64) -> Vec<String> {
+        vec!["ws://there".into()]
+    }
     fn pair(&self, code: &str, name: &str) -> Result<Value, Failure> {
         if code != "good" {
             return Err(Failure::new(ErrorKind::NotFound, "the code is unknown"));
@@ -192,7 +195,7 @@ fn start(limits: Limits) -> Test {
         *m.lock().unwrap() = Some(fake.clone());
         std::thread::spawn(move || {
             for s in network.incoming().flatten() {
-                accept(s);
+                accept(false, daepilot::server::plain(s));
             }
         });
         Modules {
@@ -479,6 +482,7 @@ fn an_extension_and_a_device() {
         (&h["app"], &h["grants"]),
         (&json!("ext:x"), &json!(["run"]))
     );
+    assert!(h.get("urls").is_none());
 
     let device = json!({ "protocol": 1, "device": "phone", "token": "good" });
     let mut c = Client::to(t.network, "").unwrap();
@@ -513,10 +517,10 @@ fn an_extension_and_a_device() {
             .is_ok()
     );
     // no more than its app has, and never `remote`
-    assert_eq!(
-        c.call("hello", device).unwrap()["grants"],
-        json!(["process"])
-    );
+    let h = c.call("hello", device).unwrap();
+    assert_eq!(h["grants"], json!(["process"]));
+    // and it hears where the daemon is
+    assert_eq!(h["urls"], json!(["ws://there"]));
     assert!(c.call("fake.echo", json!("x".repeat(100_000))).is_ok());
 }
 

@@ -6,14 +6,17 @@
 pub mod apps;
 pub mod files;
 pub mod hub;
+pub mod line;
 mod rpc;
 pub mod ws;
 
-use crate::module::{Accept, Consent, Ctx, DeviceGate, ExtensionGate, Module};
+use crate::module::{Accept, Consent, Ctx, DeviceGate, ExtensionGate, Module, Opens};
 use crate::safe;
 use daepilot_protocol::{ErrorKind, Failure, Grant, PROTOCOL};
 use files::Info;
 use hub::Hub;
+use line::Line;
+use rpc::Way;
 use std::collections::HashMap;
 use std::fs::File;
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
@@ -22,6 +25,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+use ws::Serves;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -107,8 +111,8 @@ pub(crate) struct Server {
     draining: AtomicBool,
     /// new work being handed over right now
     starting: AtomicUsize,
-    /// connections that haven't said `hello`: from this computer, from the network
-    strangers: [AtomicUsize; 2],
+    /// connections that haven't said `hello`, by `rpc::Way`
+    strangers: [AtomicUsize; 3],
     /// `daemon.stop` was called: stops once it's answered
     stop_asked: AtomicBool,
     stop: Mutex<bool>,
@@ -220,6 +224,17 @@ impl Server {
     }
 }
 
+/// `/v1` and nothing else, on a socket just accepted.
+pub fn plain(socket: TcpStream) -> Opens {
+    Box::new(move |max| {
+        let line = Line::new(socket, max)?;
+        let (_, rest) = ws::accept(&line, Serves::Plain)?;
+        line.unread(rest);
+        line.until(None);
+        Ok(Box::new(line))
+    })
+}
+
 /// A thread that isn't waited for. One that can't be started is lost, not the daemon.
 fn spawn(f: impl FnOnce() + Send + 'static) -> bool {
     thread::Builder::new().spawn(f).is_ok()
@@ -250,9 +265,10 @@ pub fn serve(home: &Path, options: Options) -> Result<Daemon, Refused> {
     let mut started = vec![];
     let server = Arc::new_cyclic(|me: &Weak<Server>| {
         let me = me.clone();
-        let accept: Accept = Arc::new(move |s| {
+        let accept: Accept = Arc::new(move |relay, opens| {
+            let way = if relay { Way::Relay } else { Way::Network };
             if let Some(server) = me.upgrade() {
-                spawn(move || rpc::speak(&server, s, true));
+                spawn(move || rpc::speak(&server, opens, way));
             }
         });
         let ctx = Ctx {
@@ -298,7 +314,7 @@ pub fn serve(home: &Path, options: Options) -> Result<Daemon, Refused> {
             match conn {
                 Ok(c) => {
                     let s = s.clone();
-                    spawn(move || rpc::speak(&s, c, false));
+                    spawn(move || rpc::speak(&s, plain(c), Way::Here));
                 }
                 // out of handles: they come back
                 Err(_) => thread::sleep(Duration::from_millis(50)),

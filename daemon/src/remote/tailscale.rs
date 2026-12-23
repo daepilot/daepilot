@@ -25,11 +25,11 @@ pub fn in_range(ip: IpAddr) -> bool {
 
 /// A network interface that is up.
 #[derive(Debug, Default)]
-struct Interface {
-    name: String,
+pub struct Interface {
+    pub name: String,
     /// virtual (Windows) or point-to-point (elsewhere): not a network card
-    tunnel: bool,
-    ips: Vec<IpAddr>,
+    pub tunnel: bool,
+    pub ips: Vec<IpAddr>,
 }
 
 fn is_tailscale(os: &str, i: &Interface) -> bool {
@@ -91,7 +91,7 @@ use windows_sys::Win32::Networking::WinSock::{
 };
 
 #[cfg(unix)]
-fn interfaces() -> Vec<Interface> {
+pub fn interfaces() -> Vec<Interface> {
     let mut all: Vec<Interface> = vec![];
     // SAFETY: the list is read only between getifaddrs and freeifaddrs
     unsafe {
@@ -125,7 +125,7 @@ fn interfaces() -> Vec<Interface> {
 }
 
 #[cfg(windows)]
-fn interfaces() -> Vec<Interface> {
+pub fn interfaces() -> Vec<Interface> {
     use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS};
     use windows_sys::Win32::NetworkManagement::IpHelper::*;
     use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;

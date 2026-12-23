@@ -4,14 +4,13 @@ use super::apps::{NAME_MAX, valid_id, valid_name};
 use super::hub::Conn;
 use super::ws::{self, End, Message};
 use super::{Server, VERSION, files, lock, spawn};
-use crate::module::{Caller, Kind, Outbox, Question, Who};
+use crate::module::{Caller, Kind, Opens, Outbox, Question, Who};
 use crate::{peer, safe};
 use daepilot_protocol::{ErrorKind, Failure, Grant, PROTOCOL};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use std::io::{BufReader, Cursor, Read};
-use std::net::TcpStream;
+use std::io::{BufReader, Read};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -23,9 +22,8 @@ const BEFORE_HELLO: [&str; 4] = ["daemon.prove", "hello", "app.register", "devic
 /// Refused while draining, as `app.register` is.
 const NEW_WORK: [&str; 3] = ["process.start", "task.run", "extension.start"];
 
-/// Connections waiting for their `hello`, from this computer (any user's) and from the network, and the largest
-/// message of one.
-const STRANGERS_MAX: [usize; 2] = [256, 32];
+/// Connections waiting for their `hello`, by `Way`, and the largest message of one.
+const STRANGERS_MAX: [usize; 3] = [256, 32, 32];
 const STRANGER_MESSAGE_MAX: usize = 64 * 1024;
 /// Connections of one app, one device, one extension: each has threads and a queue.
 const CONNECTIONS_MAX: usize = 64;
@@ -57,27 +55,32 @@ impl Read for From<'_> {
     }
 }
 
-/// Serves a connection until it ends. `network`: it came from another computer.
-pub fn speak(server: &Arc<Server>, socket: TcpStream, network: bool) {
-    let from = usize::from(network);
+/// Where a connection comes from. Counted apart: strangers of one don't keep out those of another.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Way {
+    /// this computer, any user of it
+    Here,
+    Network,
+    Relay,
+}
+
+/// Serves a connection until it ends. `opens` makes its handshake.
+pub fn speak(server: &Arc<Server>, opens: Opens, way: Way) {
+    let from = way as usize;
     let mut stranger = Count::of(&server.strangers[from], STRANGERS_MAX[from]);
     if stranger.is_none() {
         return;
     }
-    let Ok(rest) = ws::accept(&socket, server.limits.write) else {
+    let Ok(socket) = opens(server.limits.write) else {
         return;
     };
-    let Ok(conn) = server.hub.add(socket, network) else {
+    let Ok(conn) = server.hub.add(socket, way != Way::Here) else {
         return;
     };
     if server.stopping() {
         conn.close(1001);
     }
-    let mut from = ws::Reader::new(
-        BufReader::new(Cursor::new(rest).chain(From(&conn))),
-        STRANGER_MESSAGE_MAX,
-        true,
-    );
+    let mut from = ws::Reader::new(BufReader::new(From(&conn)), STRANGER_MESSAGE_MAX, true);
     let code = loop {
         let got = from.read();
         // it may have lost its rights while this was on its way
@@ -96,7 +99,7 @@ pub fn speak(server: &Arc<Server>, socket: TcpStream, network: bool) {
             Ok(Message::Ping(data)) => {
                 conn.push(Arc::new(ws::pong(&data)));
             }
-            Ok(Message::Pong) => {}
+            Ok(Message::Pong | Message::Binary(_)) => {}
             Ok(Message::Close) | Err(End::Gone) => break 1000,
             Err(End::Bad(code)) => break code,
         }
@@ -348,7 +351,10 @@ fn hello(server: &Server, conn: &Conn, params: Value) -> Answer {
                 &server.home,
                 &format!("connection {}: {:?} {} ({client})", conn.id, w.kind, w.app),
             );
-            let result = json!({ "protocol": PROTOCOL, "version": VERSION, "app": w.app, "grants": w.grants });
+            let mut result = json!({ "protocol": PROTOCOL, "version": VERSION, "app": w.app, "grants": w.grants });
+            if let (Kind::Device(_), Some(g)) = (&w.kind, &server.devices) {
+                result["urls"] = json!(g.urls(conn.id));
+            }
             let who = Caller {
                 conn: conn.id,
                 app: w.app,
@@ -384,7 +390,7 @@ fn who(server: &Server, conn: &Conn, h: &Hello) -> Result<Who, &'static str> {
             if !safe::same(&safe::hash(token), &app.token_sha256) {
                 return Err("wrong token");
             }
-            let (_, exe) = peer::of(&conn.socket).ok_or("can't tell which program it is")?;
+            let (_, exe) = conn.exe().ok_or("can't tell which program it is")?;
             if !peer::same_exe(&exe, &app.exe) {
                 return Err("another executable than the one that registered");
             }
@@ -498,8 +504,9 @@ fn register(server: &Server, conn: &Conn, params: Value) -> Answer {
             "the daemon is about to stop",
         ));
     }
-    let (_, exe) =
-        peer::of(&conn.socket).ok_or_else(|| unauthorized("can't tell which program this is"))?;
+    let (_, exe) = conn
+        .exe()
+        .ok_or_else(|| unauthorized("can't tell which program this is"))?;
     if conn.asking.swap(true, Ordering::SeqCst) {
         return Err(Failure::new(ErrorKind::Exists, "already asking"));
     }
