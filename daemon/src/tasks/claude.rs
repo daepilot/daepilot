@@ -9,7 +9,7 @@
 //! - an `ask` rule for every tool: without it, commands it takes for harmless (`echo`, `ls`) run unasked
 //! - `--restricted` keeps the file tools in the folder, through links too
 
-use super::agent::{Agent, Answer, Job, Run, Silence, TICK, converse, failure};
+use super::agent::{ASKED, Agent, Answer, Held, Job, Run, Silence, TICK, converse, failure};
 use super::child::{self, Child, Input, Next};
 use super::find;
 use daepilot_protocol::{ErrorKind, Failure};
@@ -49,16 +49,12 @@ impl Agent for Claude {
         find::command("claude", &[".claude/local"])
     }
 
-    fn cannot(&self, _folder: bool) -> Option<&'static str> {
-        None
+    fn held(&self, _folder: bool) -> Held {
+        Held::Strict
     }
 
     fn logged_in(&self, command: &[String]) -> Option<bool> {
-        let (_, said) = child::ask(
-            command,
-            &["auth", "status", "--json"],
-            Duration::from_secs(10),
-        )?;
+        let (_, said) = child::ask(command, &["auth", "status", "--json"], ASKED)?;
         // (the rest of it names the account)
         serde_json::from_str::<Value>(&said[said.find('{')?..]).ok()?["loggedIn"].as_bool()
     }
@@ -407,7 +403,7 @@ fn reads_inside(tool: &str, input: &Value, folder: &Path) -> bool {
 
 /// Whether `path` is in `folder` (a canonical one), as written and after links. A path that is outside as written isn't
 /// touched: on Windows, looking at one can sign in to a server.
-fn is_inside(folder: &Path, path: &str) -> bool {
+pub fn is_inside(folder: &Path, path: &str) -> bool {
     let folder = plain(folder);
     let mut full = PathBuf::new();
     for part in folder.join(path).components() {

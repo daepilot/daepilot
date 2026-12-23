@@ -1,23 +1,32 @@
-//! Codex, through `codex exec --json`.
+//! Codex, through `codex app-server`: JSON-RPC over stdio, the protocol its editor extension uses.
 //!
-//! Not offered for any task (`cannot`): with every switch it has (0.167.0), the model still gets `apply_patch`,
-//! `spawn_agent` and a script runner, and the user's own AGENTS.md and list of skills; in a folder it runs what it takes
-//! for harmless, reading outside included, without asking. The runner is what is left when that is accepted: a read-only
-//! sandbox, no shell, none of the user's settings, rules or MCP servers.
+//! What holds it, checked with 0.167.0 and a scripted model that tries to get out:
+//! - without an environment (`environments: []`) and with the features below off, no shell, patch or script runs, the
+//!   user's MCP servers don't start, and no instructions, skills or settings of a project count. A forked thread takes
+//!   an environment of its own, so each turn says it again
+//! - its own AGENTS.md, the user's, is always there: no switch takes it out. With one, it isn't held to only answering
+//! - in a folder `untrusted` asks before each command, reading ones too. But the user's own rules (`rules/*.rules`) let
+//!   commands through, and outside Windows so does Codex for those it takes for harmless
 
-use super::agent::{Agent, Answer, Job, Run, Silence, TICK, converse, failure};
-use super::child::{self, Child, Next};
-use super::{find, store};
+use super::agent::{
+    ASKED, Agent, Answer, Held, Job, Run, Silence, converse, failure as meaning_of,
+};
+use super::child::{self, Child};
+use super::find;
+use super::rpc::{Peer, Question, Rpc, words};
 use daepilot_protocol::{ErrorKind, Failure};
+use serde_json::{Map, Value, json};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-const OFF: [&str; 13] = [
-    "shell_tool",
-    "unified_exec",
+/// Off for every task.
+const OFF: [&str; 12] = [
     "apps",
     "plugins",
     "multi_agent",
+    "multi_agent_v2",
     "image_generation",
     "view_image",
     "goals",
@@ -27,8 +36,30 @@ const OFF: [&str; 13] = [
     "skill_search",
     "memories",
 ];
+/// Off for one that only answers.
+const SHELL: [&str; 3] = ["shell_tool", "unified_exec", "code_mode_host"];
+const SETTINGS: [&str; 5] = [
+    "project_doc_max_bytes=0",
+    "web_search=\"disabled\"",
+    "skills.include_instructions=false",
+    "notify=[]",
+    "developer_instructions=\"\"",
+];
+/// How long it may take to start, and to make a thread.
+const SETUP: Duration = Duration::from_secs(120);
 
-pub struct Codex;
+/// With the folder of the user's own settings for it.
+pub struct Codex(pub Option<PathBuf>);
+
+impl Codex {
+    pub fn new() -> Codex {
+        let own = std::env::var_os("CODEX_HOME").filter(|d| !d.is_empty());
+        Codex(
+            own.map(PathBuf::from)
+                .or_else(|| Some(find::home()?.join(".codex"))),
+        )
+    }
+}
 
 impl Agent for Codex {
     fn id(&self) -> &'static str {
@@ -44,16 +75,32 @@ impl Agent for Codex {
         find::command("codex", &["AppData/Local/OpenAI/Codex/bin/*"])
     }
 
-    fn cannot(&self, folder: bool) -> Option<&'static str> {
-        Some(if folder {
-            "Codex runs some commands without asking, so it can't work in a folder"
-        } else {
-            "Codex keeps some of its tools and the user's own instructions, so it can't be held to only answering"
-        })
+    fn held(&self, folder: bool) -> Held {
+        if folder {
+            return Held::Loose(
+                "It runs commands that your own rules for Codex let through, and on macOS and Linux those it takes for harmless, and follows your own AGENTS.md for Codex, without asking.",
+                "내가 Codex 규칙으로 허용해 둔 명령(macOS와 Linux에서는 스스로 해가 없다고 판단한 명령도)을 묻지 않고 실행하고, 내 Codex용 AGENTS.md 지침을 따라요.",
+            );
+        }
+        let there = |f: &str| {
+            let own = self.0.as_ref().map(|d| std::fs::metadata(d.join(f)));
+            own.is_some_and(|m| m.is_ok_and(|m| m.len() > 0))
+        };
+        if there("AGENTS.md") || there("AGENTS.override.md") {
+            return Held::Loose(
+                "It follows your own AGENTS.md for Codex.",
+                "내 Codex용 AGENTS.md 지침을 따라요.",
+            );
+        }
+        Held::Strict
+    }
+
+    fn oldest(&self) -> &'static str {
+        "0.167.0"
     }
 
     fn logged_in(&self, command: &[String]) -> Option<bool> {
-        match child::ask(command, &["login", "status"], Duration::from_secs(10))?.0? {
+        match child::ask(command, &["login", "status"], ASKED)?.0? {
             0 => Some(true),
             1 => Some(false),
             _ => None,
@@ -61,94 +108,326 @@ impl Agent for Codex {
     }
 
     fn run(&self, command: &[String], job: &Job, run: &Arc<Run>) -> Result<Answer, Failure> {
-        let (system, schema) = (job.file(".system.txt"), job.file(".schema.json"));
-        let failed = |e: std::io::Error| {
-            Failure::new(ErrorKind::AgentFailed, format!("Codex didn't start: {e}"))
+        let folder = job.folder.as_ref().unwrap_or(&job.empty);
+        let child = Child::start(command, &args(job), folder, &[])
+            .map_err(|e| failed(format!("Codex didn't start: {e}")))?;
+        run.holds(&child.tree);
+        let mut talk = Talk {
+            job,
+            rpc: Rpc::new(child, run),
+            heard: Heard {
+                strict: self.held(job.folder.is_some()) == Held::Strict,
+                in_folder: job.folder.is_some(),
+                run: run.clone(),
+                changes: HashMap::new(),
+                message: String::new(),
+                text: String::new(),
+                turn: String::new(),
+                trouble: None,
+                over: None,
+            },
+            thread: String::new(),
         };
-        store::write(&system, job.answering().as_bytes()).map_err(failed)?;
-        if let Some(s) = &job.schema {
-            store::write(&schema, s.raw.to_string().as_bytes()).map_err(failed)?;
-        }
-        // each message is a run of its own; the second one goes on with the first one's conversation
-        let mut session: Option<String> = None;
-        let out = converse(job, &job.prompt, run, |prompt| {
-            let mut args = vec!["exec".to_string()];
-            match (&session, &job.resume) {
-                (Some(own), _) => args.extend(["resume".into(), own.clone()]),
-                (None, Some(earlier)) => args.extend(["fork".into(), earlier.clone()]),
-                _ => {}
-            }
-            let fixed = "--json --skip-git-repo-check --ignore-user-config --ignore-rules";
-            args.extend(fixed.split(' ').map(String::from));
-            args.extend(
-                OFF.iter()
-                    .flat_map(|f| ["--disable".to_string(), f.to_string()]),
-            );
-            let instructions = format!(
-                "model_instructions_file={}",
-                serde_json::json!(system.to_string_lossy())
-            );
-            for c in [
-                "sandbox_mode=\"read-only\"",
-                "approval_policy=\"never\"",
-                "web_search=\"disabled\"",
-                &instructions,
-            ] {
-                args.extend(["-c".into(), c.into()]);
-            }
-            if job.schema.is_some() {
-                args.extend([
-                    "--output-schema".into(),
-                    schema.to_string_lossy().into_owned(),
-                ]);
-            }
-            if let Some(m) = &job.model {
-                args.extend(["--model".into(), m.clone()]);
-            }
-            args.push("-".into());
-            let mut child = Child::start(command, &args, &job.empty, &[]).map_err(failed)?;
-            run.holds(&child.tree);
-            child.input.write(prompt.as_bytes());
-            child.input.close();
-            let text = read(&mut child, &mut session)?;
-            child.leave(Duration::from_secs(5));
-            Ok((text, None))
-        });
-        let _ = (std::fs::remove_file(system), std::fs::remove_file(schema));
-        let (text, data) = out?;
+        talk.open(folder)?;
+        // (it takes a schema, but only one of the strict kind: each property required, no others)
+        let first = match &job.schema {
+            Some(s) => format!("{}\n\n{}", job.prompt, s.instruction()),
+            None => job.prompt.clone(),
+        };
+        let (text, data) = converse(job, &first, run, |p| talk.turn(p).map(|t| (t, None)))?;
+        talk.rpc.child.leave(Duration::from_secs(5));
         Ok(Answer {
             text,
             data,
-            session: session.unwrap_or_default(),
+            session: talk.thread,
         })
     }
 }
 
-fn read(child: &mut Child, session: &mut Option<String>) -> Result<String, Failure> {
-    let mut silence = Silence::new();
-    let (mut text, mut trouble) = (String::new(), String::new());
-    loop {
-        let v = match child.next(TICK) {
-            Next::Line(v) => v,
-            Next::Quiet => {
-                silence.check()?;
-                continue;
+fn failed(words: impl Into<String>) -> Failure {
+    Failure::new(ErrorKind::AgentFailed, words)
+}
+
+fn args(job: &Job) -> Vec<String> {
+    let mut a = vec!["app-server".to_string()];
+    let shell: &[&str] = if job.folder.is_some() { &[] } else { &SHELL };
+    for f in OFF.iter().chain(shell) {
+        a.extend(["--disable".into(), f.to_string()]);
+    }
+    for s in SETTINGS {
+        a.extend(["-c".into(), s.into()]);
+    }
+    a
+}
+
+struct Talk<'a> {
+    job: &'a Job,
+    rpc: Rpc,
+    heard: Heard,
+    thread: String,
+}
+
+impl Talk<'_> {
+    fn call(&mut self, method: &str, params: Value) -> Result<Value, Failure> {
+        let answer = self
+            .rpc
+            .call(&mut self.heard, method, params, Some(SETUP))?;
+        answer.map_err(|e| meaning_of(&words(&e)))
+    }
+
+    /// To a thread that is as it should be.
+    fn open(&mut self, folder: &Path) -> Result<(), Failure> {
+        let who = json!({ "name": "daepilot", "title": "daepilot", "version": env!("CARGO_PKG_VERSION") });
+        let hello = self.call(
+            "initialize",
+            json!({ "clientInfo": who, "capabilities": { "experimentalApi": true } }),
+        )?;
+        // `daepilot/0.167.0 (…)`
+        let agent = hello["userAgent"].as_str().unwrap_or("");
+        let version = agent
+            .split_once('/')
+            .and_then(|(_, v)| find::version_in(v))
+            .ok_or_else(|| failed("Codex doesn't say its version"))?;
+        let oldest = Codex(None).oldest();
+        if find::older(&version, oldest) {
+            return Err(failed(format!(
+                "Codex {version} is too old: update it to {oldest} or later"
+            )));
+        }
+        self.rpc.tell("initialized", json!({}));
+        let account = self.call("account/read", json!({}))?;
+        if account["account"].is_null() && account["requiresOpenaiAuth"] == true {
+            let words = "Codex isn't logged in: run `codex login`";
+            return Err(Failure::new(ErrorKind::AgentLogin, words));
+        }
+
+        // there is no switch for all of them
+        let read = self.call("config/read", json!({ "cwd": folder }))?;
+        let servers = read["config"]["mcp_servers"].as_object();
+        let off: Map<String, Value> = servers
+            .into_iter()
+            .flat_map(|s| s.keys())
+            .map(|name| (name.clone(), json!({ "enabled": false })))
+            .collect();
+        let mut config = json!({ "mcp_servers": off });
+        let mut params =
+            json!({ "cwd": folder, "approvalPolicy": "untrusted", "sandbox": "read-only" });
+        if self.job.folder.is_some() {
+            // else the project's own settings count
+            let path = folder.to_string_lossy().into_owned();
+            config["projects"] = json!({ path: { "trust_level": "untrusted" } });
+            if let Some(s) = &self.job.system {
+                params["developerInstructions"] = json!(s);
             }
-            Next::End if !trouble.is_empty() => return Err(failure(&trouble)),
-            Next::End => return Err(failure(&child.complaint())),
+        } else {
+            params["baseInstructions"] = json!(self.job.answering());
+        }
+        params["config"] = config;
+        if let Some(m) = &self.job.model {
+            params["model"] = json!(m);
+        }
+        let method = match &self.job.resume {
+            Some(earlier) => {
+                params["threadId"] = json!(earlier);
+                "thread/fork"
+            }
+            None => {
+                if self.job.folder.is_none() {
+                    params["environments"] = json!([]);
+                }
+                "thread/start"
+            }
         };
-        silence.heard();
-        match v["type"].as_str().unwrap_or("") {
-            "thread.started" => *session = v["thread_id"].as_str().map(String::from),
-            "item.completed" if v["item"]["type"] == "agent_message" => {
-                text = v["item"]["text"].as_str().unwrap_or("").into();
+        let made = self.call(method, params)?;
+        let id = made["thread"]["id"].as_str().filter(|id| !id.is_empty());
+        self.thread = id.ok_or_else(|| failed("Codex made no thread"))?.into();
+        Ok(())
+    }
+
+    /// A message, to the end of what it does with it.
+    fn turn(&mut self, prompt: &str) -> Result<String, Failure> {
+        let input = json!([{ "type": "text", "text": prompt }]);
+        let mut params = json!({ "threadId": self.thread, "input": input });
+        if self.job.folder.is_none() {
+            params["environments"] = json!([]);
+        }
+        let h = &mut self.heard;
+        (h.over, h.trouble) = (None, None);
+        h.text.clear();
+        let started = self.call("turn/start", params)?;
+        self.heard.turn = started["turn"]["id"].as_str().unwrap_or("").into();
+        let mut silence = Silence::new();
+        loop {
+            if let Some((id, over)) = self.heard.over.take()
+                && id == self.heard.turn
+            {
+                return over.map(|()| self.heard.text.clone());
             }
-            "error" => trouble = v["message"].as_str().unwrap_or("").into(),
-            "turn.failed" => {
-                return Err(failure(v["error"]["message"].as_str().unwrap_or(&trouble)));
+            self.rpc.step(&mut self.heard, &mut silence)?;
+        }
+    }
+}
+
+/// What it says while it works.
+struct Heard {
+    strict: bool,
+    in_folder: bool,
+    run: Arc<Run>,
+    /// what it wants to change in files, by the id of the item: the question about it only has that
+    changes: HashMap<String, Value>,
+    /// the message `text` is of
+    message: String,
+    text: String,
+    turn: String,
+    /// the last thing that went wrong
+    trouble: Option<Failure>,
+    /// the turn that ended, and how
+    over: Option<(String, Result<(), Failure>)>,
+}
+
+impl Heard {
+    /// Something of it is done.
+    fn done(&mut self, rpc: &Rpc, item: &Value) -> Result<(), Failure> {
+        let (kind, id) = (
+            item["type"].as_str().unwrap_or(""),
+            item["id"].as_str().unwrap_or(""),
+        );
+        if kind == "agentMessage" {
+            self.message = id.into();
+            self.text = item["text"].as_str().unwrap_or("").into();
+        }
+        const TOOLS: [&str; 8] = [
+            "commandExecution",
+            "fileChange",
+            "mcpToolCall",
+            "dynamicToolCall",
+            "collabAgentToolCall",
+            "webSearch",
+            "imageView",
+            "imageGeneration",
+        ];
+        let ran = TOOLS.contains(&kind)
+            && !matches!(item["status"].as_str(), Some("failed" | "declined"))
+            && !rpc.agreed(id);
+        // (its rules may let a command through; nothing lets a change through)
+        if ran && (!self.in_folder && self.strict || kind == "fileChange") {
+            let words = format!("Codex used a tool ({kind}) without asking and was ended");
+            return Err(failed(words));
+        }
+        Ok(())
+    }
+}
+
+impl Peer for Heard {
+    fn told(&mut self, rpc: &Rpc, method: &str, params: &Value) -> Result<(), Failure> {
+        match method {
+            "serverRequest/resolved" => rpc.withdraw(&params["requestId"]),
+            "item/started" if params["item"]["type"] == "fileChange" => {
+                let id = params["item"]["id"].as_str().unwrap_or("");
+                self.changes
+                    .insert(id.into(), params["item"]["changes"].clone());
             }
-            "turn.completed" => return Ok(text),
+            "item/agentMessage/delta" => {
+                let id = params["itemId"].as_str().unwrap_or("");
+                if id != self.message {
+                    self.message = id.into();
+                    self.run.anew();
+                }
+                self.run.text(params["delta"].as_str().unwrap_or(""));
+            }
+            "item/completed" => self.done(rpc, &params["item"])?,
+            "error" => self.trouble = Some(what(&params["error"])),
+            "turn/completed" => {
+                let turn = &params["turn"];
+                let end = match turn["status"].as_str().unwrap_or("") {
+                    "completed" => Ok(()),
+                    "failed" if turn["error"].is_object() => Err(what(&turn["error"])),
+                    _ => Err(self
+                        .trouble
+                        .take()
+                        .unwrap_or_else(|| failed("Codex stopped before it was done"))),
+                };
+                self.over = Some((turn["id"].as_str().unwrap_or("").into(), end));
+            }
             _ => {}
         }
+        Ok(())
+    }
+
+    fn asked(&mut self, rpc: &Rpc, id: Value, method: &str, params: &Value) -> Result<(), Failure> {
+        let (tool, given) = match method {
+            "item/commandExecution/requestApproval" => (
+                "Command",
+                json!({ "command": params["command"], "cwd": params["cwd"], "reason": params["reason"] }),
+            ),
+            "item/fileChange/requestApproval" => {
+                let id = params["itemId"].as_str().unwrap_or("");
+                let changes = self.changes.get(id).cloned();
+                (
+                    "Edit",
+                    json!({ "changes": changes, "reason": params["reason"] }),
+                )
+            }
+            // more rights, or something to choose: nobody is asked
+            "item/permissions/requestApproval" => {
+                rpc.reply(id, json!({ "permissions": {} }));
+                return Ok(());
+            }
+            "item/tool/requestUserInput" => {
+                rpc.reply(id, json!({ "answers": {} }));
+                return Ok(());
+            }
+            "mcpServer/elicitation/request" => {
+                rpc.reply(id, json!({ "action": "decline" }));
+                return Ok(());
+            }
+            _ => {
+                rpc.unknown(id);
+                return Ok(());
+            }
+        };
+        let q = Question {
+            id,
+            item: params["itemId"].as_str().unwrap_or("").into(),
+            yes: json!({ "decision": "accept" }),
+            no: json!({ "decision": "decline" }),
+        };
+        // (a change nobody can see isn't asked for)
+        if self.in_folder && !(tool == "Edit" && given["changes"].is_null()) {
+            rpc.put(q, tool.into(), given);
+        } else {
+            rpc.answer(q, false);
+        }
+        Ok(())
+    }
+}
+
+/// Why it failed, by its own category when that says more.
+fn what(error: &Value) -> Failure {
+    let mut f = meaning_of(error["message"].as_str().unwrap_or(""));
+    match error["codexErrorInfo"].as_str() {
+        Some("usageLimitExceeded" | "rateLimitExceeded" | "sessionBudgetExceeded") => {
+            f.kind = ErrorKind::AgentLimit;
+        }
+        Some("unauthorized") => f.kind = ErrorKind::AgentLogin,
+        _ => {}
+    }
+    f
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_users_own_instructions_loosen_it() {
+        let dir = crate::tasks::fake::temp();
+        let codex = Codex(Some(dir.path().into()));
+        assert_eq!(codex.held(false), Held::Strict);
+        std::fs::write(dir.path().join("AGENTS.md"), "").unwrap();
+        assert_eq!(codex.held(false), Held::Strict);
+        std::fs::write(dir.path().join("AGENTS.override.md"), "Be brief.").unwrap();
+        assert!(matches!(codex.held(false), Held::Loose(..)));
+        assert!(matches!(codex.held(true), Held::Loose(..)));
     }
 }

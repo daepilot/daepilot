@@ -153,7 +153,7 @@ fn checks(port: u16) {
         Arc::new(Events::default()),
         Person::who(Some(Choice::Allow)),
     );
-    let tasks = Tasks::new(ctx(home.path(), &events), person.clone());
+    let tasks = Tasks::new(ctx(home.path(), &events, &Arc::default()), person.clone());
     let who = Caller {
         conn: 1,
         app: "app".into(),

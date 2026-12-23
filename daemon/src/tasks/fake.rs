@@ -1,12 +1,14 @@
 //! For the tests: an agent program that speaks each agent's protocol and does what the prompt says, and stand-ins for the
 //! rest of the daemon. The program is this test binary, started again on its `agent` test.
 
-use super::agent::{Agent, Answer, Job, Run};
+use super::acp::{self, Acp, Login};
+use super::agent::{Agent, Answer, Held, Job, Run};
 use crate::module::{Approver, Consent, Ctx, Outbox, Question};
 use daepilot_protocol::{ApprovalAsk, Choice, ErrorKind, Failure, Grant};
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -32,8 +34,24 @@ pub fn temp() -> Temp {
     Temp(dir)
 }
 
-/// A real agent's runner with the fake program behind it.
-pub struct Fake<A>(pub A);
+/// A real agent's runner with the fake program behind it, and what that one is like: `@out` isn't logged in, `@old` has
+/// an old version.
+pub struct Fake<A>(pub A, pub &'static [&'static str]);
+
+/// An agent that speaks ACP, without a look at the user's own login.
+pub fn acp(id: &str) -> Acp {
+    let mut all = acp::agents().into_iter();
+    let one = all.find(|a| a.id == id).unwrap();
+    let how = one.login.how;
+    Acp {
+        login: Login {
+            files: &[],
+            env: &[],
+            how,
+        },
+        ..one
+    }
+}
 
 pub fn program() -> Vec<String> {
     let exe = std::env::current_exe()
@@ -63,15 +81,15 @@ impl<A: Agent> Agent for Fake<A> {
         self.0.name()
     }
     fn command(&self) -> Option<Vec<String>> {
-        Some(program())
+        let mut c = program();
+        c.extend(self.1.iter().map(|s| s.to_string()));
+        Some(c)
     }
-    fn cannot(&self, folder: bool) -> Option<&'static str> {
-        // (Codex's runner is tested, though it is offered for nothing)
-        if self.id() == "codex" && !folder {
-            None
-        } else {
-            self.0.cannot(folder)
-        }
+    fn held(&self, folder: bool) -> Held {
+        self.0.held(folder)
+    }
+    fn oldest(&self) -> &'static str {
+        self.0.oldest()
     }
     fn logged_in(&self, command: &[String]) -> Option<bool> {
         self.0.logged_in(command)
@@ -94,8 +112,8 @@ impl<A: Agent> Agent for Missing<A> {
     fn command(&self) -> Option<Vec<String>> {
         None
     }
-    fn cannot(&self, folder: bool) -> Option<&'static str> {
-        self.0.cannot(folder)
+    fn held(&self, folder: bool) -> Held {
+        self.0.held(folder)
     }
     fn logged_in(&self, _: &[String]) -> Option<bool> {
         None
@@ -110,6 +128,8 @@ impl<A: Agent> Agent for Missing<A> {
 pub struct Events {
     all: Mutex<Vec<(String, String, Value)>>,
     came: Condvar,
+    /// who asked is gone
+    pub gone: AtomicBool,
 }
 
 impl Events {
@@ -153,6 +173,9 @@ impl Outbox for Events {
         Err(Failure::new(ErrorKind::Unsupported, ""))
     }
     fn close(&self, _: u64) {}
+    fn is_open(&self, _: u64) -> bool {
+        !self.gone.load(Ordering::SeqCst)
+    }
     fn connections(&self, _: &str) -> usize {
         1
     }
@@ -199,19 +222,36 @@ impl Approver for Person {
     }
 }
 
-struct Nobody;
+/// The system dialog: answers with `yes`; None = it stays open. Keeps what it said: the app, the text, the detail.
+#[derive(Default)]
+pub struct Dialog {
+    pub yes: Mutex<Option<bool>>,
+    pub korean: AtomicBool,
+    pub asked: Mutex<Vec<[String; 3]>>,
+}
 
-impl Consent for Nobody {
-    fn ask(&self, _: &Question, _: &dyn Fn() -> bool) -> bool {
+impl Consent for Dialog {
+    fn ask(&self, q: &Question, still: &dyn Fn() -> bool) -> bool {
+        let said = [q.app.clone(), q.text.clone(), q.detail.clone()];
+        self.asked.lock().unwrap().push(said);
+        while still() {
+            if let Some(yes) = *self.yes.lock().unwrap() {
+                return yes;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
         false
+    }
+    fn korean(&self) -> bool {
+        self.korean.load(Ordering::SeqCst)
     }
 }
 
-pub fn ctx(home: &Path, out: &Arc<Events>) -> Ctx {
+pub fn ctx(home: &Path, out: &Arc<Events>, consent: &Arc<Dialog>) -> Ctx {
     Ctx {
         home: home.into(),
         out: out.clone(),
-        consent: Arc::new(Nobody),
+        consent: consent.clone(),
     }
 }
 
@@ -292,13 +332,19 @@ fn agent() {
     }
     // (the test harness has begun a line of its own)
     println!();
+    let mut like = vec![];
+    while args.first().is_some_and(|a| a.starts_with('@')) {
+        like.push(args.remove(0));
+    }
+    let like = |what: &str| like.iter().any(|l| l == what);
+    let version = if like("@old") { "0.0.1" } else { "9.8.7" };
     match args
         .iter()
         .map(String::as_str)
         .collect::<Vec<_>>()
         .as_slice()
     {
-        ["--version"] => print!("9.8.7 (Fake)"),
+        ["--version"] => print!("{version} (Fake)"),
         ["auth", "status", "--json"] => println!("{}", json!({ "loggedIn": true, "email": "x" })),
         ["login", "status"] => {}
         ["sleeper"] => {
@@ -309,7 +355,8 @@ fn agent() {
             .unwrap();
             sleep()
         }
-        ["exec", ..] => codex(&args),
+        ["app-server", ..] => codex(&args, version, like("@out")),
+        [] | ["exec" | "acp" | "--acp" | "agent", ..] => speak_acp(&args, version, like("@out")),
         ["--mode", "rpc", ..] => pi(&args),
         ["-p", ..] => claude(&mut args),
         _ => {
@@ -494,30 +541,307 @@ fn pi(args: &[String]) {
     }
 }
 
-fn codex(args: &[String]) {
-    let mut prompt = String::new();
-    std::io::Read::read_to_string(&mut std::io::stdin(), &mut prompt).unwrap();
-    // a second message is a second process: the script is kept beside its other files
-    let config = args
-        .iter()
-        .find(|a| a.starts_with("model_instructions_file="))
-        .unwrap();
-    let system: String = serde_json::from_str(config.split_once('=').unwrap().1).unwrap();
-    let kept = system.replace(".system.txt", ".script");
-    let turn = usize::from(args[1] == "resume");
-    if turn == 0 {
-        std::fs::write(&kept, prompt.lines().next().unwrap()).unwrap();
-    }
-    let script = std::fs::read_to_string(&kept).unwrap();
-    put(json!({ "type": "thread.started", "thread_id": "th1" }));
-    match act(&script, turn, args) {
-        Act::Say(text) => {
-            put(
-                json!({ "type": "item.completed", "item": { "type": "agent_message", "text": text } }),
-            );
-            put(json!({ "type": "turn.completed" }));
+/// Codex: its app server.
+fn codex(args: &[String], version: &str, out: bool) {
+    // everything it was told, for `args`
+    let mut told = args.to_vec();
+    let (mut turn, mut script) = (0, String::new());
+    loop {
+        let m = take();
+        let (id, p) = (&m["id"], &m["params"]);
+        let answer = |result: Value| put(json!({ "id": id, "result": result }));
+        told.push(m.to_string());
+        match m["method"].as_str().unwrap_or("") {
+            "initialize" => {
+                answer(json!({ "userAgent": format!("daepilot/{version}-x (Os 1.2.3)") }))
+            }
+            "account/read" => {
+                let account = if out {
+                    Value::Null
+                } else {
+                    json!({ "type": "x" })
+                };
+                answer(json!({ "account": account, "requiresOpenaiAuth": true }));
+            }
+            "config/read" => {
+                answer(json!({ "config": { "mcp_servers": { "one": {}, "t.wo": {} } } }))
+            }
+            "thread/start" => answer(json!({ "thread": { "id": "th1" } })),
+            "thread/fork" => {
+                let id = format!("{}+", p["threadId"].as_str().unwrap());
+                answer(json!({ "thread": { "id": id } }));
+            }
+            "turn/start" => {
+                let prompt = p["input"][0]["text"].as_str().unwrap();
+                if turn == 0 {
+                    script = prompt.lines().next().unwrap().into();
+                    if script == "history" {
+                        script = format!("say {}", p["threadId"].as_str().unwrap());
+                    }
+                }
+                answer(json!({ "turn": { "id": format!("n{turn}") } }));
+                codex_turn(&act(&script, turn, &told), &format!("n{turn}"));
+                turn += 1;
+            }
+            _ => {}
         }
-        Act::Fail(words) => put(json!({ "type": "turn.failed", "error": { "message": words } })),
-        _ => sleep(),
+    }
+}
+
+fn codex_turn(act: &Act, turn: &str) {
+    let tell = |method: &str, params: Value| put(json!({ "method": method, "params": params }));
+    let done = |item: Value| tell("item/completed", json!({ "item": item }));
+    let say = |id: &str, text: &str| {
+        for piece in text.split_inclusive(' ') {
+            tell(
+                "item/agentMessage/delta",
+                json!({ "itemId": id, "delta": piece }),
+            );
+        }
+        if text.starts_with("half") {
+            sleep();
+        }
+        done(json!({ "type": "agentMessage", "id": id, "text": text }));
+    };
+    let over = |status: &str, error: Value| {
+        let turn = json!({ "id": turn, "status": status, "error": error });
+        tell("turn/completed", json!({ "turn": turn }));
+    };
+    match act {
+        Act::Say(text) => {
+            say("m1", text);
+            over("completed", Value::Null);
+        }
+        Act::Fail(words) => {
+            // its own category, before the words
+            let (kind, words) = words.split_once(' ').unwrap();
+            let error = json!({ "message": words, "codexErrorInfo": kind });
+            tell("error", json!({ "error": error, "willRetry": false }));
+            over("failed", error);
+        }
+        Act::Tool(name, input) => {
+            say("m1", "Let me see. ");
+            let (kind, method) = match name.as_str() {
+                "Edit" => ("fileChange", "item/fileChange/requestApproval"),
+                "Command" => ("commandExecution", "item/commandExecution/requestApproval"),
+                other => (other, other),
+            };
+            let item = json!({ "type": kind, "id": "i1", "changes": input["changes"] });
+            tell("item/started", json!({ "item": item }));
+            let mut ask = input.clone();
+            ask["itemId"] = json!("i1");
+            put(json!({ "id": 77, "method": method, "params": ask }));
+            let r = take();
+            assert_eq!(r["id"], 77);
+            let yes = r["result"]["decision"] == "accept";
+            let status = if yes { "completed" } else { "declined" };
+            done(json!({ "type": kind, "id": "i1", "status": status }));
+            say("m2", if yes { "allowed" } else { "denied" });
+            over("completed", Value::Null);
+        }
+        Act::Rogue => {
+            done(json!({ "type": "commandExecution", "id": "i9", "status": "completed" }));
+            say("m2", "went on");
+            over("completed", Value::Null);
+        }
+    }
+}
+
+/// Any agent that speaks ACP. Each does some of it its own way, as the real ones do.
+fn speak_acp(args: &[String], version: &str, out: bool) {
+    let var = |n: &str| std::env::var(n).ok().filter(|v| !v.is_empty());
+    let home = var("COPILOT_HOME")
+        .or_else(|| var("OPENCODE_TEST_HOME"))
+        .or_else(|| after(args, "--gemini-dir"))
+        .map(PathBuf::from);
+    let log = home.as_ref().map(|h| h.join("talk.txt"));
+    let mut told = args.to_vec();
+    told.extend(var("OPENCODE_CONFIG_CONTENT"));
+    let read = |f: &str| std::fs::read_to_string(home.as_ref()?.join(f)).ok();
+    told.extend(read("config/hooks.json"));
+    let system = read("system.md").or_else(|| read("copilot-instructions.md"));
+    told.extend(system.map(|s| json!({ "file": s }).to_string()));
+    let copilot = args.first().is_some_and(|a| a == "--acp");
+    let update = |u: Value| {
+        put(
+            json!({ "jsonrpc": "2.0", "method": "session/update", "params": { "sessionId": "s1", "update": u } }),
+        );
+    };
+    let say = |text: &str| {
+        for piece in text.split_inclusive(' ') {
+            let mut u = json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": piece } });
+            if copilot {
+                u["messageId"] = json!("m1");
+            }
+            update(u);
+        }
+    };
+    let notice = |text: &str| {
+        if copilot {
+            let content = json!({ "type": "text", "text": text });
+            update(json!({ "sessionUpdate": "agent_message_chunk", "content": content }));
+        }
+    };
+    let (mut turn, mut script, mut mode) = (0, String::new(), "yolo".to_string());
+    loop {
+        let m = take();
+        let (id, p) = (&m["id"], &m["params"]);
+        let answer = |result: Value| put(json!({ "jsonrpc": "2.0", "id": id, "result": result }));
+        let refuse = |code: i64, words: &str| {
+            let error = json!({ "code": code, "message": words });
+            put(json!({ "jsonrpc": "2.0", "id": id, "error": error }));
+        };
+        told.push(m.to_string());
+        let method = m["method"].as_str().unwrap_or("");
+        match method {
+            "initialize" => answer(json!({
+                "protocolVersion": 1, "agentInfo": { "name": "fake", "version": version },
+                "agentCapabilities": { "loadSession": true },
+            })),
+            "session/new" | "session/load" if out => {
+                refuse(-32000, "Authentication required. Code: ABCD-EFGH")
+            }
+            "session/new" | "session/load" => {
+                if method == "session/load" {
+                    assert_eq!(p["sessionId"], "s1");
+                    say("an old answer ");
+                    update(
+                        json!({ "sessionUpdate": "tool_call", "toolCallId": "old", "kind": "edit", "status": "completed" }),
+                    );
+                }
+                notice("Info: some tools are off");
+                // no arguments, `agent stdio`: a list of modes. Else a config option
+                let modes =
+                    json!(["yolo", "ask", "default"].map(|m| json!({ "id": m, "value": m })));
+                let mut s = json!({ "sessionId": "s1" });
+                if args.is_empty() || args[0] == "agent" {
+                    s["modes"] = json!({ "currentModeId": mode, "availableModes": modes });
+                    s["models"] = json!({ "currentModelId": "a", "availableModels": [{ "modelId": "big/m-1" }] });
+                } else {
+                    s["configOptions"] = json!([
+                        { "id": "mode", "currentValue": mode, "options": modes },
+                        { "id": "model", "currentValue": "a", "options": [{ "value": "a" }, { "value": "big/m-1" }] },
+                        { "id": "allow_all", "currentValue": "off", "options": [] },
+                    ]);
+                }
+                answer(s);
+            }
+            "session/set_mode" | "session/set_config_option" => {
+                if method == "session/set_mode" || p["configId"] == "mode" {
+                    let new = p.get("modeId").or(p.get("value")).unwrap();
+                    mode = new.as_str().unwrap().into();
+                }
+                answer(json!({}));
+            }
+            "session/set_model" => answer(json!({})),
+            "session/prompt" => {
+                let prompt = p["prompt"][0]["text"].as_str().unwrap();
+                if turn == 0 {
+                    // (what was put before the prompt ends with an empty line)
+                    let last = prompt.split("\n\nAnswer with one JSON").next().unwrap();
+                    let last = last.rsplit("\n\n").next().unwrap();
+                    script = last.lines().next().unwrap().into();
+                }
+                if let Some(log) = &log {
+                    let before = std::fs::read_to_string(log).unwrap_or_default();
+                    std::fs::write(log, format!("{before}{script};")).unwrap();
+                    if script == "history" {
+                        script = format!("say {before}");
+                    }
+                }
+                let end = || answer(json!({ "stopReason": "end_turn" }));
+                notice("Info: thinking");
+                if prompt.starts_with("That wasn't allowed")
+                    || prompt.starts_with("You can't use tools")
+                {
+                    say("denied");
+                    end();
+                    continue;
+                }
+                match script.split_once(' ') {
+                    Some(("stop", why)) => {
+                        answer(json!({ "stopReason": why }));
+                        continue;
+                    }
+                    Some(("notice", words)) => {
+                        notice(words);
+                        end();
+                        continue;
+                    }
+                    _ if script == "mode" => script = format!("say {mode}"),
+                    _ if script == "loosen" => {
+                        let all = json!([{ "id": "allow_all", "currentValue": "on" }]);
+                        update(
+                            json!({ "sessionUpdate": "config_option_update", "configOptions": all }),
+                        );
+                        sleep();
+                    }
+                    _ => {}
+                }
+                match act(&script, turn, &told) {
+                    Act::Say(text) => {
+                        say(&text);
+                        if text.starts_with("half") {
+                            sleep();
+                        }
+                        end();
+                    }
+                    Act::Fail(words) => refuse(-32603, &words),
+                    Act::Tool(kind, input) => {
+                        say("Let me see. ");
+                        update(
+                            json!({ "sessionUpdate": "tool_call", "toolCallId": "c1", "title": kind, "kind": kind,
+                            "status": "pending", "rawInput": {}, "locations": [] }),
+                        );
+                        update(
+                            json!({ "sessionUpdate": "tool_call_update", "toolCallId": "c1", "status": "in_progress",
+                            "rawInput": input }),
+                        );
+                        let options = json!([
+                            { "optionId": "a", "kind": "allow_always" }, { "optionId": "o", "kind": "allow_once" },
+                            { "optionId": "r", "kind": "reject_once" },
+                        ]);
+                        let call = json!({ "toolCallId": "c1", "rawInput": {}, "locations": [] });
+                        put(
+                            json!({ "jsonrpc": "2.0", "id": "q1", "method": "session/request_permission",
+                            "params": { "sessionId": "s1", "toolCall": call, "options": options } }),
+                        );
+                        if let Some(file) = input["withdraw"].as_str() {
+                            while !Path::new(file).exists() {
+                                std::thread::sleep(Duration::from_millis(10));
+                            }
+                            put(
+                                json!({ "jsonrpc": "2.0", "method": "$/cancel_request", "params": { "requestId": "q1" } }),
+                            );
+                            sleep();
+                        }
+                        let r = take();
+                        assert_eq!(r["id"], "q1");
+                        let yes = r["result"]["outcome"]["optionId"] == "o";
+                        assert!(yes || r["result"]["outcome"]["optionId"] == "r");
+                        let status = if yes { "completed" } else { "failed" };
+                        update(
+                            json!({ "sessionUpdate": "tool_call_update", "toolCallId": "c1", "status": status }),
+                        );
+                        // (after a no most just stop)
+                        if yes {
+                            say("allowed");
+                        }
+                        end();
+                    }
+                    Act::Rogue => {
+                        update(
+                            json!({ "sessionUpdate": "tool_call", "toolCallId": "c9", "title": "x", "kind": "edit",
+                            "status": "completed" }),
+                        );
+                        say("went on");
+                        end();
+                    }
+                }
+                turn += 1;
+            }
+            // what it asks for and isn't given
+            _ => {}
+        }
     }
 }

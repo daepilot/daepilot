@@ -1,5 +1,6 @@
 //! `agent.list` and `task.*`: an app's tasks, given to the agent its user already has. See docs/protocol.md.
 
+mod acp;
 mod agent;
 mod child;
 mod claude;
@@ -7,7 +8,9 @@ mod codex;
 #[cfg(test)]
 mod fake;
 mod find;
+mod loose;
 mod pi;
+mod rpc;
 mod schema;
 #[cfg(test)]
 mod scripted;
@@ -16,8 +19,9 @@ mod store;
 mod tests;
 
 use crate::module::{Approver, Caller, Ctx, Method, Module, Outbox};
-use agent::{Agent, Answer, Job, Run};
-use daepilot_protocol::{AgentInfo, ErrorKind, Failure, Grant, Task, TaskRun, TaskState};
+use agent::{Agent, Answer, Held, Job, Run};
+use daepilot_protocol::{AgentInfo, ErrorKind, Failure, Grant, Hold, Task, TaskRun, TaskState};
+use loose::Loose;
 use schema::Schema;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -30,6 +34,8 @@ use store::{Record, Store, Talk};
 
 /// Tasks that run at a time, over all apps.
 const RUNNING_MAX: usize = 4;
+/// How long what was found out about the agents counts.
+const LOOKED: Duration = Duration::from_secs(20);
 /// What one app may have that isn't done yet: tasks, and bytes asked.
 const WAITING_MAX: usize = 200;
 const WAITING_BYTES: usize = 32 * 1024 * 1024;
@@ -56,6 +62,7 @@ pub struct Tasks {
     agents: Vec<Box<dyn Agent>>,
     /// what the last look at the agents found, and when it began
     looked: Mutex<Option<(Instant, Vec<AgentInfo>)>>,
+    loose: Loose,
     store: Store,
     state: Mutex<State>,
     /// a task ended, went away, or the daemon stops
@@ -66,8 +73,11 @@ pub struct Tasks {
 struct State {
     entries: HashMap<String, Entry>,
     queue: VecDeque<String>,
-    /// tasks whose runner is still at work, cancelled ones included
-    running: HashSet<String>,
+    /// tasks whose runner is still at work, cancelled ones included, and their apps
+    running: HashMap<String, String>,
+    /// when each app last had its turn: the count of all turns
+    turns: HashMap<String, u64>,
+    turn: u64,
     /// the order they came in
     count: u64,
     stopping: bool,
@@ -81,6 +91,27 @@ struct Entry {
     /// while it is queued
     job: Option<Box<Job>>,
     run: Arc<Run>,
+}
+
+impl State {
+    /// The task whose turn it is: of the app that has the fewest at work, and among those of the one that waited longest
+    /// since its last turn. An extension is an app of its own here.
+    fn next(&mut self) -> Option<String> {
+        let mut first: HashMap<&str, (usize, &String)> = HashMap::new();
+        for (i, id) in self.queue.iter().enumerate() {
+            if let Some(e) = self.entries.get(id) {
+                first.entry(&e.record.app).or_insert((i, id));
+            }
+        }
+        let at_work = |app: &str| self.running.values().filter(|a| *a == app).count();
+        let turn = |app: &str| self.turns.get(app).copied().unwrap_or(0);
+        let next = first
+            .into_iter()
+            .min_by_key(|(app, (i, _))| (at_work(app), turn(app), *i));
+        let id = next.map(|(_, (_, id))| id.clone())?;
+        self.queue.retain(|q| *q != id);
+        Some(id)
+    }
 }
 
 impl Entry {
@@ -122,21 +153,26 @@ struct Get {
     wait_ms: Option<u64>,
 }
 
+/// In the order in which one is picked when the app names none.
+fn agents() -> Vec<Box<dyn Agent>> {
+    let mut all: Vec<Box<dyn Agent>> = vec![
+        Box::new(claude::Claude),
+        Box::new(codex::Codex::new()),
+        Box::new(pi::Pi),
+    ];
+    for a in acp::agents() {
+        all.push(Box::new(a));
+    }
+    all
+}
+
 fn read<T: serde::de::DeserializeOwned>(params: Value) -> Result<T, Failure> {
     serde_json::from_value(params).map_err(Failure::invalid)
 }
 
 impl Tasks {
     pub fn new(ctx: Ctx, approver: Arc<dyn Approver>) -> Arc<Tasks> {
-        Tasks::with(
-            ctx,
-            approver,
-            vec![
-                Box::new(claude::Claude),
-                Box::new(codex::Codex),
-                Box::new(pi::Pi),
-            ],
-        )
+        Tasks::with(ctx, approver, agents())
     }
 
     fn with(ctx: Ctx, approver: Arc<dyn Approver>, agents: Vec<Box<dyn Agent>>) -> Arc<Tasks> {
@@ -169,10 +205,11 @@ impl Tasks {
         }
         let tasks = Arc::new_cyclic(|me| Tasks {
             me: me.clone(),
-            out: ctx.out,
+            out: ctx.out.clone(),
             approver,
             agents,
             looked: Mutex::default(),
+            loose: Loose::new(ctx),
             store,
             state: Mutex::new(state),
             changed: Condvar::new(),
@@ -187,49 +224,65 @@ impl Tasks {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The agents an app can give something to: one that can take no task at all isn't one of them.
-    /// Each look starts programs: calls that come during one share the next.
+    /// All agents, the ones that aren't installed too. Each look starts programs: what it found counts for a while, and
+    /// calls that come during one share it.
     fn agents(&self) -> Vec<AgentInfo> {
-        let came = Instant::now();
         let mut looked = self.looked.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, found)) = looked.as_ref().filter(|(at, _)| *at >= came) {
+        if let Some((_, found)) = looked.as_ref().filter(|(at, _)| at.elapsed() < LOOKED) {
             return found.clone();
         }
-        let at = Instant::now();
         let found = self.look();
-        *looked = Some((at, found.clone()));
+        *looked = Some((Instant::now(), found.clone()));
         found
     }
 
     fn look(&self) -> Vec<AgentInfo> {
         let look = |a: &dyn Agent| {
             let command = a.command();
+            // (both have their own time: together they take no longer than one)
+            let (version, logged_in) = thread::scope(|s| {
+                let version = s.spawn(|| a.version(command.as_ref()?));
+                let logged_in = command.as_ref().and_then(|c| a.logged_in(c));
+                (version.join().ok().flatten(), logged_in)
+            });
+            let old = version.as_ref().is_some_and(|v| find::older(v, a.oldest()));
+            let way = |folder| {
+                let mut way = a.held(folder).way();
+                if old && way.hold != Hold::No {
+                    way.hold = Hold::No;
+                    way.why = Some(format!("It is older than {}.", a.oldest()));
+                }
+                way
+            };
             AgentInfo {
                 id: a.id().into(),
                 name: a.name().into(),
                 installed: command.is_some(),
-                version: command.as_ref().and_then(|c| a.version(c)),
-                logged_in: command.as_ref().and_then(|c| a.logged_in(c)),
+                version,
+                logged_in,
+                answers: way(false),
+                folder: way(true),
             }
         };
         thread::scope(|s| {
-            let offered = self
+            let all: Vec<_> = self
                 .agents
                 .iter()
-                .filter(|a| a.cannot(false).is_none() || a.cannot(true).is_none());
-            let all: Vec<_> = offered.map(|a| s.spawn(move || look(a.as_ref()))).collect();
+                .map(|a| s.spawn(move || look(a.as_ref())))
+                .collect();
             all.into_iter().filter_map(|j| j.join().ok()).collect()
         })
     }
 
-    /// The agent for a task: the one that is named, else the first installed one that can take it.
+    /// The agent for a task: the one that is named, else the first installed one that does it strictly.
     fn pick(&self, named: Option<&str>, folder: bool) -> Result<&dyn Agent, Failure> {
         let missing = |words: String| Failure::new(ErrorKind::AgentMissing, words);
         if let Some(id) = named {
             let agent = self.agents.iter().find(|a| a.id() == id);
             let agent = agent.ok_or_else(|| Failure::invalid(format!("agent: unknown: {id}")))?;
-            if let Some(why) = agent.cannot(folder) {
-                return Err(Failure::new(ErrorKind::Unsupported, why));
+            if let Held::No(why) = agent.held(folder) {
+                let words = format!("{} can't do this: {why}", agent.name());
+                return Err(Failure::new(ErrorKind::Unsupported, words));
             }
             return match agent.command() {
                 Some(_) => Ok(agent.as_ref()),
@@ -240,7 +293,7 @@ impl Tasks {
             .agents
             .iter()
             .map(|a| a.as_ref())
-            .filter(|a| a.cannot(folder).is_none())
+            .filter(|a| a.held(folder) == Held::Strict)
             .collect();
         able.iter()
             .find(|a| a.command().is_some())
@@ -248,10 +301,26 @@ impl Tasks {
             .ok_or_else(|| {
                 let names: Vec<_> = able.iter().map(|a| a.name()).collect();
                 missing(format!(
-                    "no agent for this is installed ({})",
+                    "no agent is installed that can be held to this ({}); one that can't be must be named",
                     names.join(", ")
                 ))
             })
+    }
+
+    /// Whether this app may give this agent a task: one that isn't held to all of it needs the app's `loose`.
+    /// True: and the user must have agreed.
+    fn needs_yes(agent: &dyn Agent, folder: bool, loose: bool) -> Result<bool, Failure> {
+        match agent.held(folder) {
+            Held::Strict => Ok(false),
+            Held::Loose(..) if loose => Ok(true),
+            Held::Loose(why, _) | Held::No(why) => Err(Failure::new(
+                ErrorKind::Unsupported,
+                format!(
+                    "{} can't be held to this task: {why} With `loose: true` it runs anyway, once the user has agreed to that",
+                    agent.name()
+                ),
+            )),
+        }
     }
 
     fn start(&self, who: &Caller, ask: TaskRun) -> Result<Task, Failure> {
@@ -296,9 +365,15 @@ impl Tasks {
                 "agent: this conversation is with {agent}"
             )));
         }
-        let agent = self.pick(named.as_deref(), folder.is_some())?.id();
+        let agent = self.pick(named.as_deref(), folder.is_some())?;
+        if Tasks::needs_yes(agent, folder.is_some(), ask.loose)? {
+            self.loose.ask(&self.store, who, agent)?;
+        }
+        let agent = agent.id();
         let talk = earlier.map(|(_, t)| t);
         let id = store::new_id();
+        let before = ask.continues.as_ref();
+        let before = before.map(|b| self.store.files(&who.app, b)).transpose();
         let job = Box::new(Job {
             prompt: ask.prompt,
             system: ask.system.or_else(|| talk.as_ref()?.system.clone()),
@@ -308,6 +383,8 @@ impl Tasks {
             empty: self.store.empty(&who.app).map_err(Failure::internal)?,
             files: self.store.files(&who.app, &id).map_err(Failure::internal)?,
             resume: talk.map(|t| t.session),
+            before: before.map_err(Failure::internal)?,
+            loose: ask.loose,
         });
         if let Some(before) = &ask.continues {
             self.approver.continues(&who.app, &id, before);
@@ -382,20 +459,21 @@ impl Tasks {
         );
     }
 
-    /// Starts what is queued while there is room.
+    /// Starts what is queued while there is room, for one app after the other.
     fn pump(&self, st: &mut State) {
         while st.running.len() < RUNNING_MAX && !st.stopping {
-            let Some(id) = st.queue.pop_front() else {
-                return;
-            };
+            let Some(id) = st.next() else { return };
             let Some(e) = st.entries.get_mut(&id) else {
                 continue;
             };
             let Some(job) = e.job.take() else { continue };
+            let app = e.record.app.clone();
             e.record.task.state = TaskState::Running;
             self.tell(e);
             let (me, agent, run) = (self.me.clone(), e.record.task.agent.clone(), e.run.clone());
-            st.running.insert(id);
+            st.turn += 1;
+            st.turns.insert(app.clone(), st.turn);
+            st.running.insert(id, app);
             thread::spawn(move || {
                 let Some(me) = me.upgrade() else { return };
                 let work = std::panic::AssertUnwindSafe(|| me.work(&agent, &job, &run));
@@ -412,6 +490,13 @@ impl Tasks {
 
     fn work(&self, agent: &str, job: &Job, run: &Arc<Run>) -> Result<Answer, Failure> {
         let agent = self.pick(Some(agent), job.folder.is_some())?;
+        // (an agent may have become less strict while the task waited)
+        if Tasks::needs_yes(agent, job.folder.is_some(), job.loose)?
+            && !self.loose.agreed(&self.store, &run.app, agent)
+        {
+            let words = "the user didn't agree to this agent";
+            return Err(Failure::new(ErrorKind::ConsentDenied, words));
+        }
         let gone = || {
             Failure::new(
                 ErrorKind::AgentMissing,
@@ -423,6 +508,9 @@ impl Tasks {
 
     fn ended(&self, run: &Run, job: &Job, out: Result<Answer, Failure>) {
         run.let_go();
+        if out.is_err() || run.stopped() {
+            self.store.drop_own(&run.app, &run.task);
+        }
         let mut st = self.lock();
         st.running.remove(&run.task);
         // (cancelled meanwhile: it has its end; its app removed: it is gone)
@@ -598,7 +686,9 @@ impl Module for Tasks {
     }
 
     fn removed(&self, app: &str) {
+        self.loose.removed(app);
         let mut st = self.lock();
+        st.turns.remove(app);
         let own = st.entries.iter().filter(|(_, e)| e.record.app == app);
         let ids: HashSet<String> = own.map(|(id, _)| id.clone()).collect();
         for e in ids.iter().filter_map(|id| st.entries.remove(id)) {
@@ -607,7 +697,7 @@ impl Module for Tasks {
         st.queue.retain(|q| !ids.contains(q));
         self.changed.notify_all();
         // an agent that is still there holds its folder
-        let still = |st: &mut State| !st.running.is_disjoint(&ids);
+        let still = |st: &mut State| st.running.keys().any(|id| ids.contains(id));
         drop(
             self.changed
                 .wait_timeout_while(st, Duration::from_secs(10), still),

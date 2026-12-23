@@ -26,6 +26,8 @@ Version 1. The types are in `protocol/src/lib.rs`; this file says what they mean
 | `apps.json` | registered apps: id, name, executable, grants, SHA-256 of the token |
 | `clients/<app>.token` | where the SDKs keep an app's token, readable by this user only |
 | `tasks/<app>/<id>.json` | tasks and their answers |
+| `tasks/<app>/<id>.agent/` | what the agent keeps of a task's conversation, when it can keep it apart from its own |
+| `tasks/<app>/loose.json` | what the user agreed to for each agent that is only loosely held |
 | `extensions/<name>/`, `extensions/<name>.json` | installed extensions; what the user agreed to for each |
 | `devices.json` | paired devices, SHA-256 of their tokens; whether `remote` is on and its port |
 
@@ -126,15 +128,19 @@ Events, to attached connections:
 
 - `run` answers at once with a queued or running task. `get` with `waitMs` (at most 60000) answers when it ends or the time is up.
 - A running task's `text` is what is written so far, and the `at` of its next `task.text` is its length: a client that reconnects goes on from there.
-- Without `folder` the agent only answers: no tools, no files, no commands, no settings of the user's projects, in an empty folder. With `folder` (needs the `folder` grant) it may read there; each change or command is approved first, and so is reading elsewhere. An agent that can't be held to this answers `unsupported`.
+- Without `folder` the agent only answers: no tools, no files, no commands, no settings of the user's projects, in an empty folder. With `folder` (needs the `folder` grant) it may read there; each change or command is approved first, and so is reading elsewhere.
 - No settings, hooks, instruction files or MCP servers of the user or the project apply to a task, in a folder either.
+- Not every agent can be held to these two. `AgentInfo` says how far for each kind of task, `answers` (without a folder) and `folder`: `{hold, why}`. `strict`: to all of it. `loose`: not to all, and `why` says in a sentence what it may do. `no`: it can't do such a task, or it is too old a version.
+- `loose` runs only when the task has `loose: true` and the user agreed: `run` asks them once per app and agent, in a system dialog that says what the agent may do, and answers when they did. `consent_denied`: they didn't; they aren't asked again for 5 minutes. A yes holds until the app is removed or the agent may do something else than what was said. Otherwise `unsupported`.
+- Without `agent` it is the first installed one that does the task strictly, else `agent_missing`: a loose one has to be named.
+- `agent.list` starts programs, so what it finds counts for 20 s. `version` and `loggedIn` are null when an agent doesn't say in time.
 - With `schema`, `data` is checked against it by the daemon. An answer that doesn't match is asked for once more, then `bad_answer`; so is one whose check takes longer than 5 s.
-- `continue` goes on from an earlier task that is `done`, with the same agent and the same `folder`. `model` and `system` stay unless they are given, `schema` doesn't. The earlier task can be continued again.
+- `continue` goes on from an earlier task that is `done`, with the same agent and the same `folder`. `model` and `system` stay unless they are given, `schema` doesn't. The earlier task can be continued again, from where it ended (`grok`, `kimi`, `mistral-vibe`, `droid` and `hermes` have one conversation that only gets longer).
 - An ended task's answer is kept 30 days, at most 200 per app.
-- Tasks go on when the app is closed. At most 4 run at a time over all apps; the rest are queued.
+- Tasks go on when the app is closed. At most 4 run at a time over all apps; the rest are queued. A place that gets free goes to the app with the fewest running, then to the one whose last turn is longest ago. A device counts as its app, an extension as itself.
 - An app may have 200 tasks and 32 MB of prompts and schemas that aren't done yet; one more is `invalid`. `system` is at most 256 KB.
 - A task that was running when the daemon stopped is `failed` with `interrupted`.
-- `error.kind`: `agent_missing`, `agent_login`, `agent_limit`, `agent_failed`, `bad_answer`, `interrupted`.
+- `error.kind`: `agent_missing`, `agent_login`, `agent_limit`, `agent_failed`, `bad_answer`, `interrupted`; `unsupported` or `consent_denied` when an agent became less strict while the task waited.
 - The daemon runs the user's own command line agent, unchanged, and never reads its login.
 
 Events, to the app's connections that hold `run`:

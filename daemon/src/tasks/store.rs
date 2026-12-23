@@ -65,6 +65,24 @@ fn folder_name(app: &str) -> Option<String> {
     fits.then(|| app.into())
 }
 
+/// After a task's id: the folder its agent keeps its things in.
+pub const OWN: &str = ".agent";
+
+/// Copies a folder. What it links to isn't followed.
+pub fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for e in std::fs::read_dir(from)? {
+        let e = e?;
+        let (kind, to) = (e.file_type()?, to.join(e.file_name()));
+        if kind.is_dir() {
+            copy(&e.path(), &to)?;
+        } else if kind.is_file() {
+            std::fs::copy(e.path(), to)?;
+        }
+    }
+    Ok(())
+}
+
 /// Writes a file whole or not at all, readable by this user only.
 pub fn write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut new = path.as_os_str().to_owned();
@@ -94,6 +112,11 @@ impl Store {
             return Err(std::io::Error::other("not a task id"));
         }
         Ok(self.dir(app)?.join(id))
+    }
+
+    /// What the user agreed to for this app (loose.rs).
+    pub fn agreed(&self, app: &str) -> std::io::Result<PathBuf> {
+        Ok(self.dir(app)?.join("loose.json"))
     }
 
     /// The folder in which an app's tasks only answer: always the same one, since an agent finds a conversation again by
@@ -131,6 +154,14 @@ impl Store {
         for end in ["json", "pi.jsonl"] {
             let _ = std::fs::remove_file(files.with_extension(end));
         }
+        self.drop_own(app, id);
+    }
+
+    /// Nothing goes on from this task: what its agent kept goes.
+    pub fn drop_own(&self, app: &str, id: &str) {
+        if let Ok(files) = self.files(app, id) {
+            let _ = std::fs::remove_dir_all(files.with_extension(&OWN[1..]));
+        }
     }
 
     pub fn delete_app(&self, app: &str) -> std::io::Result<()> {
@@ -149,7 +180,7 @@ impl Store {
                 .flatten()
                 .map(|e| e.path())
         };
-        let mut all = vec![];
+        let (mut all, mut kept) = (vec![], vec![]);
         for file in list(&self.0).flat_map(|d| list(&d)) {
             let Some((id, end)) = file
                 .file_name()
@@ -171,8 +202,15 @@ impl Store {
                         .is_ok_and(|f| f.with_extension(end) == file)
                 };
                 all.extend(read.filter(|r| r.task.id == id && own(r)));
+            } else if end == &OWN[1..] {
+                kept.push((id.to_string(), file));
             } else if end != "pi.jsonl" {
                 let _ = std::fs::remove_file(&file);
+            }
+        }
+        for (id, dir) in kept {
+            if !all.iter().any(|r| r.task.id == id && r.talk.is_some()) {
+                let _ = std::fs::remove_dir_all(dir);
             }
         }
         all.sort_by_key(|r| r.task.created_at);

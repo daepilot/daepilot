@@ -1,13 +1,14 @@
-//! What an agent is to the daemon: a program that is found, asked, and answers. One per file: claude.rs, codex.rs,
-//! pi.rs.
+//! What an agent is to the daemon: a program that is found, asked, and answers. claude.rs, codex.rs and pi.rs are one
+//! each; acp.rs is all that speak the Agent Client Protocol.
 
 use super::child::{self, Tree};
 use super::find;
 use super::schema::Schema;
+use super::store;
 use crate::module::{Approver, Outbox};
-use daepilot_protocol::{ApprovalAsk, Choice, ErrorKind, Failure, Grant};
+use daepilot_protocol::{ApprovalAsk, Choice, ErrorKind, Failure, Grant, Hold, Way};
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -16,24 +17,55 @@ use std::time::{Duration, Instant};
 const SILENCE: Duration = Duration::from_secs(30 * 60);
 /// How often a waiting runner looks up.
 pub const TICK: Duration = Duration::from_millis(500);
+/// How long an agent has to say its version, or whether it is logged in.
+pub const ASKED: Duration = Duration::from_secs(8);
+
+/// How far an agent can be held to a kind of task.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Held {
+    Strict,
+    /// what it may do that it shouldn't, in English and Korean: the user agrees to these words
+    Loose(&'static str, &'static str),
+    /// why it can't do it at all
+    No(&'static str),
+}
+
+impl Held {
+    pub fn way(self) -> Way {
+        let (hold, why) = match self {
+            Held::Strict => (Hold::Strict, None),
+            Held::Loose(why, _) => (Hold::Loose, Some(why)),
+            Held::No(why) => (Hold::No, Some(why)),
+        };
+        Way {
+            hold,
+            why: why.map(String::from),
+        }
+    }
+}
 
 pub trait Agent: Send + Sync {
     fn id(&self) -> &'static str;
     fn name(&self) -> &'static str;
     /// The argv prefix that starts it. None: not installed.
     fn command(&self) -> Option<Vec<String>>;
-    /// Why it can't be given a task: one that only answers, or one with a folder. None: it can.
-    fn cannot(&self, folder: bool) -> Option<&'static str>;
+    /// How far it is held to a task that only answers, or to one with a folder.
+    fn held(&self, folder: bool) -> Held;
+    /// The version from which on that is so. An older one is given nothing.
+    fn oldest(&self) -> &'static str {
+        "0.0.0"
+    }
     /// Asked of the agent itself; its login is never read. None: it doesn't say.
     fn logged_in(&self, command: &[String]) -> Option<bool>;
     /// Does the task, to its answer. Ends everything it started.
     fn run(&self, command: &[String], job: &Job, run: &Arc<Run>) -> Result<Answer, Failure>;
 
     fn version(&self, command: &[String]) -> Option<String> {
-        child::ask(command, &["--version"], Duration::from_secs(10))
-            .and_then(|(_, s)| find::version_in(&s))
+        child::ask(command, &["--version"], ASKED).and_then(|(_, s)| find::version_in(&s))
     }
 }
+
+const ANSWERING: &str = "Answer the request directly. You have no tools: you can't read files, run commands or look anything up.";
 
 /// What to do.
 pub struct Job {
@@ -49,14 +81,24 @@ pub struct Job {
     pub files: PathBuf,
     /// the conversation that goes on, as `Answer::session` gave it
     pub resume: Option<String>,
+    /// `files` of the task it is from
+    pub before: Option<PathBuf>,
+    /// the app takes an agent that isn't held to all of it
+    pub loose: bool,
 }
 
 impl Job {
     /// The system prompt of a task that only answers.
     pub fn answering(&self) -> &str {
-        self.system.as_deref().unwrap_or(
-            "Answer the request directly. You have no tools: you can't read files, run commands or look anything up.",
-        )
+        self.system.as_deref().unwrap_or(ANSWERING)
+    }
+
+    /// The system prompt, if there is one to give.
+    pub fn instructions(&self) -> Option<&str> {
+        match self.folder {
+            Some(_) => self.system.as_deref(),
+            None => Some(self.answering()),
+        }
     }
 
     /// `files` with `end` put after it.
@@ -64,6 +106,21 @@ impl Job {
         let mut name = self.files.clone().into_os_string();
         name.push(end);
         name.into()
+    }
+
+    /// A folder in which the agent keeps what it keeps, for this task alone: with it goes the conversation. One that
+    /// goes on starts with a copy, so the earlier one can go on again.
+    pub fn own(&self) -> std::io::Result<PathBuf> {
+        let dir = self.file(store::OWN);
+        crate::safe::create_dir(&dir)?;
+        if let Some(before) = &self.before {
+            let mut from = before.clone().into_os_string();
+            from.push(store::OWN);
+            if Path::new(&from).is_dir() {
+                store::copy(from.as_ref(), &dir)?;
+            }
+        }
+        Ok(dir)
     }
 }
 
