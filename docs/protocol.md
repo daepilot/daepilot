@@ -28,12 +28,14 @@ Version 1. The types are in `protocol/src/lib.rs`; this file says what they mean
 | `daemon.json` | `{pid, port, version, protocol, startedAt}` |
 | `daemon.token` | the daemon's own token, readable by this user only |
 | `daemon.stopped` | there after the user stopped the daemon, before it hangs up, until one starts: for a client that wasn't connected then |
-| `daemon.lock`, `daemon.log` | one daemon per home; its log |
+| `daemon.lock` | one daemon per home |
+| `daemon.log`, `daemon.log.1` | its log: at most 1 MB, and the 1 MB before that |
 | `bin/daepilot[.exe]`, `install.lock` | the installed program; one install at a time |
 | `bin/daepilotw.exe` | Windows, with autostart on: starts the daemon without a console window |
-| `apps.json` | registered apps: id, name, executable, grants, SHA-256 of the token |
+| `apps.json` | registered apps: id, name, executable, grants, SHA-256 of the token. One that can't be read is kept as `apps.json.bad`, and the apps ask again |
 | `clients/<app>.token` | where the SDKs keep an app's token, readable by this user only |
 | `tasks/<app>/<id>.json` | tasks and their answers |
+| `tasks/<app>/empty/` | the folder of tasks that only answer |
 | `tasks/<app>/<id>.agent/`, `tasks/<app>/<id>.pi.jsonl` | what an agent needs to go on from a task, prompts included, when it can keep it apart from its own. Claude Code can't: it keeps it in `~/.claude/projects`, where it stays when the app is removed |
 | `tasks/<app>/loose.json` | what the user agreed to for each agent that is only loosely held |
 | `extensions/<name>/`, `extensions/<name>.json` | installed extensions; what the user agreed to for each |
@@ -178,7 +180,7 @@ Events, to the app's connections that hold `run`:
 - `wait` holds for at most 60000 ms. It gives the answer for 5 minutes after it was given; `withdrawn` counts as one.
 - An app that holds `process` answers its own prompts, from any of its connections or devices. For any other app the daemon asks in a system dialog, so an app can't say yes for the user.
 - An app may have 1000 prompts and 32 MB of them waiting for an answer; one more is `invalid`. Its last 1000 answers are kept.
-- A prompt ends when its asker has no connection for 30 s, or its task ends.
+- A prompt ends when its task does, or when the app has had no connection that could answer it for 30 s: a phone without `process` doesn't count, but for one in a system dialog any connection does.
 - `always` holds for the same tool in the same task's conversation, until the daemon stops. For a prompt an app put up itself, the app remembers it.
 - A prompt asked in a system dialog is listed too, but `answer` and `withdraw` are `forbidden` for it.
 
@@ -259,7 +261,7 @@ Off until an app turns it on.
 
 - `host`: the base64url of the SHA-256 of the daemon's public key.
 - `GET /v1/host`: the daemon's line to the relay. The daemon sends the text `{"v":1,"key","token"?,"moved"?}`. The relay starts a Noise handshake with that key, the same pattern, prologue `daepilot-relay-v1`; the daemon's answer shows that it holds the key. Then text frames from the relay: `{"ready":true}`, and `{"open":"<id>"}` for each device. A later line for the same key takes the place of the earlier one; devices that are connected stay. With `moved: true` they don't: the daemon calls from another address than before, so its ends of those connections are dead, and the relay closes them with 1001. The relay pings the line every 30 s; who hears nothing for 90 s hangs up.
-- `GET /v1/accept/<id>`: the daemon's end of one device's connection. `id` is 1 to 64 of `A-Z a-z 0-9 _ -` and works once, for 10 s.
+- `GET /v1/accept/<id>`: the daemon's end of one device's connection. `id` is 1 to 64 of `A-Z a-z 0-9 _ -` and works once, for 10 s; else it is closed with 4404.
 - `GET /v1/to/<host>`: a device. Binary messages go through unchanged, both ways. No such daemon there: closed with 4404. The daemon didn't take it: 4408. Too many, for this daemon or from this address: 4429. An address with too many connections is hung up on before the handshake, or closed with 4429 when a proxy is in front.
 - `token`: a relay may be set up to take only daemons that know its token. Others are closed with 4401.
 - A closed end closes the other, with the same code. A device that sends and gets nothing for 120 s is hung up on.
