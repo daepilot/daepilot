@@ -49,6 +49,8 @@ export interface Handlers {
   event(method: string, params: any): void;
   /** A request from the daemon. */
   request(method: string, params: any): unknown;
+  /** The daemon ended the connection, with this code. */
+  closed?(code: number): void;
 }
 
 /** One connection to the daemon: JSON-RPC over a WebSocket. */
@@ -105,7 +107,8 @@ export class Socket {
     signal.addEventListener("abort", abort);
     ws.onmessage = (message) => this.#read(String(message.data));
     ws.onerror = null;
-    ws.onclose = () => {
+    ws.onclose = ({ code }) => {
+      handlers.closed?.(code);
       signal.removeEventListener("abort", abort);
       this.#end();
     };

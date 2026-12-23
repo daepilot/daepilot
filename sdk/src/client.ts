@@ -39,23 +39,33 @@ export interface ConnectOptions {
   name: string;
   /** What the app may do. The user is asked once, and again when it wants more. Default: `["run"]`. */
   grants?: Grant[];
+  /**
+   * The `daepilot` program the app brings, as a full path. Needed only when the app is packed in a way that
+   * `@daepilot/bin-<platform>-<arch>` isn't found in, or can't be run from: bundled into one file, or in an Electron
+   * `app.asar`. Ship `bin/daepilot` (`daepilot.exe` on Windows) of that package beside the app, in Electron with
+   * `asarUnpack` or `extraResources`, and give its path there.
+   */
+  program?: string;
 }
 
-/** Connects to the daemon, starting it when it isn't running. The first time, the user is asked to agree. */
-export async function connect({ app, name, grants = ["run"] }: ConnectOptions): Promise<Daepilot> {
+/**
+ * Connects to the daemon, installing and starting it when it isn't there. The first time, the user is asked to agree.
+ */
+export async function connect({ app, name, grants = ["run"], program }: ConnectOptions): Promise<Daepilot> {
   // Checked here because the id becomes a file name.
   if (!/^[a-z0-9._-]{1,64}$/.test(app) || /^\.+$/.test(app)) {
     throw new DaepilotError("invalid", `not an app id: "${app}" (use 1 to 64 of a-z 0-9 . _ -)`);
   }
-  const link = new Link(dialAsApp(app, name, grants));
+  const link = new Link(dialAsApp(app, name, grants, program));
   const daepilot = new Daepilot(link);
   await link.start();
   return daepilot;
 }
 
-function dialAsApp(app: string, name: string, grants: Grant[]): Dial {
-  return async (handlers, signal, downMs) => {
-    const open = () => reach(downMs === 0 || downMs > RESTART_MS, handlers, signal);
+function dialAsApp(app: string, name: string, grants: Grant[], program: string | undefined): Dial {
+  return async (handlers, signal, downMs, stopped) => {
+    const start = !stopped && (downMs === 0 || downMs > RESTART_MS);
+    const open = () => reach(start, handlers, signal, program);
     let wanted = grants;
     let refused: string | undefined;
     for (let registered = false; ; registered = true) {

@@ -194,6 +194,63 @@ test("calls wait while the daemon restarts", async () => {
   await daepilot.close();
 });
 
+test("a daemon the user stopped stays so until the app wants something new", async () => {
+  const daepilot = await connect(quiz);
+  await daemon.end(4000);
+  // it was looked for longer than a daemon that restarts would take
+  await assert.rejects(daepilot.agents(), { kind: "disconnected", message: "daepilot was stopped" });
+  await assert.rejects(daepilot.agents(), { kind: "disconnected", message: "daepilot was stopped" });
+  assert.equal(daemon.starts, 1);
+  await daepilot.run("hi");
+  assert.equal(daemon.starts, 2);
+  assert.equal(daemon.asked.length, 1);
+  // after that a crash is a crash again
+  await daemon.stop();
+  await daepilot.agents();
+  assert.equal(daemon.starts, 3);
+  await daepilot.close();
+});
+
+test("a stopped daemon that somebody else starts is taken up", async () => {
+  const daepilot = await connect(quiz);
+  await daemon.end(4000);
+  await waitFor(() => daemon.connections === 0);
+  await daemon.start();
+  await waitFor(() => daemon.connections === 1);
+  assert.equal((await daepilot.agents()).length, 1);
+  await daepilot.close();
+});
+
+test("a stop while the user is asked, too", async () => {
+  const daepilot = await connect(quiz);
+  daemon.apps.clear();
+  let stopped: Promise<void> | undefined;
+  daemon.onRequest = (method) => {
+    if (method === "app.register") stopped = daemon.end(4000);
+  };
+  daemon.drop();
+  await assert.rejects(daepilot.agents(), { kind: "disconnected", message: "daepilot was stopped" });
+  await stopped;
+  assert.equal(daemon.starts, 1);
+  await daepilot.close();
+});
+
+test("what a daemon that makes room didn't do is asked of the next one", async () => {
+  const daepilot = await connect(quiz);
+  daemon.onRequest = (method) => {
+    if (method !== "task.run") return;
+    daemon.onRequest = () => {};
+    void daemon.end(1012);
+  };
+  const task = await daepilot.run("hi");
+  assert.equal(daemon.starts, 2);
+  assert.ok(daemon.tasks.has(task.id));
+  // only then: this one may have been done
+  daemon.cutOn.add("task.run");
+  await assert.rejects(daepilot.run("hi"), { kind: "disconnected" });
+  await daepilot.close();
+});
+
 test("a lost answer: asked again when that does no harm, else an error", async () => {
   const daepilot = await connect(quiz);
   daemon.cutOn.add("agent.list");
