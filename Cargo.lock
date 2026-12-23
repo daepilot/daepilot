@@ -9,7 +9,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ee2b2e91eb5db869ce567ad25f44ac14e1e3d1017d9866214b4314c108909860"
 dependencies = [
  "cfg-if",
- "getrandom 0.3.4",
  "getrandom 0.4.4",
  "once_cell",
  "serde",
@@ -137,7 +136,7 @@ dependencies = [
 
 [[package]]
 name = "daepilot"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "base64",
  "daepilot-protocol",
@@ -145,6 +144,7 @@ dependencies = [
  "jsonschema",
  "libc",
  "portable-pty",
+ "semver",
  "serde",
  "serde_json",
  "sha1",
@@ -154,19 +154,20 @@ dependencies = [
 
 [[package]]
 name = "daepilot-client"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "base64",
  "daepilot-client",
  "daepilot-protocol",
  "portable-pty",
+ "semver",
  "serde",
  "serde_json",
 ]
 
 [[package]]
 name = "daepilot-protocol"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "base64",
  "serde",
@@ -637,6 +638,12 @@ name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
+
+[[package]]
+name = "semver"
+version = "1.0.28"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
 
 [[package]]
 name = "serde"

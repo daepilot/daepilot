@@ -71,7 +71,7 @@ pub fn speak(server: &Arc<Server>, socket: TcpStream, network: bool) {
         return;
     };
     if server.stopping() {
-        conn.close(1001);
+        conn.close(server.goodbye());
     }
     let mut from = ws::Reader::new(
         BufReader::new(Cursor::new(rest).chain(From(&conn))),
@@ -582,6 +582,7 @@ fn pair(server: &Server, params: Value) -> Answer {
 #[serde(default, rename_all = "camelCase")]
 struct Stop {
     when_idle: bool,
+    restart: bool,
 }
 
 #[derive(Deserialize)]
@@ -602,8 +603,9 @@ fn own(server: &Arc<Server>, method: &str, params: Value) -> Answer {
             "draining": server.draining.load(Ordering::SeqCst),
         })),
         "daemon.stop" => {
-            if read::<Stop>(params)?.when_idle {
-                server.stop_when_idle();
+            let how: Stop = read(params)?;
+            if how.when_idle || how.restart {
+                server.stop_when_idle(how.restart);
             } else {
                 files::log(&server.home, "asked to stop");
                 server.stop_asked.store(true, Ordering::SeqCst);

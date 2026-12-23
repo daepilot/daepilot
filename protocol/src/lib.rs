@@ -11,6 +11,9 @@ use std::collections::BTreeMap;
 /// Bumped when a message changes shape.
 pub const PROTOCOL: u32 = 1;
 
+/// The WebSocket close code of a daemon that the user stopped: a client doesn't start it again by itself.
+pub const CLOSE_STOPPED: u16 = 4000;
+
 /// Why a request failed. On the wire: JSON-RPC's `error` with `data.kind`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -341,10 +341,10 @@ impl Hub {
     }
 
     /// Closes every connection and gives them a moment to get what waits.
-    pub fn close_all(&self, max: Duration) {
+    pub fn close_all(&self, code: u16, max: Duration) {
         let until = Instant::now() + max;
         for c in self.all() {
-            c.close(1001);
+            c.close(code);
         }
         while self.writing.load(Ordering::SeqCst) > 0 && Instant::now() < until {
             thread::sleep(Duration::from_millis(5));

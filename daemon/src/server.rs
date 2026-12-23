@@ -111,6 +111,12 @@ pub(crate) struct Server {
     strangers: [AtomicUsize; 2],
     /// `daemon.stop` was called: stops once it's answered
     stop_asked: AtomicBool,
+    /// the same with `whenIdle`: no new work from then on
+    drain_asked: AtomicBool,
+    /// the same with `restart`: a newer daemon is to take this one's place
+    restart_asked: AtomicBool,
+    /// a thread waits for the daemon to be idle
+    watched: AtomicBool,
     stop: Mutex<bool>,
     stopped: Condvar,
 }
@@ -152,20 +158,67 @@ impl Server {
         self.stopped.notify_all();
     }
 
-    fn stop_when_idle(self: &Arc<Self>) {
-        if self.draining.swap(true, Ordering::SeqCst) {
+    /// `restart`: until nothing runs the daemon goes on as before, new work included. That may take hours.
+    fn stop_when_idle(self: &Arc<Self>, restart: bool) {
+        if restart {
+            self.restart_asked.store(true, Ordering::SeqCst);
+        } else {
+            self.drain_asked.store(true, Ordering::SeqCst);
+            self.draining.store(true, Ordering::SeqCst);
+        }
+        if self.watched.swap(true, Ordering::SeqCst) {
             return;
         }
         files::log(&self.home, "stops when idle");
         let s = self.clone();
         spawn(move || {
             while !s.stopping() {
-                if s.starting.load(Ordering::SeqCst) == 0 && s.busy() == 0 {
-                    return s.stop_now();
+                if s.idle() {
+                    // nothing new begins while it's looked at once more
+                    s.draining.store(true, Ordering::SeqCst);
+                    if s.idle() {
+                        // at once: who asks for something while the parts stop is served by the next daemon
+                        if s.makes_room() {
+                            s.hub.close_all(s.goodbye(), Duration::ZERO);
+                        }
+                        return s.stop_now();
+                    }
                 }
+                let drains = s.drain_asked.load(Ordering::SeqCst);
+                s.draining.store(drains, Ordering::SeqCst);
                 s.rest(Duration::from_millis(200));
             }
         });
+    }
+
+    fn idle(&self) -> bool {
+        let asking = || {
+            let all = self.hub.all();
+            all.iter().any(|c| c.asking.load(Ordering::SeqCst))
+        };
+        self.starting.load(Ordering::SeqCst) == 0
+            && self.busy() == 0
+            // a question on the screen doesn't vanish for an update
+            && (self.drain_asked.load(Ordering::SeqCst) || !asking())
+    }
+
+    /// It stops only for a newer one: nobody asked for no daemon.
+    fn makes_room(&self) -> bool {
+        self.restart_asked.load(Ordering::SeqCst)
+            && !self.stop_asked.load(Ordering::SeqCst)
+            && !self.drain_asked.load(Ordering::SeqCst)
+    }
+
+    /// What connections are closed with when the daemon stops.
+    fn goodbye(&self) -> u16 {
+        if self.makes_room() {
+            1012
+        } else if self.stop_asked.load(Ordering::SeqCst) || self.drain_asked.load(Ordering::SeqCst)
+        {
+            daepilot_protocol::CLOSE_STOPPED
+        } else {
+            1001
+        }
     }
 
     /// Sleeps, or less when the daemon stops.
@@ -284,6 +337,9 @@ pub fn serve(home: &Path, options: Options) -> Result<Daemon, Refused> {
             starting: AtomicUsize::new(0),
             strangers: Default::default(),
             stop_asked: AtomicBool::new(false),
+            drain_asked: AtomicBool::new(false),
+            restart_asked: AtomicBool::new(false),
+            watched: AtomicBool::new(false),
             stop: Mutex::new(false),
             stopped: Condvar::new(),
         }
@@ -333,10 +389,11 @@ impl Daemon {
         &self.server.info
     }
 
-    /// Serves until someone asks the daemon to stop.
-    pub fn wait(self) {
+    /// Serves until someone asks the daemon to stop. True: a newer one is to take its place.
+    pub fn wait(self) -> bool {
         let s = &self.server;
         drop(s.stopped.wait_while(lock(&s.stop), |stop| !*stop));
+        s.makes_room()
     }
 }
 
@@ -365,7 +422,7 @@ impl Drop for Daemon {
         if wait.recv_timeout(Duration::from_secs(10)).is_err() {
             files::log(&s.home, "a part of the daemon didn't stop in time");
         }
-        s.hub.close_all(Duration::from_secs(1));
+        s.hub.close_all(s.goodbye(), Duration::from_secs(1));
         if files::read_info(&s.home).as_ref() == Some(&s.info) {
             let _ = std::fs::remove_file(files::info_file(&s.home));
         }

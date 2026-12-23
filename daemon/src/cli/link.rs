@@ -3,7 +3,6 @@
 use super::NOT_RUNNING;
 use crate::safe;
 use crate::server::{VERSION, files, ws};
-use daepilot_protocol::PROTOCOL;
 use serde_json::{Value, json};
 use std::io::{BufReader, Cursor, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
@@ -52,7 +51,9 @@ impl Link {
         let client = json!({ "name": "daepilot", "version": VERSION });
         link.call(
             "hello",
-            json!({ "protocol": PROTOCOL, "daemonToken": token, "client": client }),
+            // the daemon's own: an older one must hear that it's to make room, and what the command asks for stays the
+            // same in every version
+            json!({ "protocol": info.protocol, "daemonToken": token, "client": client }),
         )?;
         Ok(link)
     }

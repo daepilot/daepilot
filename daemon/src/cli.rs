@@ -1,8 +1,10 @@
 //! The `daepilot` command.
 
+pub(crate) mod install;
 mod link;
 mod start;
 
+use crate::autostart;
 use crate::consent::{Dialogs, FromFile};
 use crate::module::Consent;
 use crate::safe;
@@ -21,6 +23,9 @@ Usage: daepilot <command>
   daemon stop [--when-idle] stop it, now or once nothing is running
   daemon status             whether it runs
   daemon run                run it here, in this terminal
+  install                   put this program in the daemon's folder, unless a newer one
+                            is there
+  autostart on|off|status   whether the daemon starts when you log in
   apps                      the apps you allowed
   apps remove <id>          take back what you allowed an app
   --version, --help
@@ -38,6 +43,8 @@ enum Command {
     Start,
     Stop { when_idle: bool },
     Status,
+    Install,
+    Autostart(Option<bool>),
     Apps,
     Remove(String),
 }
@@ -56,6 +63,10 @@ fn parse(args: &[String]) -> Result<Command, String> {
         ["daemon", "stop"] => Command::Stop { when_idle: false },
         ["daemon", "stop", "--when-idle"] => Command::Stop { when_idle: true },
         ["daemon", "status"] => Command::Status,
+        ["install"] => Command::Install,
+        ["autostart", "on"] => Command::Autostart(Some(true)),
+        ["autostart", "off"] => Command::Autostart(Some(false)),
+        ["autostart", "status"] => Command::Autostart(None),
         ["apps"] => Command::Apps,
         ["apps", "remove", id] => Command::Remove(id.to_string()),
         other => return Err(format!("unknown command: {}\n\n{HELP}", other.join(" "))),
@@ -104,7 +115,7 @@ fn home() -> Result<(PathBuf, bool), String> {
     Ok((usual_home().ok_or("no home folder")?, false))
 }
 
-fn usual_home() -> Option<PathBuf> {
+pub(crate) fn usual_home() -> Option<PathBuf> {
     std::env::home_dir().map(|h| h.join(".daepilot"))
 }
 
@@ -112,7 +123,8 @@ fn on_home(c: Command, home: &Path, named: bool) -> Result<String, String> {
     match c {
         Command::Run { consent } => serve(home, named, consent),
         Command::Start => {
-            let info = start::start(home)?;
+            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            let info = start::start(home, &exe)?;
             Ok(format!(
                 "the daemon runs: pid {}, port {}",
                 info.pid, info.port
@@ -134,6 +146,19 @@ fn on_home(c: Command, home: &Path, named: bool) -> Result<String, String> {
                 s["connections"].as_u64().unwrap_or(1).saturating_sub(1),
                 s["busy"]
             ))
+        }
+        Command::Install => install::install(home),
+        Command::Autostart(set) => {
+            // the entries are the user's, not a test's
+            if answers_from().is_none() {
+                autostart::serves(home);
+            }
+            if let Some(on) = set {
+                autostart::set(on).map_err(|e| format!("can't change it: {e}"))?;
+            }
+            let on = autostart::is_on().map_err(|e| e.to_string())?;
+            let what = if on { "starts" } else { "doesn't start" };
+            Ok(format!("the daemon {what} when you log in"))
         }
         Command::Apps => Ok(apps(&Link::open(home)?.call("app.list", json!({}))?)),
         Command::Remove(id) => {
@@ -179,9 +204,19 @@ fn apps(list: &Value) -> String {
     }
 }
 
+/// `--consent`, for an automated run whose daemon somebody else starts: a client, or the daemon it takes the place of.
+fn answers_from() -> Option<PathBuf> {
+    std::env::var_os("DAEPILOT_CONSENT").map(PathBuf::from)
+}
+
 fn serve(home: &Path, named: bool, file: Option<PathBuf>) -> Result<String, String> {
-    let consent: Arc<dyn Consent> = match file {
-        None => Arc::new(Dialogs::default()),
+    // a new one wouldn't know of it, and would ask in a dialog
+    let alone = file.is_some();
+    let consent: Arc<dyn Consent> = match file.or_else(answers_from) {
+        None => {
+            autostart::serves(home);
+            Arc::new(Dialogs::default())
+        }
         Some(file) => {
             // the user's own daemon always asks
             let same = |a: &Path, b: &Path| {
@@ -213,7 +248,13 @@ fn serve(home: &Path, named: bool, file: Option<PathBuf>) -> Result<String, Stri
     };
     match server::serve(home, options) {
         Ok(daemon) => {
-            daemon.wait();
+            install::tidy(home);
+            if daemon.wait() && !alone {
+                files::log(home, "a newer daemon takes over");
+                if let Err(e) = start::start(home, &install::place(home)) {
+                    files::log(home, &format!("it can't be started: {e}"));
+                }
+            }
             Ok("stopped".into())
         }
         Err(Refused::Running) => Err(RUNNING.into()),
@@ -273,6 +314,9 @@ mod tests {
                 consent: Some("f".into())
             })
         );
+        assert_eq!(p("install"), Ok(Command::Install));
+        assert_eq!(p("autostart off"), Ok(Command::Autostart(Some(false))));
+        assert_eq!(p("autostart status"), Ok(Command::Autostart(None)));
         assert_eq!(p("apps remove a.b"), Ok(Command::Remove("a.b".into())));
         for bad in [
             "fly",
@@ -280,6 +324,8 @@ mod tests {
             "daemon stop now",
             "apps remove",
             "daemon start --consent f",
+            "install here",
+            "autostart",
         ] {
             assert!(
                 p(bad)
