@@ -13,7 +13,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const NAME: &str = if cfg!(windows) {
+pub const NAME: &str = if cfg!(windows) {
     "daepilot.exe"
 } else {
     "daepilot"

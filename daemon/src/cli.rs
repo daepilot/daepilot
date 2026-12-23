@@ -4,6 +4,7 @@ pub(crate) mod install;
 mod link;
 mod path;
 mod start;
+mod uninstall;
 
 use crate::autostart;
 use crate::consent::{Dialogs, FromFile};
@@ -13,6 +14,7 @@ use crate::safe;
 use crate::server::{self, Limits, Options, Refused, VERSION, files};
 use link::Link;
 use serde_json::{Value, json};
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -33,6 +35,8 @@ Usage: daepilot <command>
   remote reset              a phone is lost, or a key: turn remote access off,
                             remove all devices and make a new key. The daemon
                             restarts, which ends what it runs
+  uninstall [--yes]         remove all of it: the start at login, the daemon and its
+                            folder with all that is in it
   --version, --help
 
 Its files are in ~/.daepilot, or in the folder DAEPILOT_HOME names.";
@@ -53,6 +57,7 @@ enum Command {
     Apps,
     Remove(String),
     Reset,
+    Uninstall { yes: bool },
 }
 
 fn parse(args: &[String]) -> Result<Command, String> {
@@ -76,6 +81,8 @@ fn parse(args: &[String]) -> Result<Command, String> {
         ["apps"] => Command::Apps,
         ["apps", "remove", id] => Command::Remove(id.to_string()),
         ["remote", "reset"] => Command::Reset,
+        ["uninstall"] => Command::Uninstall { yes: false },
+        ["uninstall", "--yes"] => Command::Uninstall { yes: true },
         other => return Err(format!("unknown command: {}\n\n{HELP}", other.join(" "))),
     })
 }
@@ -180,6 +187,7 @@ fn on_home(c: Command, home: &Path, named: bool) -> Result<String, String> {
             Ok(format!("{id} is removed"))
         }
         Command::Reset => reset(home),
+        Command::Uninstall { yes } => uninstall::uninstall(home, yes),
         Command::Help | Command::Version => Ok(String::new()),
     }
 }
@@ -328,23 +336,7 @@ fn reset(home: &Path) -> Result<String, String> {
         return Ok("there is nothing to reset".into());
     }
     let ran = files::lock_held(home);
-    let until = Instant::now() + Duration::from_secs(60);
-    let lock = loop {
-        // it may end by itself meanwhile
-        if files::lock_held(home)
-            && let Err(e) = stop(home, false)
-            && files::lock_held(home)
-        {
-            return Err(format!("nothing is reset: {e}"));
-        }
-        match files::take_lock(home).map_err(|e| e.to_string())? {
-            Some(lock) => break lock,
-            None if Instant::now() > until => {
-                return Err("nothing is reset: a daemon keeps running".into());
-            }
-            None => {}
-        }
-    };
+    let lock = alone(home).map_err(|e| format!("nothing is reset: {e}"))?;
     let done = remote::reset(home);
     drop(lock);
     let again = if ran {
@@ -365,6 +357,25 @@ fn reset(home: &Path) -> Result<String, String> {
     Ok(format!(
         "remote access is off, {devices} removed, and there is a new key. To use a device again, turn it on in the app and pair it"
     ))
+}
+
+/// Stops the daemon, and keeps another from starting for as long as the lock is held.
+fn alone(home: &Path) -> Result<File, String> {
+    let until = Instant::now() + Duration::from_secs(60);
+    loop {
+        // it may end by itself meanwhile
+        if files::lock_held(home)
+            && let Err(e) = stop(home, false)
+            && files::lock_held(home)
+        {
+            return Err(e);
+        }
+        match files::take_lock(home).map_err(|e| e.to_string())? {
+            Some(lock) => return Ok(lock),
+            None if Instant::now() > until => return Err("a daemon keeps running".into()),
+            None => {}
+        }
+    }
 }
 
 #[cfg(test)]
@@ -397,6 +408,8 @@ mod tests {
         assert_eq!(p("install"), Ok(Command::Install));
         assert_eq!(p("autostart off"), Ok(Command::Autostart(Some(false))));
         assert_eq!(p("autostart status"), Ok(Command::Autostart(None)));
+        assert_eq!(p("uninstall"), Ok(Command::Uninstall { yes: false }));
+        assert_eq!(p("uninstall --yes"), Ok(Command::Uninstall { yes: true }));
         assert_eq!(p("apps remove a.b"), Ok(Command::Remove("a.b".into())));
         for bad in [
             "fly",

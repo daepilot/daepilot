@@ -40,6 +40,8 @@ Version 1. The types are in `protocol/src/lib.rs`; this file says what they mean
 | `devices.json` | paired devices, SHA-256 of their tokens; whether `remote` is on, its port and other options |
 | `remote.key` | the private half of the daemon's key for sealed connections, readable by this user only |
 
+`daepilot uninstall` turns the start at login off, stops the daemon and removes these files; another file in the folder stays. An app that brings a daemon installs it again when it is opened.
+
 On unix files are `0600` and folders `0700`. On Windows the daemon creates its home and its files with access for the user, SYSTEM and administrators only, nothing inherited. A home that was there keeps its own access.
 
 ## Finding and starting the daemon

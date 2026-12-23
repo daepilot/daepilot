@@ -243,6 +243,52 @@ fn a_stop_by_the_user_is_left_in_a_file() {
     assert!(!file.exists());
 }
 
+#[test]
+fn all_of_it_goes_when_it_is_uninstalled() {
+    let p = Place::new();
+    let home = &p.home.0;
+    let refused = |mut c: std::process::Command| !c.output().unwrap().status.success();
+    let nothing = p.run(&mine(), &["uninstall", "--yes"]);
+    assert!(nothing.contains("there is no daepilot"), "{nothing}");
+    p.install(&mine());
+    p.run(&p.installed(), &["daemon", "start"]);
+    p.home.register("one", json!(["process"]));
+    for dir in ["clients", "tasks/one", "extensions/x"] {
+        std::fs::create_dir_all(home.join(dir)).unwrap();
+        std::fs::write(home.join(dir).join("f"), "").unwrap();
+    }
+    std::fs::write(home.join("mine.txt"), "").unwrap();
+    // without a yes, and nobody to ask
+    assert!(refused(p.command(&p.installed(), &["uninstall"])));
+    assert!(files::lock_held(home));
+
+    // by the installed program itself, with what isn't daepilot's left alone
+    let temp = common::Home::new();
+    let mut c = p.command(&p.installed(), &["uninstall", "--yes"]);
+    // GetTempPath looks at TMP first
+    let done = c.env("TMP", &temp.0).output().unwrap();
+    let said = String::from_utf8(done.stdout).unwrap();
+    assert!(
+        done.status.success() && said.contains("What else"),
+        "{said}"
+    );
+    let mut left: Vec<_> = std::fs::read_dir(home)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    left.sort();
+    assert_eq!(left, ["consent", "mine.txt"]);
+
+    // an app brings it again
+    p.install(&mine());
+    p.run(&mine(), &["daemon", "start"]);
+    for f in left {
+        std::fs::remove_file(home.join(f)).unwrap();
+    }
+    p.run(&mine(), &["uninstall", "--yes"]);
+    assert!(!home.exists());
+}
+
 /// A daemon this test started, by its id.
 fn crash(pid: u32) {
     let pid = pid.to_string();
