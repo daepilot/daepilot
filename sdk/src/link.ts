@@ -14,6 +14,8 @@ const STOPPED_PATIENCE_MS = 2_000;
 /** What the daemon says when it ends a connection: the user stopped it, a newer one takes its place. */
 export const STOPPED = 4000;
 const RESTARTS = 1012;
+/** How often `start` tries when it came upon one that makes room. */
+const START_TRIES = 6;
 
 /** What starts a daemon that the user stopped. */
 const NEW = new Set([
@@ -103,7 +105,16 @@ export class Link {
   }
 
   async start(): Promise<void> {
-    this.#use(await this.#open(0));
+    for (let tries = 1, wait = FIRST_RETRY_MS; ; tries++, wait *= 2) {
+      try {
+        return this.#use(await this.#open(0));
+      } catch (error) {
+        const makesRoom = this.#code === RESTARTS || hasKind(error, "draining");
+        if (!makesRoom || tries === START_TRIES) throw error;
+        this.#code = undefined;
+        await sleep(wait, this.#abort.signal);
+      }
+    }
   }
 
   /** Like `start`, but goes on until there is a connection. */

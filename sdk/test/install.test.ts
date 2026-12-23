@@ -2,6 +2,7 @@
 
 import assert from "node:assert/strict";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { once } from "node:events";
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -154,6 +155,23 @@ test("nothing installed: the package's program is, starts and is connected to", 
   assert.equal(await one.does(`daepilot.process.start(${forever}).then((p) => p.name)`), "a");
   assert.equal((await two.does("daepilot.status()")).version, newer);
   assert.equal(starts(), 4);
+});
+
+test("two apps of different versions that start at the same moment", options, async () => {
+  const both = [make("one"), make("two", newer)];
+  for (let round = 0; round < Number(process.env.TEST_ROUNDS ?? 3); round++) {
+    const running = await Promise.all(both.map((app) => run(app)));
+    assert.deepEqual(running.map(({ first }) => first), ["connected", "connected"], `round ${round}`);
+    await waitFor(() => runs(newer));
+    for (const app of running) assert.equal((await app.does("daepilot.status()")).version, newer);
+    assert.ok(starts()! <= 2);
+    for (const app of apps.splice(0)) {
+      app.stdin!.end();
+      await once(app, "exit");
+    }
+    execFileSync(join(home, "bin", exe), ["daemon", "stop"], { env });
+    rmSync(home, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  }
 });
 
 test("an app's own tests run with the package's program, and install nothing", options, () => {

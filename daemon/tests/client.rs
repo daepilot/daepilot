@@ -153,6 +153,34 @@ fn a_stop_by_the_user_holds_and_a_crash_does_not() {
     c.close();
 }
 
+/// Whichever comes first: both are connected at their first try, and the newer daemon is the one that stays.
+#[test]
+fn two_apps_of_different_versions_at_the_same_moment() {
+    let old = like("0.0.", "1");
+    let rounds = std::env::var("TEST_ROUNDS").map_or(3, |r| r.parse().unwrap());
+    for round in 0..rounds {
+        let p = Place::new();
+        let both = [("a", p.program(&old)), ("b", mine())];
+        let both = both.map(|(id, program)| app_called(id, &p, Some(program)));
+        for (i, (c, told)) in both.iter().enumerate() {
+            let first = c.wait(START);
+            assert!(
+                first.is_ok(),
+                "round {round}, app {i}: {first:?}, {:?}\n{}",
+                told.lock().unwrap(),
+                p.home.log()
+            );
+        }
+        p.runs(VERSION);
+        for (c, _) in &both {
+            wait_for("the client to come along", || c.connected());
+            c.close();
+        }
+        let starts = p.home.log().matches("started: pid").count();
+        assert!(starts <= 2, "round {round}: {}", p.home.log());
+    }
+}
+
 /// How often it found that the user had stopped the daemon.
 fn tries(told: &Mutex<Vec<Link>>) -> usize {
     let stopped =

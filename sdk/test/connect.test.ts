@@ -257,6 +257,20 @@ test("a stop that wasn't told, because there was no connection at that moment, h
   assert.equal(daemon.starts, 4);
 });
 
+test("an app that starts while a daemon makes room for a newer one", async () => {
+  for (const at of ["app.register", "hello"]) {
+    daemon.onRequest = (method) => {
+      if (method !== at) return;
+      daemon.onRequest = () => {};
+      void daemon.end(1012);
+    };
+    const daepilot = await connect(quiz);
+    assert.equal((await daepilot.agents()).length, 1);
+    await daepilot.close();
+  }
+  assert.equal(daemon.starts, 3);
+});
+
 test("a stop while the user is asked, too", async () => {
   const daepilot = await connect(quiz);
   daemon.apps.clear();
