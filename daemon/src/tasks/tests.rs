@@ -324,7 +324,11 @@ fn many_who_ask_for_the_agents_share_a_look() {
         fn command(&self) -> Option<Vec<String>> {
             LOOKS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             thread::sleep(Duration::from_millis(300));
-            None
+            Some(vec![])
+        }
+        /// In time only at first.
+        fn version(&self, _: &[String]) -> Option<String> {
+            (LOOKS.load(std::sync::atomic::Ordering::SeqCst) < 2).then(|| "1.2.3".into())
         }
         fn held(&self, _: bool) -> agent::Held {
             agent::Held::Strict
@@ -345,16 +349,16 @@ fn many_who_ask_for_the_agents_share_a_look() {
     );
     let list = || tasks.call(&app(), "agent.list", json!({})).unwrap();
     let looks = || LOOKS.load(std::sync::atomic::Ordering::SeqCst);
+    let version = || list()["agents"][0]["version"].clone();
     thread::scope(|s| {
         for _ in 0..100 {
             s.spawn(|| assert_eq!(list()["agents"][0]["id"], "slow"));
         }
     });
-    assert_eq!(looks(), 1);
+    assert_eq!((looks(), version()), (1, json!("1.2.3")));
     // what it found gets old
     tasks.looked.lock().unwrap().as_mut().unwrap().0 -= LOOKED;
-    list();
-    assert_eq!(looks(), 2);
+    assert_eq!((version(), looks()), (json!("1.2.3"), 2));
 }
 
 #[test]

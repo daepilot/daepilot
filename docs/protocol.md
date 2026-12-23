@@ -134,7 +134,7 @@ Events, to attached connections:
 - Not every agent can be held to these two. `AgentInfo` says how far for each kind of task, `answers` (without a folder) and `folder`: `{hold, why}`. `strict`: to all of it. `loose`: not to all, and `why` says in a sentence what it may do. `no`: it can't do such a task, or it is too old a version.
 - `loose` runs only when the task has `loose: true` and the user agreed: `run` asks them once per app and agent, in a system dialog that says what the agent may do, and answers when they did. `consent_denied`: they didn't; they aren't asked again for 5 minutes. A yes holds until the app is removed or the agent may do something else than what was said. Otherwise `unsupported`.
 - Without `agent` it is the first installed one that does the task strictly, else `agent_missing`: a loose one has to be named.
-- `agent.list` starts programs, so what it finds counts for 20 s. `version` and `loggedIn` are null when an agent doesn't say in time.
+- `agent.list` starts programs, so what it finds counts for 20 s. `version` and `loggedIn` are null when an agent doesn't say in time; a version it said earlier stays.
 - With `schema`, `data` is checked against it by the daemon. An answer that doesn't match is asked for once more, then `bad_answer`; so is one whose check takes longer than 5 s.
 - `continue` goes on from an earlier task that is `done`, with the same agent and the same `folder`. `model` and `system` stay unless they are given, `schema` doesn't. The earlier task can be continued again, from where it ended (`grok`, `kimi`, `mistral-vibe`, `droid` and `hermes` have one conversation that only gets longer).
 - An ended task's answer is kept 30 days, at most 200 per app.

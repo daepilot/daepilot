@@ -231,12 +231,14 @@ impl Tasks {
         if let Some((_, found)) = looked.as_ref().filter(|(at, _)| at.elapsed() < LOOKED) {
             return found.clone();
         }
-        let found = self.look();
+        let before = looked.take().map(|(_, found)| found).unwrap_or_default();
+        let found = self.look(&before);
         *looked = Some((Instant::now(), found.clone()));
         found
     }
 
-    fn look(&self) -> Vec<AgentInfo> {
+    /// One that is too slow to say its version now (pi takes 4 s when nothing else runs) has the one it had `before`.
+    fn look(&self, before: &[AgentInfo]) -> Vec<AgentInfo> {
         let look = |a: &dyn Agent| {
             let command = a.command();
             // (both have their own time: together they take no longer than one)
@@ -245,6 +247,8 @@ impl Tasks {
                 let logged_in = command.as_ref().and_then(|c| a.logged_in(c));
                 (version.join().ok().flatten(), logged_in)
             });
+            let known = || before.iter().find(|b| b.id == a.id())?.version.clone();
+            let version = version.or_else(|| command.as_ref().and_then(|_| known()));
             let old = version.as_ref().is_some_and(|v| find::older(v, a.oldest()));
             let way = |folder| {
                 let mut way = a.held(folder).way();
