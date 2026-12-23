@@ -203,6 +203,11 @@ impl Rpc {
         self.asks.agreed.lock().unwrap().contains(item)
     }
 
+    /// The next thing with this id is another one.
+    pub fn forget(&self, item: &str) {
+        self.asks.agreed.lock().unwrap().remove(item);
+    }
+
     pub fn noes(&self) -> usize {
         self.asks.noes.load(Ordering::SeqCst)
     }

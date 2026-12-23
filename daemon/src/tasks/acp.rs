@@ -20,7 +20,7 @@ use super::rpc::{Peer, Question, Rpc, words};
 use super::{claude, find, store};
 use daepilot_protocol::{ErrorKind, Failure};
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
@@ -460,14 +460,15 @@ impl Agent for Acp {
                 job,
                 run: run.clone(),
                 live: false,
+                session: String::new(),
                 tools: HashMap::new(),
+                ended: HashSet::new(),
                 text: String::new(),
                 message: Value::Null,
                 anew: true,
                 noes: 0,
                 trouble: None,
             },
-            session: String::new(),
         };
         talk.open(folder, &setup, || self.version(command))?;
         let mut first = job.prompt.clone();
@@ -489,7 +490,7 @@ impl Agent for Acp {
         Ok(Answer {
             text,
             data,
-            session: talk.session,
+            session: talk.heard.session,
         })
     }
 }
@@ -499,7 +500,6 @@ struct Talk<'a> {
     job: &'a Job,
     rpc: Rpc,
     heard: Heard<'a>,
-    session: String,
 }
 
 impl Talk<'_> {
@@ -560,12 +560,12 @@ impl Talk<'_> {
                 return Err(self.fail("can't go on with an earlier conversation"));
             }
             params["sessionId"] = json!(earlier);
-            self.session = earlier.clone();
+            self.heard.session = earlier.clone();
             self.call("session/load", params)?
         } else {
             let s = self.call("session/new", params)?;
             let id = s["sessionId"].as_str().filter(|id| !id.is_empty());
-            self.session = id.ok_or_else(|| self.fail("made no session"))?.into();
+            self.heard.session = id.ok_or_else(|| self.fail("made no session"))?.into();
             s
         };
         restrained(self.agent, &session["configOptions"])?;
@@ -601,7 +601,7 @@ impl Talk<'_> {
     }
 
     fn set(&mut self, offer: &Offer, method: &str, key: &str, id: &str) -> Result<(), Failure> {
-        let session = &self.session;
+        let session = &self.heard.session;
         match &offer.option {
             Some(option) => {
                 let params = json!({ "sessionId": session, "configId": option, "value": id });
@@ -620,7 +620,7 @@ impl Talk<'_> {
             self.heard.anew = true;
             self.heard.noes = self.rpc.noes();
             let content = json!([{ "type": "text", "text": prompt }]);
-            let params = json!({ "sessionId": self.session, "prompt": content });
+            let params = json!({ "sessionId": self.heard.session, "prompt": content });
             let answer = self
                 .rpc
                 .call(&mut self.heard, "session/prompt", params, None)?
@@ -733,8 +733,11 @@ struct Heard<'a> {
     run: Arc<Run>,
     /// a message of ours is being answered. Before, it only repeats an earlier conversation
     live: bool,
+    session: String,
     /// what is known of each tool it uses, by its id
     tools: HashMap<String, Map<String, Value>>,
+    /// those that have ended. The model chooses the ids: one that comes again is another tool
+    ended: HashSet<String>,
     text: String,
     /// the message `text` is of
     message: Value,
@@ -750,6 +753,20 @@ impl Heard<'_> {
     fn end(&self, words: String) -> Result<(), Failure> {
         let words = format!("{} {words} and was ended", self.agent.name);
         Err(Failure::new(ErrorKind::AgentFailed, words))
+    }
+
+    /// Whether this is about another session than ours.
+    fn elsewhere(&self, params: &Value) -> bool {
+        let session = params["sessionId"].as_str();
+        session.is_some_and(|s| s != self.session)
+    }
+
+    /// A tool with this id comes: what is known of one that has ended isn't about it.
+    fn begins(&mut self, rpc: &Rpc, id: &str) {
+        if self.ended.remove(id) {
+            self.tools.remove(id);
+            rpc.forget(id);
+        }
     }
 
     fn wrote(&mut self, rpc: &Rpc, u: &Value) {
@@ -817,14 +834,24 @@ impl Peer for Heard<'_> {
                 Ok(())
             }
             _ if !self.live => Ok(()),
+            // (a tool is one, whatever session it is in)
+            "agent_message_chunk" if self.elsewhere(params) => Ok(()),
             "agent_message_chunk" => {
                 self.wrote(rpc, u);
                 Ok(())
             }
-            "tool_call" | "tool_call_update" => {
+            kind @ ("tool_call" | "tool_call_update") => {
                 self.anew = true;
+                let id = u["toolCallId"].as_str().unwrap_or("");
+                if kind == "tool_call" {
+                    self.begins(rpc, id);
+                }
                 self.tool(u);
-                if u["status"] == "completed" {
+                let status = u["status"].as_str().unwrap_or("");
+                if ["completed", "failed"].contains(&status) {
+                    self.ended.insert(id.into());
+                }
+                if status == "completed" {
                     return self.used(rpc, u);
                 }
                 Ok(())
@@ -840,6 +867,7 @@ impl Peer for Heard<'_> {
         }
         let ask = &params["toolCall"];
         let item = ask["toolCallId"].as_str().unwrap_or("");
+        self.begins(rpc, item);
         let first = self.tools.get(item).cloned().unwrap_or_default();
         let mut call = first.clone();
         add(&mut call, ask);
@@ -857,7 +885,8 @@ impl Peer for Heard<'_> {
         let no = option("reject_once")
             .or_else(|| option("reject_always"))
             .unwrap_or_else(|| json!({ "outcome": { "outcome": "cancelled" } }));
-        let folder = self.job.folder.as_ref().filter(|_| yes.is_some());
+        let ours = yes.is_some() && !self.elsewhere(params);
+        let folder = self.job.folder.as_ref().filter(|_| ours);
         let q = Question {
             id,
             item: item.into(),

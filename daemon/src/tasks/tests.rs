@@ -940,6 +940,27 @@ fn the_others_ask_in_a_folder() {
     assert!(asked().is_empty());
 }
 
+/// The model chooses the ids of its tools.
+#[test]
+fn a_yes_doesnt_count_for_another_tool_with_its_id() {
+    let d = daemon();
+    let folder = temp();
+    let ask = |prompt: &str| {
+        d.run(json!({ "prompt": prompt, "folder": folder.path(), "agent": "opencode", "loose": true }))
+    };
+    let t = ask(r#"tool read {"filePath":"a.txt","again":true}"#);
+    let e = t.error.unwrap_or_else(|| panic!("{:?}", t.text));
+    assert!(e.message.contains("without asking"), "{e:?}");
+    // nor does what is said in another session
+    let update = json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "not ours " } });
+    let params = json!({ "sessionId": "s9", "update": update });
+    let other = json!([{ "jsonrpc": "2.0", "method": "session/update", "params": params }]);
+    assert_eq!(
+        ask(&format!("raw {other}")).text.as_deref(),
+        Some("went on")
+    );
+}
+
 /// Copilot asks to read the paths in a command, and runs the command after a yes to that.
 #[test]
 fn a_question_about_a_part_shows_the_whole() {

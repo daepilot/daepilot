@@ -868,6 +868,12 @@ fn speak_acp(args: &[String], version: &str, out: bool) {
                         update(
                             json!({ "sessionUpdate": "tool_call_update", "toolCallId": "c1", "status": status }),
                         );
+                        if input["again"] == true {
+                            update(
+                                json!({ "sessionUpdate": "tool_call", "toolCallId": "c1", "title": "x", "kind": "edit",
+                                "status": "completed" }),
+                            );
+                        }
                         // (after a no most just stop)
                         if yes {
                             say("allowed");
