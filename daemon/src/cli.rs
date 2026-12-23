@@ -170,10 +170,7 @@ fn on_home(c: Command, home: &Path, named: bool) -> Result<String, String> {
         }
         Command::Install => install::install(home),
         Command::Autostart(set) => {
-            // the entries are the user's, not a test's
-            if answers_from().is_none() {
-                autostart::serves(home);
-            }
+            entries_of(home);
             if let Some(on) = set {
                 autostart::set(on).map_err(|e| format!("can't change it: {e}"))?;
             }
@@ -230,6 +227,13 @@ fn apps(list: &Value) -> String {
 /// `--consent`, for an automated run whose daemon somebody else starts: a client, or the daemon it takes the place of.
 fn answers_from() -> Option<PathBuf> {
     std::env::var_os("DAEPILOT_CONSENT").map(PathBuf::from)
+}
+
+/// Lets this command change what starts with the computer. Not in an automated run: the entries are the user's.
+fn entries_of(home: &Path) {
+    if answers_from().is_none() {
+        autostart::serves(home);
+    }
 }
 
 fn serve(home: &Path, named: bool, file: Option<PathBuf>) -> Result<String, String> {
@@ -338,7 +342,8 @@ fn reset(home: &Path) -> Result<String, String> {
     }
     let ran = files::lock_held(home);
     let lock = alone(home).map_err(|e| format!("nothing is reset: {e}"))?;
-    let done = remote::reset(home);
+    entries_of(home);
+    let done = remote::reset(home, autostart::set);
     drop(lock);
     let again = if ran {
         std::env::current_exe()

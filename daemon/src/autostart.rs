@@ -21,6 +21,11 @@ pub fn serves(home: &Path) {
     let _ = HOME.set(home.into());
 }
 
+/// Whether there is a home for `set` and `is_on`.
+pub fn known() -> bool {
+    HOME.get().is_some()
+}
+
 /// Whether the daemon starts when the user logs in.
 pub fn is_on() -> Result<bool> {
     HOME.get()

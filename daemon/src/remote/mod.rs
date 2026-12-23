@@ -279,7 +279,6 @@ const NO_ADDRESS: &str = "this computer has no address for it now";
 impl Remote {
     /// `accept` must return at once: it is called on the thread that listens.
     pub fn new(ctx: Ctx, accept: Accept) -> Arc<Remote> {
-        let usual = is_usual(&ctx.home);
         let around = Around {
             tailscale: Range {
                 find: Box::new(tailscale::addresses),
@@ -293,7 +292,7 @@ impl Remote {
             clock: Box::new(SystemTime::now),
             look: Duration::from_secs(5),
             tick: Duration::from_millis(100),
-            autostart: usual.then_some((autostart::is_on, autostart::set)),
+            autostart: autostart::known().then_some((autostart::is_on, autostart::set)),
         };
         Remote::with(ctx, accept, around)
     }
@@ -914,8 +913,9 @@ struct Enable {
 }
 
 /// For `daepilot remote reset`, while no daemon runs in `home`: remote access is off, no device is paired, and there is
-/// a new key, so what is known of the old one is worth nothing. How many devices there were.
-pub fn reset(home: &Path) -> Result<usize, Failure> {
+/// a new key, so what is known of the old one is worth nothing. How many devices there were. `start`: turns starting with
+/// the computer on or off.
+pub fn reset(home: &Path, start: fn(bool) -> std::io::Result<()>) -> Result<usize, Failure> {
     let file = home.join("devices.json");
     let old: Saved = safe::read(&file).unwrap_or_default();
     safe::write(&file, &Saved::default())?;
@@ -925,15 +925,12 @@ pub fn reset(home: &Path) -> Result<usize, Failure> {
         _ => {}
     }
     Key::load(home).map_err(io)?;
-    if old.autostart && is_usual(home) {
-        let _ = autostart::set(false);
+    if old.autostart
+        && let Err(e) = start(false)
+    {
+        files::log(home, &format!("it still starts with the computer: {e}"));
     }
     Ok(old.devices.len())
-}
-
-/// Starting with the computer starts the daemon of the usual home: none of another one's business.
-fn is_usual(home: &Path) -> bool {
-    std::env::home_dir().is_some_and(|h| h.join(".daepilot") == home)
 }
 
 fn said<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Option<String>>, D::Error> {

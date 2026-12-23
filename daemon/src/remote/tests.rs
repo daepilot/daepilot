@@ -343,10 +343,14 @@ fn after_a_no_the_person_has_peace() {
 #[test]
 fn starting_over() {
     let s = Scene::on();
-    let (id, token) = s.phone();
+    let phone = s.phone();
+    let there = s.connect(&phone, 10);
+    let (id, token) = phone;
     let key = s.r.key().unwrap().public.clone();
     s.r.stop();
-    assert_eq!(reset(&s.w.home).unwrap(), 1);
+    assert_eq!(reset(&s.w.home, WORKS.1).unwrap(), 1);
+    // the old daemon's last connection ends only now: it leaves the files alone
+    s.r.gone(&there);
     let (r, _came) = remote(&s.w, &s.ips, |ip| ip.is_loopback());
     r.started();
     let status = r.call(&app("a"), "remote.status", json!({})).unwrap()["remote"].take();
@@ -362,7 +366,7 @@ fn starting_over() {
     // files nobody can read any more
     std::fs::write(s.w.home.join("devices.json"), "{").unwrap();
     std::fs::write(s.w.home.join("remote.key"), "?").unwrap();
-    assert_eq!(reset(&s.w.home).unwrap(), 0);
+    assert_eq!(reset(&s.w.home, WORKS.1).unwrap(), 0);
 }
 
 #[test]
@@ -674,7 +678,7 @@ fn it_starts_with_the_computer_while_it_is_on() {
     assert!(starts());
     // still known after a restart
     r.stop();
-    let r = wide(&w, WORKS);
+    let mut r = wide(&w, WORKS);
     off(&r);
     assert!(!starts());
     // the app that wanted it is gone
@@ -688,6 +692,17 @@ fn it_starts_with_the_computer_while_it_is_on() {
     off(&r);
     assert!(starts());
     WORKS.1(false).unwrap();
+    // starting over leaves nothing that starts, but what the user wanted
+    for (mine, after) in [(false, false), (true, true)] {
+        WORKS.1(mine).unwrap();
+        enable(&r, json!({ "lan": true })).unwrap();
+        r.stop();
+        reset(&w.home, WORKS.1).unwrap();
+        assert_eq!(starts(), after);
+        r = wide(&w, WORKS);
+    }
+    WORKS.1(false).unwrap();
+    r.stop();
     // it can't: remote is on all the same
     let unable: Autostart = (|| Ok(false), |_| Err(Io::Unsupported.into()));
     let r = wide(&w, unable);
@@ -746,7 +761,7 @@ fn the_question_in_korean() {
     ] {
         assert!(q.detail.contains(part), "{}", q.detail);
     }
-    // not the usual home: nothing about starting
+    // not this daemon's to say: nothing about starting
     assert!(!q.detail.contains("컴퓨터를 켜면"));
     // a dialog leaves out the middle of a long one
     assert!(
