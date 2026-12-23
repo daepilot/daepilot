@@ -22,6 +22,8 @@ export interface DaemonStatus {
   connections: number;
   busy: number;
   draining: boolean;
+  /** Why nobody can be asked for consent there (no screen, say), so that it is always denied. */
+  cannotAsk?: string | null;
 }
 
 export interface TerminalSize {

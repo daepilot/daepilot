@@ -320,7 +320,7 @@ impl Extensions {
             .ask(&Question { app, text, detail }, &still)
             && still();
         if !yes {
-            return Err(Failure::new(ErrorKind::ConsentDenied, "the user said no"));
+            return Err(self.ctx.consent.denied());
         }
 
         let _op = self.ops.lock().unwrap();

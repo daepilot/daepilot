@@ -125,6 +125,18 @@ pub trait Consent: Send + Sync {
     fn korean(&self) -> bool {
         false
     }
+    /// Why nobody can be asked, so that every answer is no.
+    fn cannot(&self) -> Option<&'static str> {
+        None
+    }
+    /// What to tell who asked, after a no.
+    fn denied(&self) -> Failure {
+        let why = match self.cannot() {
+            Some(why) => format!("nobody can be asked: {why}"),
+            None => "the user said no".into(),
+        };
+        Failure::new(daepilot_protocol::ErrorKind::ConsentDenied, why)
+    }
 }
 
 /// Puts an approval prompt up for an app's task and waits for the answer (approvals.rs).

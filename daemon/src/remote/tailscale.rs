@@ -29,7 +29,33 @@ pub struct Interface {
     pub name: String,
     /// virtual (Windows) or point-to-point (elsewhere): not a network card
     pub tunnel: bool,
+    /// Linux and macOS: a network card, or made of one (a bridge, a VLAN), so other computers may be behind it. Not
+    /// what containers and virtual machines have on this computer only, nor loopback. Windows: not told, always true.
+    pub card: bool,
     pub ips: Vec<IpAddr>,
+}
+
+/// A card has a device; what is made of others names them.
+#[cfg(target_os = "linux")]
+fn is_card(name: &str) -> bool {
+    let at = std::path::Path::new("/sys/class/net").join(name);
+    at.join("device").exists()
+        || std::fs::read_dir(at)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|f| {
+                let f = f.file_name();
+                f.to_str()
+                    .and_then(|f| f.strip_prefix("lower_"))
+                    .is_some_and(is_card)
+            })
+}
+
+/// Ethernet and Wi-Fi are "en…"; "bridge100", "vmnet1", "vnic0" are of virtual machines.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn is_card(name: &str) -> bool {
+    name.starts_with("en")
 }
 
 fn is_tailscale(os: &str, i: &Interface) -> bool {
@@ -113,6 +139,7 @@ pub fn interfaces() -> Vec<Interface> {
             match all.iter_mut().find(|i| i.name == name) {
                 Some(i) => i.ips.push(ip),
                 None => all.push(Interface {
+                    card: is_card(&name),
                     name,
                     tunnel,
                     ips: vec![ip],
@@ -163,6 +190,7 @@ pub fn interfaces() -> Vec<Interface> {
                 all.push(Interface {
                     name,
                     tunnel: a.IfType == IF_TYPE_PROP_VIRTUAL,
+                    card: true,
                     ips,
                 });
             }
@@ -217,6 +245,7 @@ mod tests {
                 vec![Interface {
                     name: name.into(),
                     tunnel,
+                    card: true,
                     ips: ips.iter().map(|i| at(i)).collect(),
                 }],
             )

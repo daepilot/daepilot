@@ -19,10 +19,12 @@ fn usual() -> Option<IpAddr> {
     s.local_addr().ok().map(|a| a.ip())
 }
 
-/// The usual one first: others may be of networks only this computer is in (virtual machines, containers). Other
-/// VPNs' are left out: the person says yes to the network around them.
+/// The usual one first: others may be of networks only this computer is in (virtual machines, containers), and where
+/// that shows they are left out, unless this is such a machine itself. Other VPNs' are left out too: the person says
+/// yes to the network around them.
 fn pick(all: Vec<tailscale::Interface>, usual: Option<IpAddr>) -> Vec<IpAddr> {
-    let real = all.into_iter().filter(|i| !i.tunnel);
+    let own = |i: &tailscale::Interface| usual.is_some_and(|u| i.ips.contains(&u));
+    let real = all.into_iter().filter(|i| !i.tunnel && (i.card || own(i)));
     let mut ips: Vec<IpAddr> = real
         .flat_map(|i| i.ips)
         .filter(|ip| in_range(*ip))
@@ -77,20 +79,25 @@ mod tests {
 
     #[test]
     fn the_usual_one_first_and_no_tunnels() {
-        let card = |tunnel, ips: &[&str]| tailscale::Interface {
+        let on = |tunnel, card, ips: &[&str]| tailscale::Interface {
             name: "x".into(),
             tunnel,
+            card,
             ips: ips.iter().map(|i| at(i)).collect(),
         };
         let all = vec![
-            card(false, &["fd00::2", "172.28.0.1", "fe80::1"]),
-            card(false, &["192.168.0.5", "8.8.8.8"]),
-            card(true, &["10.8.0.2"]),
+            on(false, true, &["fd00::2", "172.28.0.1", "fe80::1"]),
+            on(false, true, &["192.168.0.5", "8.8.8.8"]),
+            on(true, true, &["10.8.0.2"]),
+            on(false, false, &["172.17.0.1"]),
         ];
         assert_eq!(
             pick(all, Some(at("192.168.0.5"))),
             [at("192.168.0.5"), at("172.28.0.1"), at("fd00::2")]
         );
+        // in a container
+        let all = vec![on(false, false, &["172.17.0.2"])];
+        assert_eq!(pick(all, Some(at("172.17.0.2"))), [at("172.17.0.2")]);
         assert!(addresses().into_iter().all(in_range));
     }
 }
