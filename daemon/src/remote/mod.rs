@@ -1,26 +1,60 @@
-//! Other devices of the user: listening for them on this computer's Tailscale addresses, pairing them, and knowing
-//! them again.
+//! Other devices of the user: letting them in, pairing them, and knowing them again. Three ways in: this computer's
+//! Tailscale addresses, always; with `lan`, its private addresses; with `relay`, a relay server the daemon calls.
+//! Only over Tailscale's addresses, which it encrypts, may a connection be plain. Every other one is sealed to the
+//! daemon's own key (sealed.rs, key.rs), which a device has from the invite.
 //!
-//! Protects against: anyone not on the user's tailnet (it listens on Tailscale's addresses only, and hangs up on
-//! whoever comes from another one, since some systems take packets for an address on any network card); a device that
-//! wasn't invited (a code of 49 random bits, 5 tries for everyone together, 5 minutes); a stolen `devices.json` (it
-//! holds hashes); a device with more than its app may do now, or after it, its app or remote access is gone.
-//! Doesn't protect against: whoever has a paired device or its token (remove it here); Tailscale or who administers
-//! the tailnet (the traffic is encrypted by it, not by us); somebody on the tailnet using up the 5 tries so that a
-//! code must be made again; any program of this user, which can change `devices.json`. How sure it is that an address
-//! is Tailscale's: see tailscale.rs. Grants an app loses are gone for a connected device at its next `hello`.
+//! Protects against:
+//! - whoever comes from elsewhere: it listens on addresses of those networks only, and hangs up on a caller from
+//!   another one, since some systems take packets for an address on any network card
+//! - whoever is in between, on a sealed way: they can't read, change, repeat or leave out anything without ending the
+//!   connection, nor answer for the daemon. What was recorded can't be read with a key stolen later: each connection
+//!   has keys of its own
+//! - a device that wasn't invited: a code of 49 random bits, 5 tries for everyone together, 5 minutes
+//! - a stolen `devices.json`: it holds hashes (but also the relay's token, which lets a daemon use that relay)
+//! - a device with more than its app may do now, or after it, its app or remote access is gone
+//! - a relay that lies, floods or says nothing: its connections are counted apart, and the worst it does is that
+//!   there is no way in through it
+//!
+//! Doesn't protect against:
+//! - whoever has a paired device or its token (remove it here), or sees the link or the QR code before the device used
+//!   it
+//! - any program of this user: it can read `remote.key` and change `devices.json`. Who has `remote.key` can answer for
+//!   the daemon and is told the tokens of the devices that call
+//! - Tailscale, or who administers the tailnet: over its addresses the traffic is encrypted by it, not by us
+//! - who runs a relay, or watches it, learning the daemon's public key, both sides' addresses, when a device is
+//!   connected, how much is sent and when; how long pieces are and how they come tells something of what is done.
+//!   Like anybody who knows the daemon's key, they can call it: use up the 5 tries so that a code must be made again,
+//!   and take the 32 places for who hasn't said hello through a relay. They can also hold back everything
+//! - somebody in the same network, likewise. They also see that this computer runs daepilot
+//!
+//! With `lan` it's any private network the computer joins, a café's too. How sure it is that an address is
+//! Tailscale's: see tailscale.rs. Grants an app loses are gone for a connected device at its next `hello`.
 
+mod key;
+mod lan;
+mod relay;
+pub mod sealed;
 mod tailscale;
 
+use crate::autostart;
 use crate::module::*;
 use crate::safe;
+use crate::server::files;
+use crate::server::line::{Line, Transport};
+use crate::server::ws::{self, Serves};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use daepilot_protocol::{ErrorKind, Failure, Grant};
-use serde::{Deserialize, Serialize};
+use key::Key;
+pub use key::decode;
+use relay::Relay;
+pub use relay::Url;
+use sealed::Sealed;
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind as Io;
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 /// Without I L O U 0 1: nobody has to ask which one it is.
@@ -31,17 +65,33 @@ const TRIES: usize = 5;
 /// Connections taken in one go, per address.
 const AT_ONCE: usize = 8;
 
-/// The network as seen from here: another one in tests.
-struct Net {
-    /// this computer's addresses to listen on
-    find: Box<dyn Fn() -> Vec<IpAddr> + Send + Sync>,
-    /// whether an address, ours or a caller's, is of that network
-    of_it: fn(IpAddr) -> bool,
-    /// how often to look whether the addresses changed
-    look: Duration,
-    /// how often to look for new connections
-    tick: Duration,
+/// How long `remote.enable` waits for the relay, so that its answer says whether it can be reached.
+const RELAY_WAIT: Duration = Duration::from_secs(5);
+
+/// Addresses of one kind.
+pub struct Range {
+    /// this computer's, to listen on
+    pub find: Box<dyn Fn() -> Vec<IpAddr> + Send + Sync>,
+    /// whether an address, ours or a caller's, is one
+    pub of_it: fn(IpAddr) -> bool,
 }
+
+/// What is around the daemon: something else in tests.
+pub struct Around {
+    pub tailscale: Range,
+    pub lan: Range,
+    /// how often to look whether the addresses changed
+    pub look: Duration,
+    /// how often to look for new connections
+    pub tick: Duration,
+    /// starting with the computer: whether it does, and turning it on or off. None: it isn't this daemon's to say.
+    pub autostart: Option<Autostart>,
+}
+
+pub type Autostart = (
+    fn() -> std::io::Result<bool>,
+    fn(bool) -> std::io::Result<()>,
+);
 
 /// `devices.json`.
 #[derive(Default, Serialize, Deserialize)]
@@ -50,7 +100,26 @@ struct Saved {
     /// the app that turned it on
     by: String,
     port: u16,
+    /// its private addresses too
+    #[serde(default)]
+    lan: bool,
+    #[serde(default)]
+    relay: Option<String>,
+    #[serde(default, rename = "relayToken")]
+    relay_token: Option<String>,
+    /// it starts with the computer because remote was turned on
+    #[serde(default)]
+    autostart: bool,
     devices: Vec<Device>,
+}
+
+impl Saved {
+    /// None: there is none, or what is written there isn't one.
+    fn relay(&self) -> Option<Relay> {
+        let url = Url::parse(self.relay.as_deref()?)?;
+        let token = self.relay_token.clone();
+        Some(Relay { url, token })
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -75,14 +144,27 @@ struct Invite {
     wrong: usize,
 }
 
+struct Door {
+    at: SocketAddr,
+    /// else it's one of the private addresses
+    tailscale: bool,
+    listener: TcpListener,
+}
+
 #[derive(Default)]
 struct State {
     saved: Saved,
-    doors: Vec<(SocketAddr, TcpListener)>,
+    doors: Vec<Door>,
+    /// to the relay, and whether that has said it's ready
+    line: Option<(Arc<Line>, bool)>,
+    /// the last turn in which it couldn't be reached
+    missed: u64,
     /// one per app
     invites: Vec<Invite>,
     /// a device's open connections
     conns: HashMap<u64, String>,
+    /// the `urls` each connection was last told, from its `hello` on
+    told: HashMap<u64, Vec<String>>,
     /// apps waiting for the person's answer
     asking: HashSet<String>,
     /// counts how often it was turned on or off: a thread of an earlier turn ends
@@ -91,21 +173,48 @@ struct State {
 }
 
 impl State {
-    fn view(&self) -> Value {
-        let urls: Vec<String> = self
-            .doors
-            .iter()
-            .map(|(at, _)| format!("ws://{at}/v1"))
-            .collect();
-        json!({ "enabled": self.saved.enabled, "urls": urls })
+    /// Where a device finds the daemon, best first.
+    fn urls(&self, key: Option<&Key>) -> Vec<String> {
+        let doors = |tailscale| {
+            let some = self.doors.iter().filter(move |d| d.tailscale == tailscale);
+            some.map(|d| format!("ws://{}/v1/sealed", d.at))
+        };
+        let relay = self.saved.relay().filter(|_| self.saved.enabled).zip(key);
+        doors(true)
+            .chain(doors(false))
+            .chain(relay.map(|(r, key)| format!("{}/v1/to/{}", r.url, key.host)))
+            .collect()
     }
 
-    /// Closes the doors and forgets the codes. The connections left to close.
-    fn shut(&mut self) -> Vec<u64> {
+    /// Another turn. Who is connected stays, through a relay too.
+    fn turn_over(&mut self) {
         self.turn += 1;
-        self.doors.clear();
+        if let Some((line, _)) = self.line.take() {
+            line.shut();
+        }
+    }
+
+    /// Hangs up on everyone and forgets the codes. The connections left to close.
+    fn cut(&mut self) -> Vec<u64> {
+        self.turn_over();
         self.invites.clear();
+        // one that is between its `hello` and `came` is closed there
+        self.told.clear();
         self.conns.drain().map(|(conn, _)| conn).collect()
+    }
+
+    /// `cut`, and closes the doors.
+    fn shut(&mut self) -> Vec<u64> {
+        self.doors.clear();
+        self.cut()
+    }
+
+    /// Off. The connections left to close, and whether the daemon starts with the computer only for this.
+    fn off(&mut self) -> (Vec<u64>, bool) {
+        self.saved.enabled = false;
+        self.saved.lan = false;
+        (self.saved.relay, self.saved.relay_token) = (None, None);
+        (self.shut(), std::mem::take(&mut self.saved.autostart))
     }
 
     /// The connections of the devices that aren't there any more.
@@ -120,7 +229,8 @@ pub struct Remote {
     ctx: Ctx,
     me: Weak<Remote>,
     accept: Accept,
-    net: Net,
+    net: Around,
+    key: OnceLock<Arc<Key>>,
     state: Mutex<State>,
 }
 
@@ -132,21 +242,31 @@ fn unsupported(message: &str) -> Failure {
     Failure::new(ErrorKind::Unsupported, message)
 }
 
-const NO_ADDRESS: &str = "this computer has no Tailscale address";
+const NO_ADDRESS: &str = "this computer has no address for it now";
 
 impl Remote {
     /// `accept` must return at once: it is called on the thread that listens.
     pub fn new(ctx: Ctx, accept: Accept) -> Arc<Remote> {
-        let net = Net {
-            find: Box::new(tailscale::addresses),
-            of_it: tailscale::in_range,
+        // starting with the computer starts the daemon of the usual home: none of another one's business
+        let usual = std::env::home_dir().is_some_and(|h| h.join(".daepilot") == ctx.home);
+        let around = Around {
+            tailscale: Range {
+                find: Box::new(tailscale::addresses),
+                of_it: tailscale::in_range,
+            },
+            lan: Range {
+                find: Box::new(lan::addresses),
+                of_it: lan::in_range,
+            },
             look: Duration::from_secs(5),
             tick: Duration::from_millis(100),
+            autostart: usual.then_some((autostart::is_on, autostart::set)),
         };
-        Remote::with(ctx, accept, net)
+        Remote::with(ctx, accept, around)
     }
 
-    fn with(ctx: Ctx, accept: Accept, net: Net) -> Arc<Remote> {
+    #[doc(hidden)]
+    pub fn with(ctx: Ctx, accept: Accept, net: Around) -> Arc<Remote> {
         // unreadable: off, and nobody paired
         let saved = safe::read(&ctx.home.join("devices.json")).unwrap_or_default();
         let state = Mutex::new(State {
@@ -158,6 +278,7 @@ impl Remote {
             me: me.clone(),
             accept,
             net,
+            key: OnceLock::new(),
             state,
         })
     }
@@ -166,8 +287,39 @@ impl Remote {
     pub fn started(&self) {
         let st = self.lock();
         if st.saved.enabled {
-            self.follow(st.turn);
+            self.begin(&st);
         }
+    }
+
+    /// Made when it's first needed.
+    fn key(&self) -> std::io::Result<Arc<Key>> {
+        if let Some(k) = self.key.get() {
+            return Ok(k.clone());
+        }
+        // one at a time: two would write two
+        static ONE: Mutex<()> = Mutex::new(());
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        if self.key.get().is_none() {
+            let k = Key::load(&self.ctx.home).inspect_err(|e| {
+                files::log(&self.ctx.home, &format!("remote.key can't be read: {e}"))
+            })?;
+            let _ = self.key.set(Arc::new(k));
+        }
+        self.key.get().cloned().ok_or(Io::NotFound.into())
+    }
+
+    fn view(&self, st: &State) -> Value {
+        let key = self.key().ok();
+        let on = st.saved.enabled;
+        let relay = st.saved.relay().filter(|_| on);
+        let connected = st.line.as_ref().is_some_and(|(_, ready)| *ready);
+        json!({
+            "enabled": on,
+            "urls": st.urls(key.as_deref()),
+            "key": key.as_ref().map(|k| &k.public),
+            "lan": on && st.saved.lan,
+            "relay": relay.map(|r| json!({ "url": r.url.to_string(), "connected": connected })),
+        })
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -182,6 +334,27 @@ impl Remote {
         conns.into_iter().for_each(|c| self.ctx.out.close(c));
     }
 
+    /// Lets devices in as `saved` says, for as long as it is this turn.
+    fn begin(&self, st: &State) {
+        self.follow(st.turn);
+        if let Some(r) = st.saved.relay() {
+            relay::keep(self.me.clone(), st.turn, r);
+        }
+    }
+
+    /// This computer's addresses that may be listened on, and whether each is Tailscale's.
+    fn find(&self, lan: bool) -> Vec<(IpAddr, bool)> {
+        let of = |r: &Range, tailscale| {
+            let ips = (r.find)().into_iter();
+            ips.map(move |ip| (ip, tailscale)).collect::<Vec<_>>()
+        };
+        let mut all = of(&self.net.tailscale, true);
+        if lan {
+            all.extend(of(&self.net.lan, false));
+        }
+        all
+    }
+
     /// Keeps listening, wherever the addresses go, for as long as it is `turn`.
     fn follow(&self, turn: u64) {
         let me = self.me.clone();
@@ -189,11 +362,14 @@ impl Remote {
             let mut looked: Option<Instant> = None;
             while let Some(r) = me.upgrade() {
                 if looked.is_none_or(|at| at.elapsed() >= r.net.look) {
-                    r.move_to(turn, (r.net.find)());
+                    let lan = r.lock().saved.lan;
+                    r.move_to(turn, r.find(lan));
                     looked = Some(Instant::now());
                 }
                 let Some(new) = r.knocks(turn) else { return };
-                new.into_iter().for_each(|s| (r.accept)(s));
+                for (socket, tailscale) in new {
+                    r.let_in(socket, tailscale);
+                }
                 let tick = r.net.tick;
                 drop(r);
                 std::thread::sleep(tick);
@@ -201,47 +377,100 @@ impl Remote {
         });
     }
 
-    fn move_to(&self, turn: u64, ips: Vec<IpAddr>) {
+    fn let_in(&self, socket: TcpStream, tailscale: bool) {
+        let Ok(key) = self.key() else { return };
+        let serves = if tailscale {
+            Serves::Both
+        } else {
+            Serves::Sealed
+        };
+        (self.accept)(
+            false,
+            Box::new(move |max| {
+                let line = Line::new(socket, max)?;
+                let (sealed, rest) = ws::accept(&line, serves)?;
+                line.unread(rest);
+                if sealed {
+                    return Ok(Box::new(Sealed::answer(line, &key, false)?));
+                }
+                line.until(None);
+                Ok(Box::new(line) as Box<dyn Transport>)
+            }),
+        );
+    }
+
+    fn move_to(&self, turn: u64, ips: Vec<(IpAddr, bool)>) {
         let mut st = self.lock();
         if st.turn != turn {
             return;
         }
-        st.doors.retain(|(at, _)| ips.contains(&at.ip()));
-        for ip in ips {
-            if !st.doors.iter().any(|(at, _)| at.ip() == ip)
-                && let Ok(door) = self.open(ip, st.saved.port)
+        st.doors.retain(|d| ips.contains(&(d.at.ip(), d.tailscale)));
+        for (ip, tailscale) in &ips {
+            if !st.doors.iter().any(|d| d.at.ip() == *ip)
+                && let Ok(door) = self.open(*ip, *tailscale, st.saved.port)
             {
                 st.doors.push(door);
             }
         }
+        // best first, as they were found
+        let nth = |d: &Door| ips.iter().position(|(ip, _)| *ip == d.at.ip());
+        st.doors.sort_by_key(nth);
+        self.tell(&mut st);
+    }
+
+    /// Tells the devices that are connected where the daemon is now, if that isn't what they know. Nowhere: that would
+    /// only make them forget where it was, and it may be there again soon.
+    fn tell(&self, st: &mut State) {
+        let urls = st.urls(self.key().ok().as_deref());
+        if urls.is_empty() {
+            return;
+        }
+        let State { conns, told, .. } = st;
+        for (conn, told) in told.iter_mut().filter(|(c, _)| conns.contains_key(c)) {
+            if *told != urls {
+                let now = json!({ "urls": urls });
+                self.ctx.out.to_conn(*conn, "remote.changed", now);
+                told.clone_from(&urls);
+            }
+        }
+    }
+
+    fn of_it(&self, tailscale: bool) -> fn(IpAddr) -> bool {
+        if tailscale {
+            self.net.tailscale.of_it
+        } else {
+            self.net.lan.of_it
+        }
     }
 
     /// The only place that listens.
-    fn open(&self, ip: IpAddr, port: u16) -> std::io::Result<(SocketAddr, TcpListener)> {
-        if ip.is_unspecified() || !(self.net.of_it)(ip) {
+    fn open(&self, ip: IpAddr, tailscale: bool, port: u16) -> std::io::Result<Door> {
+        if ip.is_unspecified() || !self.of_it(tailscale)(ip) {
             return Err(Io::AddrNotAvailable.into());
         }
         let listener = TcpListener::bind((ip, port))?;
         listener.set_nonblocking(true)?;
-        Ok((listener.local_addr()?, listener))
+        Ok(Door {
+            at: listener.local_addr()?,
+            tailscale,
+            listener,
+        })
     }
 
-    /// Who came since the last time. None: another turn, stop.
-    fn knocks(&self, turn: u64) -> Option<Vec<TcpStream>> {
+    /// Who came since the last time, and whether to one of Tailscale's addresses. None: another turn, stop.
+    fn knocks(&self, turn: u64) -> Option<Vec<(TcpStream, bool)>> {
         let mut st = self.lock();
         if st.turn != turn {
             return None;
         }
         let mut new = vec![];
-        st.doors.retain(|(_, listener)| {
+        st.doors.retain(|d| {
             for _ in 0..AT_ONCE {
-                match listener.accept() {
-                    // from elsewhere: hung up on by letting go of it
-                    Ok((s, from))
-                        if (self.net.of_it)(from.ip()) && s.set_nonblocking(false).is_ok() =>
-                    {
-                        new.push(s)
+                match d.listener.accept() {
+                    Ok((s, from)) if self.of_it(d.tailscale)(from.ip()) => {
+                        new.push((s, d.tailscale))
                     }
+                    // from elsewhere: hung up on by letting go of it
                     Ok(_) => {}
                     Err(e) if e.kind() == Io::WouldBlock => break,
                     // that one connection's trouble
@@ -259,51 +488,120 @@ impl Remote {
         Some(new)
     }
 
-    fn enable(&self, who: &Caller, port: Option<u16>) -> Result<Value, Failure> {
-        if port == Some(0) {
-            return Err(Failure::invalid("port is 1 to 65535"));
-        }
-        let on = |st: &State| match port {
-            _ if !st.saved.enabled => Ok(None),
-            Some(p) if p != st.saved.port => Err(Failure::new(
-                ErrorKind::Exists,
-                "it is on already, on another port",
-            )),
-            _ => Ok(Some(json!({ "remote": st.view() }))),
+    /// What the person is asked: each way in, with where it is now, and what else changes.
+    fn question(
+        &self,
+        who: &Caller,
+        ips: &[(IpAddr, bool)],
+        lan: bool,
+        relay: Option<&Relay>,
+    ) -> Question {
+        let korean = self.ctx.consent.korean();
+        let say = |ko: &str, en: &str| if korean { ko } else { en }.to_string();
+        let at = |tailscale| {
+            let some = ips.iter().filter(|(_, t)| *t == tailscale);
+            let some: Vec<String> = some.map(|(ip, _)| ip.to_string()).collect();
+            if some.is_empty() {
+                say("지금은 없음", "none now")
+            } else {
+                some.join(", ")
+            }
         };
-        if let Some(already) = on(&self.lock())? {
-            return Ok(already);
+        let mut ways = vec![format!(
+            "{} ({})",
+            say(
+                "Tailscale로 이어진 기기",
+                "Devices on your Tailscale network"
+            ),
+            at(true)
+        )];
+        if lan {
+            ways.push(format!(
+                "{} ({})",
+                say(
+                    "이 컴퓨터와 같은 네트워크(집, 회사, 카페 와이파이 등)에 있는 기기",
+                    "Devices in any private network this computer is in: at home, at work, in a caf\u{e9}"
+                ),
+                at(false)
+            ));
         }
-        let ips = (self.net.find)();
-        if ips.is_empty() {
-            return Err(unsupported(NO_ADDRESS));
+        if let Some(r) = relay {
+            ways.push(format!(
+                "{} ({})",
+                say(
+                    "어디서든, 중계 서버를 거쳐서. 중계 서버는 내용은 못 보지만 언제 어디서 접속하는지는 알아요",
+                    "Devices anywhere, through a relay server. It can't read what is sent, but it sees when and from where"
+                ),
+                r.url
+            ));
         }
-        let (text, listens) = if self.ctx.consent.korean() {
-            (
-                "Tailscale로 이어진 다른 기기에서 daepilot에 접속하도록 허락할까요? 기기가 들어오려면 이 컴퓨터에서 만든 코드가 있어야 해요.",
-                "접속 주소",
-            )
-        } else {
-            (
-                "It wants to open daepilot to your other devices over Tailscale. A device still needs a code from this computer to get in.",
-                "Listens on",
-            )
-        };
-        let q = Question {
+        let mut detail: Vec<String> = ways.into_iter().map(|w| format!("- {w}")).collect();
+        if self.net.autostart.is_some() {
+            detail.push(String::new());
+            detail.push(say(
+                "켜 둔 동안에는 컴퓨터를 켜면 daepilot도 함께 시작돼요.",
+                "While this is on, daepilot starts with the computer.",
+            ));
+        }
+        Question {
             app: self
                 .ctx
                 .out
                 .app(&who.app)
                 .map_or_else(|| "daepilot".into(), |(name, _)| name),
-            text: text.into(),
-            detail: format!(
-                "{listens}: {}",
-                ips.iter()
-                    .map(IpAddr::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ")
+            text: say(
+                "다른 기기에서 daepilot에 접속하도록 허락할까요? 기기가 들어오려면 이 컴퓨터에서 만든 코드가 있어야 해요.",
+                "It wants to open daepilot to your other devices. A device still needs a code from this computer to get in.",
             ),
+            detail: detail.join("\n"),
+        }
+    }
+
+    fn enable(&self, who: &Caller, p: Enable) -> Result<Value, Failure> {
+        if p.port == Some(0) {
+            return Err(Failure::invalid("port is 1 to 65535"));
+        }
+        let what = "relay is wss:// and a name, with a port if it isn't 443";
+        let url = match &p.relay {
+            Some(Some(url)) => Some(Url::parse(url).ok_or_else(|| Failure::invalid(what))?),
+            _ => None,
         };
+        let token = p.relay_token.as_deref();
+        if token.is_some_and(|t| !(1..=200).contains(&t.len()) || safe::visible(t) != t) {
+            return Err(Failure::invalid("relayToken is 1 to 200 characters"));
+        }
+        // what isn't said stays as it is
+        let (lan, relay) = {
+            let st = self.lock();
+            let relay = match p.relay {
+                None => st.saved.relay().map(|r| Relay {
+                    token: p.relay_token.or(r.token),
+                    ..r
+                }),
+                Some(_) => url.map(|url| Relay {
+                    url,
+                    token: p.relay_token,
+                }),
+            };
+            (p.lan.unwrap_or(st.saved.lan), relay)
+        };
+        let already = |st: &State| {
+            (st.saved.enabled
+                && st.saved.lan == lan
+                && st.saved.relay() == relay
+                && p.port.is_none_or(|p| p == st.saved.port))
+            .then(|| json!({ "remote": self.view(st) }))
+        };
+        if let Some(already) = already(&self.lock()) {
+            return Ok(already);
+        }
+        self.key()
+            .map_err(|e| Failure::internal(format!("no key: {e}")))?;
+        let ips = self.find(lan);
+        if ips.is_empty() && relay.is_none() {
+            return Err(unsupported(NO_ADDRESS));
+        }
+        let q = self.question(who, &ips, lan, relay.as_ref());
         if !self.lock().asking.insert(who.app.clone()) {
             return Err(Failure::new(ErrorKind::Exists, "already asking"));
         }
@@ -314,59 +612,142 @@ impl Remote {
             return Err(Failure::new(ErrorKind::ConsentDenied, "the user said no"));
         }
 
-        let ips = (self.net.find)();
+        let ips = self.find(lan);
         let mut st = self.lock();
         // two asked at the same time
-        if let Some(already) = on(&st)? {
+        if let Some(already) = already(&st) {
             return Ok(already);
         }
+        let (port, had_lan) = (st.saved.port, st.saved.lan);
+        self.reopen(&mut st, &ips, p.port)?;
+        (st.saved.enabled, st.saved.by) = (true, who.app.clone());
+        st.saved.lan = lan;
+        let url = relay.as_ref().map(|r| r.url.to_string());
+        let had_relay = std::mem::replace(&mut st.saved.relay, url);
+        st.saved.relay_token = relay.as_ref().and_then(|r| r.token.clone());
+        let saved = self.save(&st);
+        let (conns, ours) = match &saved {
+            Ok(()) => {
+                self.tell(&mut st);
+                let gone = port != st.saved.port
+                    || had_lan && !lan
+                    || had_relay.is_some() && had_relay != st.saved.relay;
+                // who came in by a way that is no more has to go, and the others come back
+                let conns = if gone { st.cut() } else { vec![] };
+                st.turn_over();
+                self.begin(&st);
+                (conns, false)
+            }
+            Err(_) => st.off(),
+        };
+        let turn = st.turn;
+        drop(st);
+        self.close(conns);
+        self.stay_off(ours);
+        saved?;
+        self.start_with_computer(turn);
+        if relay.is_some() {
+            let until = Instant::now() + RELAY_WAIT;
+            let waits = |st: &State| {
+                let ready = st.line.as_ref().is_some_and(|l| l.1);
+                st.turn == turn && st.missed != turn && !ready
+            };
+            while Instant::now() < until && waits(&self.lock()) {
+                std::thread::sleep(self.net.tick);
+            }
+        }
+        Ok(json!({ "remote": self.view(&self.lock()) }))
+    }
+
+    /// Listens on `ips`. What it listens on already stays as it is when that fails, and is used again when it's the
+    /// same.
+    fn reopen(
+        &self,
+        st: &mut State,
+        ips: &[(IpAddr, bool)],
+        port: Option<u16>,
+    ) -> Result<(), Failure> {
         // a port of our own that stays the same: below those the system gives to outgoing connections
         let ports = match port {
             Some(p) => vec![p],
+            None if st.saved.enabled => vec![st.saved.port],
             None => (0..20)
                 .map(|_| 20_000 + u16::from_le_bytes(safe::random()) % 12_000)
                 .collect(),
         };
+        let mut old = std::mem::take(&mut st.doors);
         let mut trouble = None;
         for port in ports {
-            for ip in &ips {
-                match self.open(*ip, port) {
+            for (ip, tailscale) in ips {
+                let same = |d: &Door| d.at == (*ip, port).into() && d.tailscale == *tailscale;
+                let door = match old.iter().position(same) {
+                    Some(n) => Ok(old.swap_remove(n)),
+                    None => self.open(*ip, *tailscale, port),
+                };
+                match door {
                     Ok(door) => st.doors.push(door),
                     Err(e) => trouble = Some(e),
                 }
             }
-            if !st.doors.is_empty() {
+            // only through the relay: the port is for addresses that come later
+            if !st.doors.is_empty() || ips.is_empty() {
                 st.saved.port = port;
-                break;
+                return Ok(());
             }
         }
-        if st.doors.is_empty() {
-            return Err(match trouble {
-                None => unsupported(NO_ADDRESS),
-                Some(e) if e.kind() == Io::AddrInUse => {
-                    Failure::new(ErrorKind::Exists, "the port is taken")
-                }
-                Some(e) => Failure::internal(format!("it can't listen: {e}")),
-            });
+        st.doors = old;
+        Err(match trouble {
+            Some(e) if e.kind() == Io::AddrInUse => {
+                Failure::new(ErrorKind::Exists, "the port is taken")
+            }
+            Some(e) => Failure::internal(format!("it can't listen: {e}")),
+            None => unsupported(NO_ADDRESS),
+        })
+    }
+
+    /// A phone finds the daemon after the computer was off, too. Remembers whether it was turned on for this.
+    fn start_with_computer(&self, turn: u64) {
+        let Some((is_on, set)) = self.net.autostart else {
+            return;
+        };
+        if is_on().unwrap_or(false) {
+            return;
         }
-        (st.saved.enabled, st.saved.by) = (true, who.app.clone());
-        if let Err(e) = self.save(&st) {
-            st.saved.enabled = false;
-            st.shut();
-            return Err(e);
+        if let Err(e) = set(true) {
+            return files::log(
+                &self.ctx.home,
+                &format!("remote is on, but it doesn't start with the computer: {e}"),
+            );
         }
-        st.turn += 1;
-        self.follow(st.turn);
-        Ok(json!({ "remote": st.view() }))
+        let mut st = self.lock();
+        if st.turn == turn {
+            st.saved.autostart = true;
+            let _ = self.save(&st);
+        } else if !st.saved.enabled {
+            // turned off meanwhile
+            drop(st);
+            self.stay_off(true);
+        }
+    }
+
+    /// Undoes `start_with_computer`, if it was that.
+    fn stay_off(&self, ours: bool) {
+        if let Some((_, set)) = self.net.autostart.filter(|_| ours)
+            && let Err(e) = set(false)
+        {
+            let why = format!("it still starts with the computer: {e}");
+            files::log(&self.ctx.home, &why);
+        }
     }
 
     fn disable(&self) -> Result<Value, Failure> {
-        let (conns, saved, view) = {
+        let (conns, ours, saved, view) = {
             let mut st = self.lock();
-            st.saved.enabled = false;
-            (st.shut(), self.save(&st), st.view())
+            let (conns, ours) = st.off();
+            (conns, ours, self.save(&st), self.view(&st))
         };
         self.close(conns);
+        self.stay_off(ours);
         saved.map(|()| json!({ "remote": view }))
     }
 
@@ -393,11 +774,15 @@ impl Remote {
                 "a device gets a part of the app's grants, never extension or remote",
             ));
         }
+        let key = self
+            .key()
+            .map_err(|e| Failure::internal(format!("no key: {e}")))?;
         let mut st = self.lock();
         if !st.saved.enabled {
             return Err(unsupported("remote is off"));
         }
-        if st.doors.is_empty() {
+        let urls = st.urls(Some(&key));
+        if urls.is_empty() {
             return Err(unsupported(NO_ADDRESS));
         }
         let code = new_code();
@@ -410,7 +795,13 @@ impl Remote {
             wrong: 0,
         });
         let expires = safe::now_ms() + CODE_LIVES.as_millis() as u64;
-        Ok(json!({ "code": code, "expiresAt": expires, "urls": st.view()["urls"] }))
+        // in one piece, for a QR code
+        let all = json!({ "v": 1, "code": code, "key": key.public, "urls": urls });
+        let link = URL_SAFE_NO_PAD.encode(all.to_string());
+        let link = format!("daepilot://pair#{link}");
+        Ok(
+            json!({ "code": code, "expiresAt": expires, "urls": urls, "key": key.public, "link": link }),
+        )
     }
 
     /// The invite `code` is for, used up. A wrong one counts against them all.
@@ -483,6 +874,13 @@ impl DeviceGate for Remote {
         })
     }
 
+    fn urls(&self, conn: u64) -> Vec<String> {
+        let mut st = self.lock();
+        let urls = st.urls(self.key().ok().as_deref());
+        st.told.insert(conn, urls.clone());
+        urls
+    }
+
     fn pair(&self, code: &str, name: &str) -> Result<Value, Failure> {
         let name = name.trim();
         if !(1..=60).contains(&name.chars().count()) || safe::visible(name) != name {
@@ -528,10 +926,19 @@ impl DeviceGate for Remote {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 struct Enable {
-    #[serde(default)]
     port: Option<u16>,
+    lan: Option<bool>,
+    /// Some(None): said to be null, there shall be none
+    #[serde(deserialize_with = "said")]
+    relay: Option<Option<String>>,
+    relay_token: Option<String>,
+}
+
+fn said<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Option<String>>, D::Error> {
+    Option::deserialize(d).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -571,10 +978,10 @@ impl Module for Remote {
         match method {
             "remote.enable" => {
                 let p: Enable = serde_json::from_value(params).map_err(Failure::invalid)?;
-                self.enable(who, p.port)
+                self.enable(who, p)
             }
             "remote.disable" => self.disable(),
-            "remote.status" => Ok(json!({ "remote": self.lock().view() })),
+            "remote.status" => Ok(json!({ "remote": self.view(&self.lock()) })),
             "remote.invite" => {
                 let p: Grants = serde_json::from_value(params).map_err(Failure::invalid)?;
                 self.invite(who, p.grants)
@@ -604,20 +1011,22 @@ impl Module for Remote {
         let Kind::Device(id) = &who.kind else { return };
         {
             let mut st = self.lock();
-            let on = st.saved.enabled && !st.stopped;
+            let on = st.saved.enabled && !st.stopped && st.told.contains_key(&who.conn);
             if let Some(d) = st.saved.devices.iter_mut().find(|d| on && d.id == *id) {
                 d.seen_at = safe::now_ms();
                 st.conns.insert(who.conn, id.clone());
                 let _ = self.save(&st);
+                self.tell(&mut st);
                 return;
             }
         }
-        // removed, or turned off, since its hello
+        // removed, or its way in was taken away, since its hello
         self.ctx.out.close(who.conn);
     }
 
     fn gone(&self, who: &Caller) {
         let mut st = self.lock();
+        st.told.remove(&who.conn);
         if let Some(id) = st.conns.remove(&who.conn)
             && let Some(d) = st.saved.devices.iter_mut().find(|d| d.id == id)
         {
@@ -627,20 +1036,23 @@ impl Module for Remote {
     }
 
     fn removed(&self, app: &str) {
-        let conns = {
+        let (conns, ours) = {
             let mut st = self.lock();
             st.invites.retain(|i| i.app != app);
             st.saved.devices.retain(|d| d.app != app);
             let mut conns = st.orphans();
+            let mut ours = false;
             // nobody is left who wanted it open
             if st.saved.enabled && st.saved.by == app && st.saved.devices.is_empty() {
-                st.saved.enabled = false;
-                conns.extend(st.shut());
+                let (more, autostart) = st.off();
+                conns.extend(more);
+                ours = autostart;
             }
             let _ = self.save(&st);
-            conns
+            (conns, ours)
         };
         self.close(conns);
+        self.stay_off(ours);
     }
 
     fn stop(&self) {

@@ -78,7 +78,7 @@ impl Link {
                 Ok(ws::Message::Ping(d)) => {
                     let _ = self.socket.write_all(&ws::client_pong(&d));
                 }
-                Ok(ws::Message::Pong) => {}
+                Ok(ws::Message::Pong | ws::Message::Binary(_)) => {}
                 Ok(ws::Message::Close) | Err(_) => {
                     return Err(format!("the daemon didn't answer {method}"));
                 }

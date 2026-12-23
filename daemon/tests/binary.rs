@@ -319,7 +319,8 @@ fn who_cant_prove_it_is_the_daemon_is_told_nothing() {
     std::fs::write(files::token_file(&home.0), "secret").unwrap();
     let hears = std::thread::spawn(move || {
         let (s, _) = other.accept().unwrap();
-        let rest = ws::accept(&s, MAX).unwrap();
+        s.set_read_timeout(Some(MAX)).unwrap();
+        let (_, rest) = ws::accept(&s, ws::Serves::Plain).unwrap();
         let from = std::io::Read::chain(&rest[..], &s);
         let mut from = ws::Reader::new(std::io::BufReader::new(from), ws::MESSAGE_MAX, true);
         let mut got = vec![];

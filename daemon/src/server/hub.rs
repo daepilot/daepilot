@@ -1,13 +1,13 @@
 //! The open connections, and what is on its way to each. Sending only queues: every connection has a thread of its own
 //! that writes, so one that doesn't read holds nobody up and is dropped when too much waits for it.
 
+use super::line::Transport;
 use super::{Limits, apps::Apps, files, lock, ws};
 use crate::module::{Caller, Module, Outbox};
+use crate::peer;
 use daepilot_protocol::{ErrorKind, Failure, Grant};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
-use std::io::{Read, Write};
-use std::net::{Shutdown, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
@@ -42,7 +42,7 @@ pub struct Conn {
     pub id: u64,
     /// it came from another computer
     pub network: bool,
-    pub socket: TcpStream,
+    pub socket: Box<dyn Transport>,
     caller: OnceLock<Caller>,
     out: Mutex<Out>,
     wake: Condvar,
@@ -71,6 +71,11 @@ impl Conn {
 
     pub fn is(&self, who: Caller) {
         let _ = self.caller.set(who);
+    }
+
+    /// The program at the other end. None: the OS can't tell, or it isn't on this computer.
+    pub fn exe(&self) -> Option<(u32, String)> {
+        self.socket.direct().and_then(peer::of)
     }
 
     pub fn open(&self) -> bool {
@@ -125,7 +130,7 @@ impl Conn {
             ..Out::default()
         };
         self.wake.notify_one();
-        let _ = self.socket.shutdown(Shutdown::Both);
+        self.socket.shut();
     }
 
     /// Ends it once what waits is written.
@@ -137,6 +142,7 @@ impl Conn {
             let held = o.held.take().unwrap_or_default();
             o.frames.extend(held);
             self.wake.notify_one();
+            self.socket.quit();
         }
         drop(o);
         // nobody will answer these any more
@@ -182,14 +188,14 @@ impl Conn {
             let Some(f) = o.frames.pop_front() else {
                 let end = ws::close(o.closing.unwrap_or(1000));
                 drop(o);
-                let _ = (&self.socket).write_all(&end);
-                let _ = self.socket.shutdown(Shutdown::Both);
+                let _ = self.socket.write(&end);
+                self.socket.shut();
                 return;
             };
             let late = o.until.is_some_and(|u| Instant::now() > u);
             // not held while it's sent
             drop(o);
-            let sent = !late && (&self.socket).write_all(&f).is_ok();
+            let sent = !late && self.socket.write(&f).is_ok();
             let mut o = lock(&self.out);
             if !sent {
                 return self.cut(&mut o);
@@ -198,15 +204,11 @@ impl Conn {
         }
     }
 
-    /// Reads what the client sends. On Windows a read doesn't end when this side closes the connection, so it's
-    /// looked at in between.
+    /// Reads what the client sends. It counts as heard with every piece: a large message may take long.
     pub fn receive(&self, buf: &mut [u8]) -> std::io::Result<usize> {
-        while !readable(&self.socket, 250)? {
-            if !self.open() {
-                return Ok(0);
-            }
-        }
-        (&self.socket).read(buf)
+        let n = self.socket.read(buf)?;
+        *lock(&self.heard) = Instant::now();
+        Ok(n)
     }
 
     /// An answer to one of the daemon's own requests.
@@ -215,41 +217,6 @@ impl Conn {
         if let Some(to) = to {
             let _ = to.send(answer);
         }
-    }
-}
-
-/// Waits until there is something to read, or the connection's end. False: not within `ms`.
-#[cfg(windows)]
-fn readable(s: &TcpStream, ms: i32) -> std::io::Result<bool> {
-    use std::os::windows::io::AsRawSocket;
-    use windows_sys::Win32::Networking::WinSock::{POLLRDNORM, WSAPOLLFD, WSAPoll};
-    let mut p = WSAPOLLFD {
-        fd: s.as_raw_socket() as usize,
-        events: POLLRDNORM,
-        revents: 0,
-    };
-    // SAFETY: one entry, as said; the socket is open as long as `s`
-    match unsafe { WSAPoll(&mut p, 1, ms) } {
-        n if n < 0 => Err(std::io::Error::last_os_error()),
-        n => Ok(n > 0),
-    }
-}
-
-#[cfg(unix)]
-fn readable(s: &TcpStream, ms: i32) -> std::io::Result<bool> {
-    use std::os::fd::AsRawFd;
-    let mut p = libc::pollfd {
-        fd: s.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    // SAFETY: one entry, as said; the socket is open as long as `s`
-    match unsafe { libc::poll(&mut p, 1, ms) } {
-        n if n < 0 => match std::io::Error::last_os_error() {
-            e if e.kind() == std::io::ErrorKind::Interrupted => Ok(false),
-            e => Err(e),
-        },
-        n => Ok(n > 0),
     }
 }
 
@@ -280,9 +247,7 @@ impl Hub {
     }
 
     /// Takes a connection after its handshake and starts its writer.
-    pub fn add(&self, socket: TcpStream, network: bool) -> std::io::Result<Arc<Conn>> {
-        socket.set_write_timeout(Some(self.limits.write))?;
-        socket.set_nodelay(true)?;
+    pub fn add(&self, socket: Box<dyn Transport>, network: bool) -> std::io::Result<Arc<Conn>> {
         let now = Instant::now();
         let conn = Arc::new(Conn {
             id: self.next.fetch_add(1, Ordering::Relaxed),
