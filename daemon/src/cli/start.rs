@@ -24,6 +24,11 @@ pub fn start(home: &Path) -> Result<Info, String> {
         return Ok(info);
     }
     safe::create_dir(home).map_err(|e| format!("{}: {e}", home.display()))?;
+    // a full disk, a folder of somebody else: the daemon couldn't even log it
+    let probe = home.join(format!("daemon.probe-{}", safe::id()));
+    safe::write_bytes(&probe, &[0; 4096])
+        .and_then(|()| std::fs::remove_file(&probe))
+        .map_err(|e| format!("{} can't be written: {e}", home.display()))?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let launch = || Child::start(&exe, home).map_err(|e| format!("can't start the daemon: {e}"));
     let mut child = launch()?;
@@ -60,6 +65,8 @@ pub fn take_ctrl_c() {
     unsafe {
         windows_sys::Win32::System::Console::SetConsoleCtrlHandler(None, 0);
     }
+    #[cfg(unix)]
+    crate::unix::take_over();
 }
 
 #[cfg(windows)]
@@ -155,7 +162,8 @@ struct Child(std::process::Child);
 
 #[cfg(unix)]
 impl Child {
-    /// A session of its own: closing the terminal doesn't reach it. std's own files are closed at exec.
+    /// A session of its own: closing the terminal doesn't reach it. Nor does it keep what this command was handed: a
+    /// pipe or a lock of the app or script that ran it would stay open as long as the daemon.
     fn start(exe: &Path, home: &Path) -> std::io::Result<Child> {
         use std::os::unix::process::CommandExt;
         use std::process::Stdio;
@@ -164,10 +172,17 @@ impl Child {
         c.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        // SAFETY: setsid is safe between fork and exec
+        // started by a program of another daemon, it doesn't end with that one
+        c.env_remove(crate::unix::MARK);
+        // SAFETY: only asks
+        let files = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) }.clamp(256, 65536) as i32;
+        // SAFETY: both may be called between fork and exec. Closed at exec, not now: std still needs one of its own
         unsafe {
-            c.pre_exec(|| {
+            c.pre_exec(move || {
                 libc::setsid();
+                for f in 3..files {
+                    libc::fcntl(f, libc::F_SETFD, libc::FD_CLOEXEC);
+                }
                 Ok(())
             });
         }

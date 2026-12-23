@@ -59,7 +59,7 @@ Only these are answered on a new connection. The rest get `unauthorized`. A conn
 
 - `daemon.prove` shows that this is the daemon that wrote `daemon.token`. `nonce`: 32 random bytes, new for every connection. `proof`: HMAC-SHA256 with the text of `daemon.token` as the key over the text `daepilot-daemon-v1:<port>:<nonce>`, with the port the daemon listens on and `nonce` as it was sent. Both are base64url without padding. Answered once per connection, and not over the network; another length is `invalid`.
 - `app` is the app's id: 1 to 64 of `a-z 0-9 . _ -`, with a letter or digit first and last, and no device name of Windows (`con`, `com1`). `name` is what the user sees, at most 60 characters, without `“` and `”`, and not `daepilot`.
-- `app.register` asks the person at the computer in a system dialog, outside the app, naming the app, its executable and what it asks for, and the app it takes the place of when the id was registered with another name or executable. No: `consent_denied`. Registering again asks again and replaces the token. That, and removing the app, closes the connections of the app and its devices; its running extensions start again with the grants it has now.
+- `app.register` asks the person at the computer in a system dialog, outside the app, naming the app, its executable and what it asks for, and the app it takes the place of when the id was registered with another name or executable. No: `consent_denied`. On Linux the dialog is `zenity`'s or `kdialog`'s: with neither, or without a screen, every answer is no, and `daemon.log` says so. Registering again asks again and replaces the token. That, and removing the app, closes the connections of the app and its devices; its running extensions start again with the grants it has now.
 - The daemon asks the OS which executable is at the other end of a local connection and keeps it with the app. A later `hello` from another executable is `unauthorized`: the client registers again. When the OS can't tell, `hello` is refused.
 - After `app.register` or `device.pair` the connection still has to say `hello`.
 - An app, a device and an extension have at most 64 connections each; `hello` on one more is `invalid`.
@@ -104,7 +104,7 @@ An app's processes are its own. Another app's answer `not_found`, the same as on
 - Streams: a terminal has one (0). A piped process has stdout (0) and stderr (1).
 - Kept per stream: the last 1 MB of a terminal, the last 8 MB of a pipe. If `from` is older than that, output starts at the oldest kept byte: a client sees the jump in `at`.
 - `write` keeps its order. It is usually sent as a notification.
-- `kill` ends the whole process tree.
+- `kill` ends the whole process tree. To find what made itself independent, the daemon puts `DAEPILOT_TREE` in the environment of what it starts on Linux and macOS, terminals excepted: there `tmux` and the like stay, as in any terminal.
 - Without `keep`, a process ends 10 s after the last connection attached to it is gone. With `keep` it runs until it ends or is killed.
 - An ended process stays listed, with its output, for 10 minutes or until `forget`; the oldest go sooner when an app's hold more than 64 MB together.
 - On Windows a terminal asks for the cursor position before it starts; the daemon answers, and leaves the question out of the output.
