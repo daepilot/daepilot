@@ -150,6 +150,9 @@ impl DeviceGate for Gates {
             grants,
         })
     }
+    fn off(&self) -> bool {
+        false
+    }
     fn urls(&self, _: u64) -> Vec<String> {
         vec!["ws://there".into()]
     }

@@ -341,7 +341,9 @@ fn reset(home: &Path) -> Result<String, String> {
         return Ok("there is nothing to reset".into());
     }
     let ran = files::lock_held(home);
-    let lock = alone(home).map_err(|e| format!("nothing is reset: {e}"))?;
+    // those that are connected hear it. When it doesn't answer it goes without
+    let told = remove_devices(home).unwrap_or(0);
+    let lock = alone(home).map_err(|e| format!("it isn't reset, try again: {e}"))?;
     entries_of(home);
     let done = remote::reset(home, autostart::set);
     drop(lock);
@@ -353,7 +355,7 @@ fn reset(home: &Path) -> Result<String, String> {
     } else {
         Ok(())
     };
-    let n = done.map_err(|e| e.to_string())?;
+    let n = told + done.map_err(|e| e.to_string())?;
     again.map_err(|e| format!("it is reset, but the daemon doesn't start again: {e}"))?;
     let devices = if n == 1 {
         "1 device is"
@@ -363,6 +365,19 @@ fn reset(home: &Path) -> Result<String, String> {
     Ok(format!(
         "remote access is off, {devices} removed, and there is a new key. To use a device again, turn it on in the app and pair it"
     ))
+}
+
+/// Has the daemon remove every device. How many there were.
+fn remove_devices(home: &Path) -> Result<usize, String> {
+    let mut link = Link::open(home)?;
+    let all = link.call("device.list", json!({}))?;
+    let ids = all["devices"].as_array().into_iter().flatten();
+    let mut n = 0;
+    for d in ids {
+        link.call("device.remove", json!({ "id": d["id"] }))?;
+        n += 1;
+    }
+    Ok(n)
 }
 
 /// Stops the daemon, and keeps another from starting for as long as the lock is held.

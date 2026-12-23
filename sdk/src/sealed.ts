@@ -1,5 +1,4 @@
 import { DaepilotError } from "./error.ts";
-import { STOPPED } from "./link.ts";
 import { Initiator, MAX_MESSAGE, TAG, type Cipher } from "./noise.ts";
 import { MAX_FRAME, origin, type Wire } from "./socket.ts";
 import { Utf8 } from "./utf8.ts";
@@ -9,6 +8,7 @@ const PROLOGUE = "daepilot-sealed-v1";
 const PART = 0;
 const LAST = 1;
 const ALIVE = 2;
+const END = 3;
 const PART_BYTES = MAX_MESSAGE - TAG - 1;
 
 const ALIVE_MS = 30_000;
@@ -75,9 +75,9 @@ export class Sealed implements Wire {
     };
     ws.onerror = () => this.#end();
     ws.onclose = ({ code }) => {
+      // Whoever is in between can say anything here: it is something to show, nothing more.
       this.why = RELAY[code] ?? this.why;
-      // Whoever is in between can say this too, so only what does no harm when it's a lie is passed on.
-      this.#end(code === STOPPED ? code : undefined);
+      this.#end();
     };
   }
 
@@ -129,6 +129,10 @@ export class Sealed implements Wire {
     const type = plain[0];
     this.#heard();
     if (type === ALIVE) return undefined;
+    if (type === END && plain.length === 3) {
+      this.#end(plain[1]! * 256 + plain[2]!);
+      return undefined;
+    }
     if (type !== PART && type !== LAST) throw new Error("another first byte");
     const part = plain.subarray(1);
     this.#size += part.length;
@@ -151,7 +155,7 @@ export class Sealed implements Wire {
     clearTimeout(this.#silence);
   }
 
-  /** Doesn't wait for the other end, which may be gone. */
+  /** Doesn't wait for the other end, which may be gone. `code`: what the daemon said. */
   #end(code?: number): void {
     if (this.#over) return;
     this.#over = true;

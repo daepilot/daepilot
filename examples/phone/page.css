@@ -81,6 +81,7 @@ form > label:first-child {
 }
 
 input,
+select,
 textarea,
 button {
   width: 100%;
@@ -93,9 +94,18 @@ button {
   font: inherit;
 }
 
+/* The browser puts 4px of its own before the text. */
+select {
+  padding-left: 8px;
+}
+
 textarea {
   display: block;
   resize: vertical;
+}
+
+#agent-note:not(:empty) {
+  margin-top: 8px;
 }
 
 button {

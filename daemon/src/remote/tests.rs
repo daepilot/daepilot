@@ -109,6 +109,11 @@ impl Scene {
         who
     }
 
+    /// What those were closed with.
+    fn codes(&self) -> Vec<u16> {
+        self.w.out.codes.lock().unwrap().clone()
+    }
+
     fn closed(&self) -> Vec<u64> {
         self.w.out.closed.lock().unwrap().clone()
     }
@@ -476,11 +481,14 @@ fn removing_a_device_or_turning_it_off_hangs_up() {
     s.call(&app("a"), "remote.disable", json!({})).unwrap();
     assert_eq!(s.closed().last(), Some(&13));
     assert!(s.r.hello(&two.0, &two.1).is_none());
+    assert!(s.r.off());
     // paired still, once it is on again
     s.call(&app("a"), "remote.enable", json!({})).unwrap();
     s.connect(&two, 15);
     s.r.removed("a");
     assert_eq!(s.closed().last(), Some(&15));
+    let (gone, off) = (CLOSE_REMOVED, CLOSE_REMOTE_OFF);
+    assert_eq!(s.codes(), [gone, gone, gone, off, gone]);
     // the app that turned it on is gone, and nobody else uses it
     assert!(s.at().is_none() && list(&cli(3)).is_empty());
 }
@@ -804,12 +812,12 @@ fn who_came_in_just_before_a_way_was_taken_away() {
     let Who { app, kind, grants } = s.r.hello(&phone.0, &phone.1).unwrap();
     let conn = 21;
     assert_eq!(s.r.urls(conn).len(), 1);
-    s.r.lock().cut();
+    s.r.lock().cut(&|_| {});
     s.r.came(&Caller {
         conn,
         app,
         kind,
         grants,
     });
-    assert_eq!(s.closed(), [21]);
+    assert_eq!((s.closed(), s.codes()), (vec![21], vec![1000]));
 }

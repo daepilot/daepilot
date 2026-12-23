@@ -81,6 +81,8 @@ export class FakeDaemon {
   cutOn = new Set<string>();
   /** Runs when a request arrives, before it is answered. */
   onRequest: (method: string, params: any) => void = () => {};
+  /** It takes no new tasks. */
+  draining = false;
   starts = 0;
   startFails: string | undefined;
   /** The next requests of these methods get this answer. */
@@ -359,6 +361,7 @@ export class FakeDaemon {
       case "agent.list":
         return { agents: [AGENT] };
       case "task.run": {
+        if (this.draining) throw new Refusal("draining");
         const info: TaskInfo = {
           id: `t${++this.#ids}`,
           agent: params.agent ?? "claude",
@@ -445,7 +448,7 @@ export class FakeDaemon {
       }
     }
     if (method === "approval.ask") {
-      const approval: Approval = { canAlways: false, context: null, ...params, id: `a${++this.#ids}`, task: null, askedAt: 0 };
+      const approval: Approval = { canAlways: false, context: null, ...params, id: `a${++this.#ids}`, task: null, answeredBy: "app", askedAt: 0 };
       this.#approvals.set(approval.id, { app, approval, waiting: new Set() });
       this.event(app, "approval.requested", { approval });
       return { approval };

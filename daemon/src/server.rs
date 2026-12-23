@@ -165,6 +165,11 @@ impl Server {
         *lock(&self.stop)
     }
 
+    /// One may still be halfway in, from just before.
+    fn closes_to_devices(&self) -> bool {
+        self.stopping() || self.devices.as_ref().is_some_and(|g| g.off())
+    }
+
     fn stop_now(&self) {
         // before anybody is turned away. Its answer is of no use: a full disk doesn't keep the daemon running
         if self.goodbye() == daepilot_protocol::CLOSE_STOPPED {

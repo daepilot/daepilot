@@ -15,7 +15,7 @@ Version 1. The types are in `protocol/src/lib.rs`; this file says what they mean
 - A close frame is answered with one, then the socket is closed.
 - A daemon that ends closes with 4000 when the user stopped it, with 1012 when a newer one takes its place, else with 1001. After a crash there is no close frame.
 - After 4000, or when it finds `daemon.stopped` before it would start the daemon, a client doesn't start it by itself. It takes up one that runs, and starts one only when its app asks for something new: `task.run`, `process.start`, `approval.ask`, `extension.install`, `extension.start`, `extension.call`, `remote.enable`, `remote.invite`, or is started again itself.
-- Through a sealed connection the close code comes from whoever is in between. A device takes 4000 as a reason to show, and never sends a request again because of 1012.
+- To a device it says why inside the sealed connection (see there). More codes for devices: 4001, remote access was turned off, and the device stays paired; 4002, the device isn't paired any more: it, its app or, with `daepilot remote reset`, the key is gone. A device takes only 4002 as the end of its pairing, and 1000 as a reason to come back.
 - The daemon pings every 30 s. A client that hears nothing for 90 s reconnects. A client that doesn't read is dropped.
 - A frame is at most 16 MB, and 64 KB before `hello`. At most 256 connections from this computer, 32 from Tailscale, 32 from private networks and 32 through a relay may be waiting for their `hello`; the next one is hung up on.
 
@@ -80,7 +80,7 @@ Only these are answered on a new connection. The rest get `unauthorized`. A conn
 - The daemon asks the OS which executable is at the other end of a local connection and keeps it with the app. A later `hello` from another executable is `unauthorized`: the client registers again. When the OS can't tell, `hello` is refused. An AppImage runs from another place at each start, so there the user is asked each time.
 - After `app.register` or `device.pair` the connection still has to say `hello`.
 - An app, a device and an extension have at most 64 connections each; `hello` on one more is `invalid`.
-- `hello` and `device.pair` never say which part was wrong. A device takes `unauthorized` as the end of its pairing; a daemon that is just stopping answers its `hello` with `draining`.
+- `hello` and `device.pair` never say which part was wrong. A device takes `unauthorized` as the end of its pairing; a daemon that is just stopping, or turning remote access off, answers its `hello` with `draining`.
 
 ## Grants
 
@@ -97,7 +97,7 @@ What the token protects against: other users of the computer, web pages, and an 
 | `app.list` (command line) | `{}` | `{apps: [{app, name, exe, grants, connected}]}` |
 | `app.remove` (command line) | `{app}` | `{}` |
 
-- `whenIdle`: stops once nothing is running. Until then new work gets `draining`.
+- `whenIdle`: stops once nothing is running. Until then new work gets `draining`: `task.run`, `process.start`, `extension.start`, and `app.register`. So does what comes in the moment before a newer daemon takes over. Nothing of it was done, so a client may ask again a few times, over the next connection too.
 - `restart`: the same, but new work is taken until then, and the installed program starts in its place. It waits for a question to the person and an `extension.call` at work too. A stop without it wins.
 - The command line says `hello` with the protocol number in `daemon.json`: `daemon.prove`, its `hello`, `daemon.status` and `daemon.stop` stay the same in every version, so a newer program can replace any older daemon.
 
@@ -183,7 +183,7 @@ Events, to the app's connections that hold `run`:
 - An app may have 1000 prompts and 32 MB of them waiting for an answer; one more is `invalid`. Its last 1000 answers are kept.
 - A prompt ends when its task does, or when the app has had no connection that could answer it for 30 s: a phone without `process` doesn't count, but for one in a system dialog any connection does.
 - `always` holds for the same tool in the same task's conversation, until the daemon stops. For a prompt an app put up itself, the app remembers it.
-- A prompt asked in a system dialog is listed too, but `answer` and `withdraw` are `forbidden` for it.
+- `approval`: what `ask` was given, and `{id, task, answeredBy, askedAt}`. `answeredBy` is `app`, or `dialog` for one asked in a system dialog: that one is listed too, but `answer` and `withdraw` are `forbidden` for it.
 
 Events, to the app's connections: `approval.requested {approval}`, `approval.resolved {id, choice}` (`withdrawn` when nobody waits any more).
 
@@ -239,11 +239,11 @@ Off until an app turns it on.
 - A device keeps up with them: the result of its `hello` has `urls`, and while it's connected it gets `remote.changed {urls}` when they change. It isn't sent when there are none, and an empty `urls` in `hello` says nothing either: a device keeps those it has. A device that can't reach any of them pairs again.
 - Turning it on asks the person at the computer once, naming the ways in and what a yes means: the app can connect devices from then on without another question, a device can do what the app may do, and it is on for all apps. Asking again meanwhile is `exists`. After a no, `remote.enable` of the same app is `consent_denied` for 5 minutes without a question. It stays on, on the same port, when the daemon starts again, and the daemon then starts with the computer. Without `port` the daemon picks one. On already with other options: it asks again, naming the ways that go away too, and the new ones take the place of the old. When that takes a way in away or changes the port, the codes are gone and every device's connection is closed, after `remote.changed`. With `relay` the answer waits up to 5 s for the relay, so `connected` says whether it can be reached; the way in is there as soon as it can.
 - It turns starting with the computer off again only if it turned that on.
-- It is on or off for all apps. Turning it off closes every device's connection; they stay paired.
+- It is on or off for all apps. Turning it off closes every device's connection with 4001; they stay paired. A device that isn't connected then finds out nothing: to it the computer is just not there.
 - A code is 16 random bytes, base64url. It works once and for 5 minutes, and wrong tries don't change that. An app has one at a time. A refused `device.pair` takes a second. Without an address to connect to, `invite` is `unsupported`.
 - `link` holds all a device needs, for a QR code: `daepilot://pair#` and the base64url of `{"v":1,"code","key","urls"}`.
-- A device acts for the app that invited it, with a part of that app's grants. It never gets `extension` or `remote`. Removing it closes its connections and ends its access. It doesn't undo what the device did: with `process` it could start any program, which may have left something behind.
-- A device or the key fell into other hands: `daepilot remote reset`, at the computer, turns remote access off, removes all devices and makes a new key. It is no method: the command stops the daemon, which ends what it runs, and starts it again.
+- A device acts for the app that invited it, with a part of that app's grants. It never gets `extension` or `remote`. Removing it closes its connections with 4002 and ends its access. One that isn't connected then gets `unauthorized` at its next `hello`, if there still is a way in. It doesn't undo what the device did: with `process` it could start any program, which may have left something behind.
+- A device or the key fell into other hands: `daepilot remote reset`, at the computer, turns remote access off, removes all devices and makes a new key. It is no method: the command has the daemon remove the devices, stops it, which ends what it runs, and starts it again.
 - Over the network only `hello` with a device token and `device.pair` are answered before `hello`.
 
 ### Sealed connections
@@ -251,8 +251,9 @@ Off until an app turns it on.
 `/v1/sealed`, and everything through a relay. Noise, `Noise_NK_25519_ChaChaPoly_SHA256`, prologue `daepilot-sealed-v1`. The client starts it and knows the daemon's `key` from the invite, so nobody in between can read, change or answer for the daemon.
 
 - Binary WebSocket messages only. The first from each side is its handshake message, with an empty payload. Each later one is one Noise transport message, at most 65535 bytes, so at most 65518 bytes of a message are in one part. They are cut anywhere, inside a character too.
-- Its plaintext starts with one byte: 0 = a part, more follows; 1 = the last part; 2 = nothing, only a sign of life. The parts together are one JSON-RPC message in UTF-8, with the same limits as a text frame.
+- Its plaintext starts with one byte: 0 = a part, more follows; 1 = the last part; 2 = nothing, only a sign of life; 3 = the daemon hangs up, then the close code in two bytes, the high one first. The parts together are one JSON-RPC message in UTF-8, with the same limits as a text frame.
 - Both sides send a sign of life after 30 s without sending anything else. It may come between the parts of a message. Who hears nothing for 90 s hangs up. A WebSocket's own ping is answered, but isn't a sign of life: who is in between can send one.
+- The code of the WebSocket's own close frame is anybody's. The daemon always sends 1000 there, and a device takes a relay's codes as something to show, nothing more.
 - Whatever doesn't fit (a text frame, a message that doesn't open, another first byte) ends the connection.
 - An `Origin` header is fine here: a web page has nothing without the key, and a code or a token.
 

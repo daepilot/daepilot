@@ -47,7 +47,7 @@ use crate::server::files;
 use crate::server::line::{Line, Transport};
 use crate::server::ws::{self, Serves};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use daepilot_protocol::{ErrorKind, Failure, Grant};
+use daepilot_protocol::{CLOSE_REMOTE_OFF, CLOSE_REMOVED, ErrorKind, Failure, Grant};
 use key::Key;
 pub use key::decode;
 use question::Ways;
@@ -225,28 +225,25 @@ impl State {
         }
     }
 
-    /// Hangs up on everyone and forgets the codes. The connections left to close.
-    fn cut(&mut self) -> Vec<u64> {
+    /// Hangs up on everyone and forgets the codes. `end` closes a connection.
+    fn cut(&mut self, end: &dyn Fn(u64)) {
         self.turn_over();
         self.invites.clear();
-        std::mem::take(&mut self.over).store(true, Ordering::SeqCst);
         // one that is between its `hello` and `came` is closed there
         self.told.clear();
-        self.conns.drain().map(|(conn, _)| conn).collect()
+        self.conns.drain().for_each(|(conn, _)| end(conn));
+        // only now: a line that ends by itself says nothing
+        std::mem::take(&mut self.over).store(true, Ordering::SeqCst);
     }
 
-    /// `cut`, and closes the doors.
-    fn shut(&mut self) -> Vec<u64> {
-        self.doors.clear();
-        self.cut()
-    }
-
-    /// Off. The connections left to close, and whether the daemon starts with the computer only for this.
-    fn off(&mut self) -> (Vec<u64>, bool) {
+    /// Off. Whether the daemon starts with the computer only for this.
+    fn off(&mut self, end: &dyn Fn(u64)) -> bool {
         self.saved.enabled = false;
         self.saved.lan = false;
         (self.saved.relay, self.saved.relay_token) = (None, None);
-        (self.shut(), std::mem::take(&mut self.saved.autostart))
+        self.doors.clear();
+        self.cut(end);
+        std::mem::take(&mut self.saved.autostart)
     }
 
     /// The connections of the devices that aren't there any more.
@@ -362,8 +359,15 @@ impl Remote {
         safe::write(&self.ctx.home.join("devices.json"), &st.saved)
     }
 
-    fn close(&self, conns: Vec<u64>) {
-        conns.into_iter().for_each(|c| self.ctx.out.close(c));
+    /// Closes a connection because remote access was turned off.
+    fn end_off(&self) -> impl Fn(u64) {
+        |c| self.ctx.out.close_with(c, CLOSE_REMOTE_OFF)
+    }
+
+    fn close_removed(&self, conns: Vec<u64>) {
+        for c in conns {
+            self.ctx.out.close_with(c, CLOSE_REMOVED);
+        }
     }
 
     /// Lets devices in as `saved` says, for as long as it is this turn.
@@ -626,23 +630,24 @@ impl Remote {
         let had_relay = std::mem::replace(&mut st.saved.relay, url);
         st.saved.relay_token = relay.as_ref().and_then(|r| r.token.clone());
         let saved = self.save(&st);
-        let (conns, ours) = match &saved {
+        let ours = match &saved {
             Ok(()) => {
                 self.tell(&mut st);
                 let gone = port != st.saved.port
                     || had_lan && !lan
                     || had_relay.is_some() && had_relay != st.saved.relay;
                 // who came in by a way that is no more has to go, and the others come back
-                let conns = if gone { st.cut() } else { vec![] };
+                if gone {
+                    st.cut(&|c| self.ctx.out.close(c));
+                }
                 st.turn_over();
                 self.begin(&st);
-                (conns, false)
+                false
             }
-            Err(_) => st.off(),
+            Err(_) => st.off(&self.end_off()),
         };
         let turn = st.turn;
         drop(st);
-        self.close(conns);
         self.stay_off(ours);
         saved?;
         self.start_with_computer(turn);
@@ -741,12 +746,11 @@ impl Remote {
     }
 
     fn disable(&self) -> Result<Value, Failure> {
-        let (conns, ours, saved, view) = {
+        let (ours, saved, view) = {
             let mut st = self.lock();
-            let (conns, ours) = st.off();
-            (conns, ours, self.save(&st), self.view(&st))
+            let ours = st.off(&self.end_off());
+            (ours, self.save(&st), self.view(&st))
         };
-        self.close(conns);
         self.stay_off(ours);
         saved.map(|()| json!({ "remote": view }))
     }
@@ -828,7 +832,7 @@ impl Remote {
                 .remove(n.ok_or_else(|| Failure::new(ErrorKind::NotFound, "no such device"))?);
             (st.orphans(), self.save(&st))
         };
-        self.close(conns);
+        self.close_removed(conns);
         saved.map(|()| json!({}))
     }
 }
@@ -852,6 +856,11 @@ impl DeviceGate for Remote {
             kind: Kind::Device(d.id),
             grants,
         })
+    }
+
+    fn off(&self) -> bool {
+        let st = self.lock();
+        !st.saved.enabled || st.stopped
     }
 
     fn urls(&self, conn: u64) -> Vec<String> {
@@ -1005,7 +1014,7 @@ impl Module for Remote {
 
     fn came(&self, who: &Caller) {
         let Kind::Device(id) = &who.kind else { return };
-        {
+        let code = {
             let mut st = self.lock();
             let on = st.saved.enabled && !st.stopped && st.told.contains_key(&who.conn);
             if let Some(d) = st.saved.devices.iter_mut().find(|d| on && d.id == *id) {
@@ -1015,9 +1024,15 @@ impl Module for Remote {
                 self.tell(&mut st);
                 return;
             }
-        }
-        // removed, or its way in was taken away, since its hello
-        self.ctx.out.close(who.conn);
+            // since its hello
+            match st.saved.devices.iter().any(|d| d.id == *id) {
+                false => CLOSE_REMOVED,
+                true if !st.saved.enabled => CLOSE_REMOTE_OFF,
+                // its way in was taken away
+                true => 1000,
+            }
+        };
+        self.ctx.out.close_with(who.conn, code);
     }
 
     fn gone(&self, who: &Caller) {
@@ -1037,20 +1052,18 @@ impl Module for Remote {
             st.invites.retain(|i| i.app != app);
             st.refused.remove(app);
             st.saved.devices.retain(|d| d.app != app);
-            let mut conns = st.orphans();
+            let conns = st.orphans();
             let mut ours = false;
             // nobody is left who wanted it open: the app that turned it on may have gone before the last device did
             let by = &st.saved.by;
             let gone = by == app || !by.is_empty() && self.ctx.out.app(by).is_none();
             if st.saved.enabled && gone && st.saved.devices.is_empty() {
-                let (more, autostart) = st.off();
-                conns.extend(more);
-                ours = autostart;
+                ours = st.off(&self.end_off());
             }
             let _ = self.save(&st);
             (conns, ours)
         };
-        self.close(conns);
+        self.close_removed(conns);
         self.stay_off(ours);
     }
 

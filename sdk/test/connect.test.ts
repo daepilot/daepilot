@@ -301,6 +301,26 @@ test("what a daemon that makes room didn't do is asked of the next one", async (
   await daepilot.close();
 });
 
+test("a daemon that is about to stop takes no task: the next one does", async () => {
+  const daepilot = await connect(quiz);
+  daemon.draining = true;
+  daemon.onRequest = (method) => {
+    if (method !== "task.run") return;
+    daemon.onRequest = () => {};
+    setTimeout(() => {
+      daemon.draining = false;
+      void daemon.end(1012);
+    }, 20);
+  };
+  assert.ok(daemon.tasks.has((await daepilot.run("hi")).id));
+  assert.equal(daemon.starts, 2);
+  // one that waits for what still runs there may take hours
+  daemon.draining = true;
+  await assert.rejects(daepilot.run("hi"), { kind: "draining" });
+  assert.equal(daepilot.state, "connected");
+  await daepilot.close();
+});
+
 test("a lost answer: asked again when that does no harm, else an error", async () => {
   const daepilot = await connect(quiz);
   daemon.cutOn.add("agent.list");

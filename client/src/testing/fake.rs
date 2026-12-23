@@ -5,8 +5,8 @@ use crate::home;
 use crate::ws;
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use daepilot_protocol::{
-    Approval, ApprovalAsk, CLOSE_STOPPED, Choice, ErrorKind, Failure, Grant, PROTOCOL, Process,
-    ProcessStart, Terminal, proof,
+    AnsweredBy, Approval, ApprovalAsk, CLOSE_STOPPED, Choice, ErrorKind, Failure, Grant, PROTOCOL,
+    Process, ProcessStart, Terminal, proof,
 };
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde_json::{Value, json};
@@ -444,6 +444,7 @@ impl Shared {
             id: format!("a{}", self.id()),
             ask,
             task: None,
+            answered_by: AnsweredBy::App,
             asked_at: now(),
         };
         let prompt = Prompt {

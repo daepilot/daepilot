@@ -119,7 +119,8 @@ export class SealedEnd extends EventEmitter {
   }
 
   close(code: number): void {
-    this.socket.close(code);
+    this.seal(3, Buffer.from([code >> 8, code & 255]));
+    this.socket.close(1000);
   }
 
   terminate(): void {
