@@ -14,7 +14,7 @@ use std::io::{BufReader, Read};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// The server's own methods after `hello`.
 pub const OWN: [&str; 4] = ["daemon.status", "daemon.stop", "app.list", "app.remove"];
@@ -25,6 +25,8 @@ const NEW_WORK: [&str; 3] = ["process.start", "task.run", "extension.start"];
 /// Connections waiting for their `hello`, by `Way`, and the largest message of one.
 const STRANGERS_MAX: [usize; 4] = [256, 32, 32, 32];
 const STRANGER_MESSAGE_MAX: usize = 64 * 1024;
+/// Refusals in the log per minute, for all who come over the network.
+const REFUSALS_MAX: usize = 10;
 /// Connections of one app, one device, one extension: each has threads and a queue.
 const CONNECTIONS_MAX: usize = 64;
 
@@ -264,7 +266,7 @@ fn run(
             "daemon.prove" => prove(server, conn, params),
             "hello" => hello(server, conn, params),
             "app.register" => register(server, conn, params),
-            "device.pair" => pair(server, params),
+            "device.pair" => pair(server, conn, params),
             _ => own(server, method, params),
         },
     };
@@ -327,7 +329,8 @@ fn hello(server: &Server, conn: &Conn, params: Value) -> Answer {
         let why = format!("this daemon speaks protocol {PROTOCOL}, not {}", h.protocol);
         return Err(Failure::new(ErrorKind::Unsupported, why));
     }
-    let client: String = format!("{} {}", h.client.name, h.client.version)
+    // as it's logged: a hidden character is longer there
+    let client: String = safe::visible(&format!("{} {}", h.client.name, h.client.version))
         .chars()
         .take(100)
         .collect();
@@ -361,13 +364,29 @@ fn hello(server: &Server, conn: &Conn, params: Value) -> Answer {
         }
         Err(why) => {
             // the reason is for the user's log, not for who asks
-            files::log(
-                &server.home,
-                &format!("connection {}: hello refused, {why} ({client})", conn.id),
-            );
+            let line = format!("connection {}: hello refused, {why} ({client})", conn.id);
+            log_refusal(server, conn, &line);
             Err(unauthorized("hello refused"))
         }
     }
+}
+
+/// The log goes back only so far. A stranger from the network, who may try without end, can't push the rest out of it.
+fn log_refusal(server: &Server, conn: &Conn, line: &str) {
+    if conn.network {
+        let mut logged = lock(&server.refusals);
+        if logged.0.elapsed() > Duration::from_secs(60) {
+            *logged = (Instant::now(), 0);
+        }
+        logged.1 += 1;
+        if logged.1 == REFUSALS_MAX {
+            files::log(&server.home, "more refusals this minute aren't written");
+        }
+        if logged.1 >= REFUSALS_MAX {
+            return;
+        }
+    }
+    files::log(&server.home, line);
 }
 
 fn who(server: &Server, conn: &Conn, h: &Hello) -> Result<Who, &'static str> {
@@ -556,7 +575,7 @@ struct Pair {
     name: String,
 }
 
-fn pair(server: &Server, params: Value) -> Answer {
+fn pair(server: &Server, conn: &Conn, params: Value) -> Answer {
     let p: Pair = read(params)?;
     let what = || {
         Failure::invalid(format!(
@@ -569,7 +588,7 @@ fn pair(server: &Server, params: Value) -> Answer {
         .as_ref()
         .ok_or_else(|| unauthorized("pairing refused"))?;
     gate.pair(&p.code, name).map_err(|e| {
-        files::log(&server.home, &format!("pairing refused: {e}"));
+        log_refusal(server, conn, &format!("pairing refused: {e}"));
         unauthorized("pairing refused")
     })
 }

@@ -378,6 +378,25 @@ fn a_way_taken_away_is_gone_for_who_is_halfway_too() {
     assert!(Client::over(open, &p.key).is_err());
 }
 
+/// The log goes back only so far: who isn't let in can't push out of it what the user may want to read.
+#[test]
+fn a_stranger_does_not_fill_the_log() {
+    let (s, p) = paired(Limits::default());
+    let mut c = Client::sealed(&p.url, &p.key).unwrap();
+    let before = s.home.log().len();
+    for _ in 0..200 {
+        let client = json!({ "name": "\u{200b}".repeat(100), "version": "" });
+        let me = json!({ "protocol": 1, "device": "x", "token": "x", "client": client });
+        assert_eq!(c.call("hello", me), kind("unauthorized"));
+        let pair = json!({ "code": "x", "name": "Phone" });
+        assert_eq!(c.call("device.pair", pair), kind("unauthorized"));
+    }
+    let log = s.home.log();
+    let more = &log[before..];
+    assert!(more.contains("not a paired device"), "{more}");
+    assert!(more.len() < 4000, "{}", more.len());
+}
+
 #[test]
 fn a_restart_changes_nothing_for_a_device() {
     let (mut s, p) = paired(Limits::default());
