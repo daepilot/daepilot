@@ -337,6 +337,13 @@ fn after_a_no_the_person_has_peace() {
     };
     ask("a").unwrap();
     assert_eq!(s.w.asked(), 3);
+    // removed: when it is agreed to again it may ask again
+    s.call(&app("a"), "remote.disable", json!({})).unwrap();
+    *s.w.person.yes.lock().unwrap() = Some(false);
+    assert_eq!(ask("a"), Err(ErrorKind::ConsentDenied));
+    s.r.removed("a");
+    *s.w.person.yes.lock().unwrap() = Some(true);
+    ask("a").unwrap();
 }
 
 /// `daepilot remote reset`

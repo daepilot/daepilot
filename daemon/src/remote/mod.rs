@@ -1035,6 +1035,7 @@ impl Module for Remote {
         let (conns, ours) = {
             let mut st = self.lock();
             st.invites.retain(|i| i.app != app);
+            st.refused.remove(app);
             st.saved.devices.retain(|d| d.app != app);
             let mut conns = st.orphans();
             let mut ours = false;
