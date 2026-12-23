@@ -10,6 +10,7 @@ export type { JsonSchema, RunOptions, StandardSchema, Task } from "./task.ts";
 export { VERSION } from "./version.ts";
 export type {
   AgentInfo,
+  AgentWay,
   Answer,
   Approval,
   ApprovalAsk,

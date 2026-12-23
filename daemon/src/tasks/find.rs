@@ -105,6 +105,12 @@ fn shim_target(shim: &str) -> Option<String> {
     (known && target != "node.exe").then(|| target.to_string())
 }
 
+/// Whether version `v` (`x.y.z`) came before `oldest`.
+pub fn older(v: &str, oldest: &str) -> bool {
+    let parts = |s: &str| -> Vec<u64> { s.split('.').map(|p| p.parse().unwrap_or(0)).collect() };
+    parts(v) < parts(oldest)
+}
+
 /// The first `x.y.z` in what `--version` says.
 pub fn version_in(s: &str) -> Option<String> {
     s.split(|c: char| !(c.is_ascii_digit() || c == '.'))
@@ -154,5 +160,8 @@ mod tests {
             "0.167.0"
         );
         assert_eq!(version_in("no version 1.2"), None);
+        assert!(
+            older("1.9.9", "1.10.0") && !older("1.10.0", "1.10.0") && !older("2.0.0", "1.10.0")
+        );
     }
 }

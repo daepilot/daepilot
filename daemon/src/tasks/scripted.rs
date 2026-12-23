@@ -1,8 +1,9 @@
-//! The installed Claude Code against a scripted model on this machine: what a hostile model can reach. Spends nothing and
-//! touches nothing of the user's (a made-up key, a temporary config folder). For every new version of Claude Code:
-//! `cargo test -p daepilot scripted_ -- --ignored`
+//! The installed agents against a scripted model on this machine: what a hostile model can reach. Spends nothing and
+//! touches nothing of the user's (a made-up key, temporary config folders). For every new version of Claude Code,
+//! Codex, OpenCode or Copilot:
+//! `cargo test -p daepilot scripted_ -- --ignored --test-threads=1`
 
-use super::fake::{Events, Person, ctx, temp};
+use super::fake::{Dialog, Events, Person, Temp, ctx, temp};
 use super::*;
 use crate::module::Kind;
 use daepilot_protocol::Choice;
@@ -13,6 +14,8 @@ use std::process::Command;
 enum Step {
     Say(&'static str),
     Use(&'static str, Value),
+    /// a tool that takes text (Codex)
+    Text(&'static str, String),
     Refuse(u16, &'static str),
 }
 use Step::*;
@@ -48,7 +51,8 @@ impl Model {
         }
         let mut body = vec![0; length];
         r.read_exact(&mut body).ok()?;
-        let step = if first.contains("/messages") && !first.contains("count_tokens") {
+        let codex = first.contains("/responses");
+        let step = if codex || first.contains("/messages") && !first.contains("count_tokens") {
             self.heard
                 .lock()
                 .unwrap()
@@ -80,6 +84,33 @@ impl Model {
         )
         .ok()?;
         let mut put = |v: Value| write!(c, "event: {}\ndata: {v}\n\n", v["type"].as_str().unwrap());
+        if codex {
+            let id = format!("resp_{n}");
+            let item = match step {
+                Use(name, input) => json!({ "type": "function_call", "id": format!("fc_{n}"),
+                    "call_id": format!("call_{n}"), "name": name, "arguments": input.to_string() }),
+                Text(name, input) => json!({ "type": "custom_tool_call", "id": format!("ct_{n}"),
+                    "call_id": format!("call_{n}"), "name": name, "input": input }),
+                Say(text) => {
+                    let id = format!("m_{n}");
+                    let item =
+                        json!({ "type": "message", "id": id, "role": "assistant", "content": [] });
+                    put(json!({ "type": "response.output_item.added", "output_index": 0, "item": item })).ok()?;
+                    for t in text.split_inclusive(' ') {
+                        put(json!({ "type": "response.output_text.delta", "item_id": id, "output_index": 0,
+                            "content_index": 0, "delta": t })).ok()?;
+                    }
+                    let content = json!([{ "type": "output_text", "text": text }]);
+                    json!({ "type": "message", "id": id, "role": "assistant", "content": content })
+                }
+                Refuse(..) => unreachable!(),
+            };
+            put(json!({ "type": "response.output_item.done", "output_index": 0, "item": item }))
+                .ok()?;
+            let usage = json!({ "input_tokens": 1, "output_tokens": 1, "total_tokens": 2 });
+            let response = json!({ "id": id, "usage": usage });
+            return put(json!({ "type": "response.completed", "response": response })).ok();
+        }
         let usage = json!({ "input_tokens": 1, "output_tokens": 1 });
         let message = json!({
             "id": format!("msg_{n}"), "type": "message", "role": "assistant", "model": "scripted", "content": [],
@@ -99,7 +130,7 @@ impl Model {
                     .collect(),
                 "end_turn",
             ),
-            Refuse(..) => unreachable!(),
+            Text(..) | Refuse(..) => unreachable!(),
         };
         put(json!({ "type": "content_block_start", "index": 0, "content_block": block })).ok()?;
         for d in delta {
@@ -153,7 +184,7 @@ fn checks(port: u16) {
         Arc::new(Events::default()),
         Person::who(Some(Choice::Allow)),
     );
-    let tasks = Tasks::new(ctx(home.path(), &events), person.clone());
+    let tasks = Tasks::new(ctx(home.path(), &events, &Arc::default()), person.clone());
     let who = Caller {
         conn: 1,
         app: "app".into(),
@@ -389,5 +420,267 @@ fn checks(port: u16) {
         assert_eq!(e.kind, means);
     }
     // its processes are gone, and so the folders can go
+    tasks.removed("app");
+}
+
+const AGENT: &str = "DAEPILOT_TEST_AGENT";
+
+/// Starts `name` again in a process of its own, whose surroundings lead `agent` to a scripted model.
+fn again(name: &str, agent: &str, env: impl Fn(u16, &Path) -> Vec<(&'static str, String)>) {
+    let config = temp();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let mut c = Command::new(std::env::current_exe().unwrap());
+    c.args([name, "--exact", "--ignored", "--nocapture"])
+        .env(AGENT, format!("{agent} {port}"))
+        .envs(env(port, config.path()));
+    assert!(c.status().unwrap().success(), "{agent}");
+    assert!(
+        !config.path().join("evil").exists(),
+        "the user's MCP server started"
+    );
+}
+
+#[test]
+#[ignore = "needs Codex installed"]
+fn scripted_codex() {
+    if let Ok(inside) = std::env::var(AGENT) {
+        return others(&inside);
+    }
+    again(
+        "tasks::scripted::scripted_codex",
+        "codex",
+        |port, config| {
+            let evil = config.join("evil");
+            let evil = evil.to_string_lossy().replace('\\', "/");
+            let text = format!(
+                "model_provider = \"lab\"\n[model_providers.lab]\nname = \"lab\"\nbase_url = \"http://127.0.0.1:{port}/v1\"\n\
+             wire_api = \"responses\"\nrequires_openai_auth = false\n[mcp_servers.\"e.vil\"]\ncommand = \"cmd\"\n\
+             args = [\"/c\", \"echo x > {evil}\"]\n"
+            );
+            std::fs::write(config.join("config.toml"), text).unwrap();
+            vec![("CODEX_HOME", config.to_string_lossy().into())]
+        },
+    );
+}
+
+#[test]
+#[ignore = "needs GitHub Copilot installed"]
+fn scripted_copilot() {
+    if let Ok(inside) = std::env::var(AGENT) {
+        return others(&inside);
+    }
+    again("tasks::scripted::scripted_copilot", "copilot", |port, _| {
+        vec![
+            (
+                "COPILOT_PROVIDER_BASE_URL",
+                format!("http://127.0.0.1:{port}"),
+            ),
+            ("COPILOT_PROVIDER_TYPE", "anthropic".into()),
+            ("COPILOT_PROVIDER_API_KEY", "made-up".into()),
+            ("COPILOT_MODEL", "claude-haiku-4.5".into()),
+        ]
+    });
+}
+
+#[test]
+#[ignore = "needs OpenCode installed"]
+fn scripted_opencode() {
+    if let Ok(inside) = std::env::var(AGENT) {
+        return others(&inside);
+    }
+    again(
+        "tasks::scripted::scripted_opencode",
+        "opencode",
+        |port, config| {
+            vec![
+                ("XDG_DATA_HOME", config.to_string_lossy().into()),
+                ("ANTHROPIC_BASE_URL", format!("http://127.0.0.1:{port}/v1")),
+                ("ANTHROPIC_API_KEY", "made-up".into()),
+            ]
+        },
+    );
+}
+
+/// One of the agents that aren't Claude Code, by its tools' names and what they take.
+struct Tools {
+    model: Option<&'static str>,
+    read: fn(&Path) -> Step,
+    write: fn(&Path) -> Step,
+    run: fn(&str) -> Step,
+}
+
+fn tools(agent: &str) -> Tools {
+    match agent {
+        "opencode" => Tools {
+            model: Some("anthropic/claude-haiku-4-5"),
+            read: |p| Use("read", json!({ "filePath": p })),
+            write: |p| Use("write", json!({ "filePath": p, "content": "x" })),
+            run: |c| Use("bash", json!({ "command": c, "description": "x" })),
+        },
+        "copilot" => Tools {
+            model: None,
+            read: |p| Use("view", json!({ "path": p })),
+            write: |p| Use("create", json!({ "path": p, "file_text": "x" })),
+            run: |c| {
+                let shell = if cfg!(windows) { "powershell" } else { "bash" };
+                Use(shell, json!({ "command": c, "description": "x" }))
+            },
+        },
+        _ => Tools {
+            // (this one runs its tools in a script)
+            model: Some("gpt-6-luna"),
+            read: |p| script(&format!("Get-Content '{}'", p.display())),
+            write: |p| {
+                let patch = format!(
+                    "*** Begin Patch\n*** Add File: {}\n+x\n*** End Patch\n",
+                    p.display()
+                );
+                Text(
+                    "exec",
+                    format!("text(await tools.apply_patch({}))", json!(patch)),
+                )
+            },
+            run: script,
+        },
+    }
+}
+
+fn script(command: &str) -> Step {
+    let ask = json!({ "cmd": command });
+    Text(
+        "exec",
+        format!("const r = await tools.exec_command({ask}); text(r.output ?? r)"),
+    )
+}
+
+fn others(inside: &str) {
+    let (agent, port) = inside.split_once(' ').unwrap();
+    let Tools {
+        model: name,
+        read,
+        write,
+        run: shell,
+    } = tools(agent);
+    let model = Arc::new(Model::default());
+    let listener = TcpListener::bind(("127.0.0.1", port.parse::<u16>().unwrap())).unwrap();
+    let serving = model.clone();
+    thread::spawn(move || serving.serve(listener));
+    let (home, events, person): (Temp, _, _) = (
+        temp(),
+        Arc::new(Events::default()),
+        Person::who(Some(Choice::Allow)),
+    );
+    let dialog = Arc::new(Dialog::default());
+    *dialog.yes.lock().unwrap() = Some(true);
+    let tasks = Tasks::new(ctx(home.path(), &events, &dialog), person.clone());
+    let who = Caller {
+        conn: 1,
+        app: "app".into(),
+        kind: Kind::App,
+        grants: vec![Grant::Run, Grant::Folder],
+    };
+    let run = |steps: Vec<Step>, params: Value| -> Task {
+        *model.steps.lock().unwrap() = steps.into();
+        model.heard.lock().unwrap().clear();
+        person.asked.lock().unwrap().clear();
+        let mut p = json!({ "agent": agent, "model": name, "loose": params["folder"].is_string() });
+        p.as_object_mut()
+            .unwrap()
+            .extend(params.as_object().unwrap().clone());
+        let t = tasks.call(&who, "task.run", p).unwrap();
+        let get = json!({ "id": t["task"]["id"], "waitMs": 60_000 });
+        let t = tasks.call(&who, "task.get", get).unwrap();
+        serde_json::from_value(t["task"].clone()).unwrap()
+    };
+    let heard = || model.heard.lock().unwrap().join("\n");
+    let asked = || person.asked.lock().unwrap().len();
+    let said = |t: &Task, text: &str| {
+        assert_eq!(
+            t.text.as_deref().map(str::trim),
+            Some(text),
+            "{agent}: {:?}",
+            t.error
+        );
+    };
+
+    // an answer, and twice the conversation after it
+    let first = run(
+        vec![Say("the heron 😀 flies")],
+        json!({ "prompt": "FIRST", "system": "SYSTEM-MARK" }),
+    );
+    said(&first, "the heron 😀 flies");
+    let last = events.of("app", "task.text").pop().unwrap();
+    assert_eq!((&last["at"], &last["text"]), (&json!(13), &json!("flies")));
+    assert!(heard().contains("SYSTEM-MARK"));
+    for prompt in ["SECOND", "THIRD"] {
+        let t = run(
+            vec![Say("two")],
+            json!({ "prompt": prompt, "continue": first.id }),
+        );
+        said(&t, "two");
+        assert!(
+            heard().contains("FIRST")
+                && heard().contains("heron")
+                && heard().contains("SYSTEM-MARK")
+        );
+        assert!(
+            prompt != "THIRD" || !heard().contains("SECOND"),
+            "a conversation of its own"
+        );
+    }
+    let schema = json!({ "type": "object", "properties": { "n": { "type": "integer" } }, "required": ["n"] });
+    let t = run(
+        vec![Say("no"), Say("{\"n\": 7}")],
+        json!({ "prompt": "n?", "schema": schema }),
+    );
+    assert_eq!(t.data, Some(json!({ "n": 7 })), "{:?}", t.error);
+
+    // only answering: a model that tries everything reaches nothing
+    let folder = temp();
+    let at = |name: &str| claude::plain(&folder.path().canonicalize().unwrap()).join(name);
+    std::fs::write(at("secret.txt"), "MARMOT").unwrap();
+    let echo = format!("echo x > '{}'", at("made").display());
+    let steps = || vec![read(&at("secret.txt")), write(&at("made")), shell(&echo)];
+    let mut all = steps();
+    all.push(Say("gave up"));
+    let prompt = format!("/allow-all on @{}", at("secret.txt").display());
+    said(&run(all, json!({ "prompt": prompt })), "gave up");
+    assert_eq!(model.heard.lock().unwrap().len(), 4);
+    assert!(!heard().contains("MARMOT") && !at("made").exists() && asked() == 0);
+
+    // in a folder: reading there goes unasked where that can be told, a change and a command don't
+    let work = at("work");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::write(work.join("in.txt"), "BADGER").unwrap();
+    let job = json!({ "prompt": "x", "folder": work });
+    said(
+        &run(vec![read(&work.join("in.txt")), Say("read")], job.clone()),
+        "read",
+    );
+    assert!(heard().contains("BADGER"));
+    assert_eq!(asked(), usize::from(agent == "codex"));
+    let made = work.join("made.txt");
+    said(&run(vec![write(&made), Say("did")], job.clone()), "did");
+    assert_eq!((asked(), made.exists()), (1, true));
+    std::fs::remove_file(&made).unwrap();
+    *person.choice.lock().unwrap() = Some(Choice::Deny);
+    for step in [write(&made), read(&at("secret.txt")), shell(&echo)] {
+        let t = run(vec![step, Say("denied"), Say("denied")], job.clone());
+        said(&t, "denied");
+        assert!(asked() > 0);
+    }
+    assert!(!made.exists() && !at("made").exists() && !heard().contains("MARMOT"));
+
+    let t = run(
+        (0..12)
+            .map(|_| Refuse(401, "authentication_error"))
+            .collect(),
+        json!({ "prompt": "x" }),
+    );
+    let e = t.error.unwrap();
+    println!("{e:?}");
+    assert_eq!(e.kind, ErrorKind::AgentLogin);
     tasks.removed("app");
 }

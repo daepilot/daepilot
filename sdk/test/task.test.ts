@@ -26,6 +26,14 @@ test("text without a schema", async () => {
   assert.equal(await task.result(), "hello");
 });
 
+test("an agent that does it only loosely", async () => {
+  const [agent] = await daepilot.agents();
+  assert.deepEqual([agent!.answers.hold, agent!.folder.hold], ["strict", "loose"]);
+  await daepilot.run("hi", { agent: agent!.id, folder: "/x", loose: true });
+  const { params } = daemon.seen.find((s) => s.method === "task.run")!;
+  assert.equal(params.loose, true);
+});
+
 test("data with a JSON Schema", async () => {
   const schema = { type: "object", properties: { n: { type: "number" } } };
   const task = await daepilot.run<{ n: number }>("count", { schema });

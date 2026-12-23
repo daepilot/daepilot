@@ -179,7 +179,7 @@ pub struct TaskRun {
     pub schema: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system: Option<String>,
-    /// "claude", "codex" or "pi"; absent = the first one that is installed
+    /// an id of `agent.list`; absent = the first installed one that does this task strictly
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -190,6 +190,9 @@ pub struct TaskRun {
     /// an earlier task of this app whose conversation goes on
     #[serde(default, rename = "continue", skip_serializing_if = "Option::is_none")]
     pub continues: Option<String>,
+    /// an agent that does this task only loosely will do; the user agrees to that once
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub loose: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -216,6 +219,29 @@ pub struct AgentInfo {
     pub version: Option<String>,
     /// null = can't tell without running it
     pub logged_in: Option<bool>,
+    /// tasks without a folder
+    pub answers: Way,
+    /// tasks in a folder
+    pub folder: Way,
+}
+
+/// How far an agent can be held to what a task promises (docs/protocol.md, "Tasks").
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Hold {
+    Strict,
+    /// not to all of it: runs only with `loose`
+    Loose,
+    /// it can't do such a task
+    No,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Way {
+    pub hold: Hold,
+    /// what it can't be held to, in a sentence for people; null when `strict`
+    pub why: Option<String>,
 }
 
 /// What wants a yes: a tool the agent is about to use.
