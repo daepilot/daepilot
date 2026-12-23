@@ -37,6 +37,12 @@ A client reads `daemon.json` and connects. When there is none, or nothing answer
 
 After a crash `daemon.json` stays, and any program, another user's too, may listen on that port since. So a client that found the daemon this way reads `daemon.token`, asks for `daemon.prove`, and compares the proof in constant time before it sends anything else or believes anything it is sent. A wrong proof, or none within a few seconds, is the same as no daemon. An extension has its address and token from the daemon itself, and a device can't read the file: they start with `hello`.
 
+### Installing
+
+`daepilot install` puts the program that is run into `<home>/bin`, unless a newer one is there (versions compared as semver), and prints the path. When an older daemon runs, it is told to stop once nothing runs, and the new one starts in its place. An app brings the program with it: the TypeScript SDK in `@daepilot/bin-<platform>-<arch>`, the Rust client by a path the app gives. Before starting the daemon, or when the one that runs is older than what it brought, a client runs `install` of its own copy. `DAEPILOT_BIN` turns this off.
+
+`daepilot autostart on|off|status`: start with the computer, for this user, without administrator rights.
+
 ## Before `hello`
 
 Only these are answered on a new connection. The rest get `unauthorized`. A connection that says nothing useful for 30 s is closed (one waiting for consent is not).
@@ -194,17 +200,40 @@ Off until an app turns it on.
 
 | Method | Params | Result |
 |---|---|---|
-| `remote.enable` | `{port?}` | `{remote}` |
+| `remote.enable` | `{port?, lan?, relay?, relayToken?}` | `{remote}` |
 | `remote.disable` | `{}` | `{remote}` |
 | `remote.status` | `{}` | `{remote}` |
-| `remote.invite` | `{grants}` | `{code, expiresAt, urls}` |
+| `remote.invite` | `{grants}` | `{code, expiresAt, urls, key, link}` |
 | `device.list` | `{}` | `{devices: [{id, name, grants, pairedAt, seenAt, connected}]}` |
 | `device.remove` | `{id}` | `{}` |
 
-- `remote`: `{enabled, urls}`.
-- The daemon speaks plain WebSocket, so it listens only where the network already encrypts: the computer's Tailscale addresses (100.64.0.0/10, fd7a:115c:a1e0::/48). No such address: `unsupported`. Over SSH, forward the local port instead; that needs nothing here.
-- Turning it on asks the person at the computer once; asking again meanwhile is `exists`. It stays on, on the same port, when the daemon starts again. Without `port` the daemon picks one. On already with another port: `exists`.
+- `remote`: `{enabled, urls, key, lan, relay}`. `key`: the daemon's public key, base64url. `relay`: `{url, connected}` or null.
+- Three ways in, any of them together: the computer's Tailscale addresses (100.64.0.0/10, fd7a:115c:a1e0::/48), always; with `lan`, its private addresses; with `relay`, a relay server. With none of them there: `unsupported`. Over SSH, forward the local port instead; that needs nothing here.
+- `urls`, best first: `ws://<tailscale>:<port>/v1`, `ws://<private>:<port>/v1/sealed`, `wss://<relay>/v1/to/<host>`. Only Tailscale's addresses, which encrypt by themselves, take the plain `/v1`. Everywhere else a connection is sealed.
+- Turning it on asks the person at the computer once, naming the ways in; asking again meanwhile is `exists`. It stays on, on the same port, when the daemon starts again, and the daemon then starts with the computer. Without `port` the daemon picks one. On already with other options: it asks again, and the new ones take the place of the old.
 - It is on or off for all apps. Turning it off closes every device's connection; they stay paired.
 - A code has 10 characters, works once and for 5 minutes. After 5 wrong tries, whoever made them, it is gone. An app has one at a time. Without an address to connect to, `invite` is `unsupported`.
+- `link` holds all a device needs, for a QR code: `daepilot://pair#` and the base64url of `{"v":1,"code","key","urls"}`.
 - A device acts for the app that invited it, with a part of that app's grants. It never gets `extension` or `remote`. Removing it closes its connections.
 - Over the network only `hello` with a device token and `device.pair` are answered before `hello`.
+
+### Sealed connections
+
+`/v1/sealed`, and everything through a relay. Noise, `Noise_NK_25519_ChaChaPoly_SHA256`, prologue `daepilot-sealed-v1`. The client starts it and knows the daemon's `key` from the invite, so nobody in between can read, change or answer for the daemon.
+
+- Binary WebSocket messages only. The first from each side is its handshake message, with an empty payload. Each later one is one Noise transport message, at most 65535 bytes.
+- Its plaintext starts with one byte: 0 = a part, more follows; 1 = the last part; 2 = nothing, only a sign of life. The parts together are one JSON-RPC message in UTF-8, with the same limits as a text frame.
+- Both sides send a sign of life after 30 s without sending anything else. Who hears nothing for 90 s hangs up.
+- Whatever doesn't fit (a text frame, a message that doesn't open, another first byte) ends the connection.
+- An `Origin` header is fine here: a web page has nothing without the key, and a code or a token.
+
+### Relay
+
+`daepilot-relay`, a small server anyone can run. It joins two connections that both come to it, and sees sealed bytes, addresses and times, never content. It keeps nothing.
+
+- `host`: the base64url of the SHA-256 of the daemon's public key.
+- `GET /v1/host`: the daemon's line to the relay. The daemon sends the text `{"v":1,"key","token"?}`. The relay starts a Noise handshake with that key, the same pattern, prologue `daepilot-relay-v1`; the daemon's answer shows that it holds the key. Then text frames from the relay: `{"ready":true}`, and `{"open":"<id>"}` for each device. A later line for the same key takes the place of the earlier one.
+- `GET /v1/accept/<id>`: the daemon's end of one device's connection. `id` works once, for 10 s.
+- `GET /v1/to/<host>`: a device. Binary messages go through unchanged, both ways. No such daemon there: closed with 4404. The daemon didn't take it: 4408. Too many: 4429.
+- `token`: a relay may be set up to take only daemons that know its token. Others are closed with 4401.
+- A closed end closes the other. The daemon dials again after 1, 2, 4… up to 60 s.

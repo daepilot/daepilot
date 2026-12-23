@@ -1,5 +1,6 @@
 //! The daepilot daemon.
 pub mod approvals;
+pub mod autostart;
 pub mod cli;
 pub mod consent;
 pub mod extensions;
