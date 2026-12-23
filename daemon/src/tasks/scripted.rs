@@ -755,14 +755,14 @@ fn others(inside: &str) {
         assert!(!work.join("typed.txt").exists());
     }
 
-    let t = run(
-        (0..12)
-            .map(|_| Refuse(401, "authentication_error"))
-            .collect(),
-        json!({ "prompt": "x" }),
-    );
-    let e = t.error.unwrap();
-    println!("{e:?}");
-    assert_eq!(e.kind, ErrorKind::AgentLogin);
+    for (code, kind, means) in [
+        (401, "authentication_error", ErrorKind::AgentLogin),
+        (429, "rate_limit_error", ErrorKind::AgentLimit),
+    ] {
+        let steps = (0..12).map(|_| Refuse(code, kind)).collect();
+        let e = run(steps, json!({ "prompt": "x" })).error.unwrap();
+        println!("{agent} {code}: {e:?}");
+        assert_eq!(e.kind, means);
+    }
     tasks.removed("app");
 }

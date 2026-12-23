@@ -166,7 +166,9 @@ pub struct Child {
     pub tree: Arc<Tree>,
     pub input: Arc<Input>,
     lines: Receiver<Value>,
-    stderr: Receiver<String>,
+    /// the end of what it wrote to stderr
+    tail: Arc<Mutex<Vec<u8>>>,
+    stderr: Receiver<()>,
     process: std::process::Child,
 }
 
@@ -208,19 +210,24 @@ impl Child {
             }
         });
         let (tx, stderr) = mpsc::channel();
+        let tail: Arc<Mutex<Vec<u8>>> = Arc::default();
+        let kept = tail.clone();
         thread::spawn(move || {
             let mut err = err;
-            let (mut tail, mut buf) = (vec![], [0; 4096]);
+            let mut buf = [0; 4096];
             while let Ok(n @ 1..) = err.read(&mut buf) {
+                let mut tail = kept.lock().unwrap();
                 tail.extend_from_slice(&buf[..n]);
-                tail.drain(..tail.len().saturating_sub(STDERR_MAX));
+                let over = tail.len().saturating_sub(STDERR_MAX);
+                tail.drain(..over);
             }
-            let _ = tx.send(String::from_utf8_lossy(&tail).trim().to_string());
+            let _ = tx.send(());
         });
         Ok(Child {
             tree,
             input,
             lines,
+            tail,
             stderr,
             process,
         })
@@ -232,6 +239,12 @@ impl Child {
             Err(RecvTimeoutError::Timeout) => Next::Quiet,
             Err(RecvTimeoutError::Disconnected) => Next::End,
         }
+    }
+
+    /// The end of what it has written to stderr so far.
+    pub fn tail(&self) -> String {
+        let tail = self.tail.lock().unwrap();
+        String::from_utf8_lossy(&tail).trim().to_string()
     }
 
     /// Ends its input, gives it `max` to leave by itself (it may be saving the conversation), then ends the tree.
@@ -248,12 +261,11 @@ impl Child {
     /// Why it ended without an answer: the end of its stderr, else its exit code.
     pub fn complaint(&mut self) -> String {
         let code = self.leave(Duration::from_secs(3)).and_then(|s| s.code());
-        match self.stderr.recv_timeout(Duration::from_secs(2)) {
-            Ok(s) if !s.is_empty() => s,
-            _ => match code {
-                Some(c) => format!("the agent ended without an answer (exit code {c})"),
-                None => "the agent was ended".into(),
-            },
+        let _ = self.stderr.recv_timeout(Duration::from_secs(2));
+        match (self.tail(), code) {
+            (s, _) if !s.is_empty() => s,
+            (_, Some(c)) => format!("the agent ended without an answer (exit code {c})"),
+            (_, None) => "the agent was ended".into(),
         }
     }
 }

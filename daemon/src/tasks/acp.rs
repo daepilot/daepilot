@@ -24,12 +24,14 @@ use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How long it may take to start, and to make or load a conversation.
 const SETUP: Duration = Duration::from_secs(120);
 /// What some leave in the folder that is a task's own, and make again: megabytes each time.
 const WASTE: [&str; 2] = ["tmp", "antigravity-cli/builtin"];
+/// How long it may try again by itself after its provider said that the limit is reached.
+const STUCK: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
 /// How often it is told to go on after it stopped at something that wasn't allowed.
 const NUDGES: usize = 5;
 
@@ -327,7 +329,7 @@ fn opencode(job: &Job) -> io::Result<Setup> {
         told: true,
         // (it starts `rg`, and Windows looks for that where the process is, before it looks anywhere else)
         apart: true,
-        ..plain("acp --pure")
+        ..plain("acp --pure --print-logs --log-level ERROR")
     })
 }
 
@@ -471,6 +473,8 @@ impl Agent for Acp {
                 text: String::new(),
                 message: Value::Null,
                 anew: true,
+                stuck: None,
+                refusal: String::new(),
                 noes: 0,
                 trouble: None,
             },
@@ -748,6 +752,10 @@ struct Heard<'a> {
     message: Value,
     /// the next text begins the answer anew
     anew: bool,
+    /// since when it only tries again, and why
+    stuck: Option<(Instant, Failure)>,
+    /// the last refusal in its log that was looked at
+    refusal: String,
     /// how many questions had got a no when it last wrote something
     noes: usize,
     /// an error it sent as a notice
@@ -820,7 +828,32 @@ impl Heard<'_> {
     }
 }
 
+/// The last time OpenCode's log says that its provider refused: the line, and why.
+fn refusal(log: &str) -> Option<(&str, Failure)> {
+    let mut lines = log.lines().rev();
+    let line = lines.find(|l| l.contains("message=\"stream error\""))?;
+    let why = line.split_once("error.error=")?.1;
+    Some((line, failure(why.trim_matches('"'))))
+}
+
 impl Peer for Heard<'_> {
+    /// With a used-up limit OpenCode tries again for as long as it takes, and only its log tells.
+    fn quiet(&mut self, rpc: &Rpc) -> Result<(), Failure> {
+        let log = rpc.child.tail();
+        let Some((line, why)) = refusal(&log).filter(|(_, f)| f.kind == ErrorKind::AgentLimit)
+        else {
+            return Ok(());
+        };
+        if line != self.refusal {
+            self.refusal = line.into();
+            self.stuck.get_or_insert((Instant::now(), why));
+        }
+        match &self.stuck {
+            Some((since, why)) if since.elapsed() > STUCK => Err(why.clone()),
+            _ => Ok(()),
+        }
+    }
+
     fn told(&mut self, rpc: &Rpc, method: &str, params: &Value) -> Result<(), Failure> {
         if method == "$/cancel_request" {
             rpc.withdraw(&params["requestId"]);
@@ -829,6 +862,10 @@ impl Peer for Heard<'_> {
             return Ok(());
         }
         let u = &params["update"];
+        let kind = u["sessionUpdate"].as_str().unwrap_or("");
+        if kind.starts_with("agent_") || kind.starts_with("tool_") {
+            self.stuck = None;
+        }
         match u["sessionUpdate"].as_str().unwrap_or("") {
             "config_option_update" => restrained(self.agent, &u["configOptions"]),
             "current_mode_update" => {

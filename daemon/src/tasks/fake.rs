@@ -802,6 +802,11 @@ fn speak_acp(args: &[String], version: &str, out: bool) {
                         answer(json!({ "stopReason": why }));
                         continue;
                     }
+                    // it goes on trying, and only its log tells
+                    Some(("log", line)) => {
+                        eprintln!("{line}");
+                        sleep();
+                    }
                     Some(("notice", words)) => {
                         notice(words);
                         end();

@@ -707,6 +707,11 @@ fn failures_have_their_kind() {
             ErrorKind::AgentLogin,
         ),
         ("opencode", "fail rate_limit_error", ErrorKind::AgentLimit),
+        (
+            "opencode",
+            "log level=ERROR message=\"stream error\" error.error=\"AI_APICallError: Too Many Requests\"",
+            ErrorKind::AgentLimit,
+        ),
         ("opencode", "stop refusal", ErrorKind::AgentFailed),
         ("opencode", "rogue", ErrorKind::AgentFailed),
         ("opencode", "say", ErrorKind::AgentFailed),
