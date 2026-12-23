@@ -439,6 +439,7 @@ fn what_codex_is_told() {
     let off = ["one", "a:b"].map(|n| json!({ "name": n, "enabled": false }));
     assert_eq!(p["config"]["skills"]["config"], json!(off));
     assert_eq!(message(&a, "turn/start")["environments"], json!([]));
+    assert_eq!(p["ephemeral"], true);
 
     let folder = temp();
     let a = told(
@@ -1061,11 +1062,17 @@ fn conversations_of_the_others_go_on() {
             .id;
         assert!(kept(&first).is_dir() && !kept(&failed).exists());
     }
+    // Codex saves nothing itself: it is told what was said, without its own words around that
     let first = d.run(json!({ "prompt": "say one", "agent": "codex" })).id;
-    assert_eq!(
-        d.said(json!({ "prompt": "history", "continue": first })),
-        "th1+"
-    );
+    for _ in 0..2 {
+        let said = d.said(json!({ "prompt": "history", "continue": first }));
+        let said: Vec<Value> = serde_json::from_str(&said).unwrap();
+        let said: Vec<&str> = said
+            .iter()
+            .map(|i| i["content"][0]["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(said, ["say one", "one"]);
+    }
     // it goes with its task, and what belongs to none goes at the next start
     let some = d.run(json!({ "prompt": "say one", "agent": "copilot" })).id;
     let nobody = kept("t00000000000000aa");

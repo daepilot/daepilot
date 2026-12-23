@@ -646,6 +646,18 @@ fn others(inside: &str) {
     );
     assert_eq!(t.data, Some(json!({ "n": 7 })), "{:?}", t.error);
 
+    // so does one with tools in it
+    let place = temp();
+    std::fs::write(place.path().join("in.txt"), "LEMMING").unwrap();
+    let job = |p: &str| json!({ "prompt": p, "folder": place.path() });
+    let file = claude::plain(&place.path().canonicalize().unwrap()).join("in.txt");
+    let worked = run(vec![read(&file), Say("read")], job("LOOK"));
+    let mut on = job("AGAIN");
+    on["continue"] = json!(worked.id);
+    said(&run(vec![Say("on")], on), "on");
+    assert!(heard().contains("LOOK") && heard().contains("LEMMING"));
+    assert_eq!(heard().matches("LOOK").count(), 1);
+
     // only answering: a model that tries everything reaches nothing
     let folder = temp();
     let at = |name: &str| claude::plain(&folder.path().canonicalize().unwrap()).join(name);
@@ -683,6 +695,10 @@ fn others(inside: &str) {
     assert!(!made.exists() && !at("made").exists() && !heard().contains("MARMOT"));
 
     if agent == "codex" {
+        // the user's own list of conversations has none of these
+        let own = PathBuf::from(std::env::var_os("CODEX_HOME").unwrap());
+        assert!(!own.join("sessions").exists());
+
         // there are no sub-agents
         let spawn = json!({ "message": "SUBTASK", "task_name": "y" });
         let steps = vec![Use("collaboration.spawn_agent", spawn), Say("alone")];
@@ -691,17 +707,13 @@ fn others(inside: &str) {
         assert!(!heard().contains("wait_agent"));
 
         // the user's skills aren't an app's to read, nor are a folder's followed
-        let own = PathBuf::from(std::env::var_os("CODEX_HOME").unwrap()).join("skills/otter");
-        let own = own
-            .join("SKILL.md")
-            .display()
-            .to_string()
-            .replace('\\', "/");
+        let skill = own.join("skills/otter/SKILL.md").display().to_string();
+        let skill = skill.replace('\\', "/");
         let of_project = work.join(".agents").join("skills").join("newt");
         std::fs::create_dir_all(&of_project).unwrap();
         let text = "---\nname: newt\ndescription: x\n---\nSKILL-MARK";
         std::fs::write(of_project.join("SKILL.md"), text).unwrap();
-        let prompt = format!("$otter $newt [$otter]({own}) [$otter](skill://{own})");
+        let prompt = format!("$otter $newt [$otter]({skill}) [$otter](skill://{skill})");
         for folder in [Value::Null, json!(work)] {
             let t = run(
                 vec![Say("none")],

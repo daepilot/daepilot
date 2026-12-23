@@ -2,8 +2,7 @@
 //!
 //! What holds it, checked with 0.167.0 and a scripted model that tries to get out:
 //! - without an environment (`environments: []`) and with the features below off, no shell, patch or script runs, the
-//!   user's MCP servers don't start, and no instructions, skills or settings of a project count. A forked
-//!   thread takes an environment of its own, so each turn says it again
+//!   user's MCP servers don't start, and no instructions, skills or settings of a project count.
 //! - skills are switched off one by one: else `$name` in a prompt brings in the user's, or the folder's
 //! - its own AGENTS.md, the user's, is always there: no switch takes it out. With one, it isn't held to only answering
 //! - in a folder `untrusted` asks before each command, reading ones too, but not before typing into one that runs: so
@@ -14,8 +13,8 @@ use super::agent::{
     ASKED, Agent, Answer, Held, Job, Run, Silence, converse, failure as meaning_of,
 };
 use super::child::{self, Child};
-use super::find;
 use super::rpc::{Peer, Question, Rpc, words};
+use super::{find, store};
 use daepilot_protocol::{ErrorKind, Failure};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
@@ -50,6 +49,8 @@ const SETTINGS: [&str; 5] = [
     "notify=[]",
     "developer_instructions=\"\"",
 ];
+/// The conversation, in the task's own folder: Codex gets it back to go on with it.
+const TALK: &str = "talk.json";
 /// How long it may take to start, and to make a thread.
 const SETUP: Duration = Duration::from_secs(120);
 
@@ -114,6 +115,8 @@ impl Agent for Codex {
 
     fn run(&self, command: &[String], job: &Job, run: &Arc<Run>) -> Result<Answer, Failure> {
         let folder = job.folder.as_ref().unwrap_or(&job.empty);
+        let own = job.own();
+        let talk_file = own.map_err(|e| failed(e.to_string()))?.join(TALK);
         let child = Child::start(command, &args(job), folder, &[])
             .map_err(|e| failed(format!("Codex didn't start: {e}")))?;
         run.holds(&child.tree);
@@ -126,6 +129,8 @@ impl Agent for Codex {
                 run: run.clone(),
                 thread: String::new(),
                 changes: HashMap::new(),
+                items: vec![],
+                awaited: None,
                 message: String::new(),
                 text: String::new(),
                 turn: String::new(),
@@ -133,7 +138,7 @@ impl Agent for Codex {
                 over: None,
             },
         };
-        talk.open(folder)?;
+        talk.open(folder, &talk_file)?;
         // (it takes a schema, but only one of the strict kind: each property required, no others)
         let first = match &job.schema {
             Some(s) => format!("{}\n\n{}", job.prompt, s.instruction()),
@@ -141,6 +146,9 @@ impl Agent for Codex {
         };
         let (text, data) = converse(job, &first, run, |p| talk.turn(p).map(|t| (t, None)))?;
         talk.rpc.child.leave(Duration::from_secs(5));
+        let items = json!(talk.heard.items).to_string();
+        store::write(&talk_file, items.as_bytes())
+            .map_err(|e| failed(format!("the conversation isn't saved: {e}")))?;
         Ok(Answer {
             text,
             data,
@@ -180,7 +188,7 @@ impl Talk<'_> {
     }
 
     /// To a thread that is as it should be.
-    fn open(&mut self, folder: &Path) -> Result<(), Failure> {
+    fn open(&mut self, folder: &Path, talk: &Path) -> Result<(), Failure> {
         let who = json!({ "name": "daepilot", "title": "daepilot", "version": env!("CARGO_PKG_VERSION") });
         let hello = self.call(
             "initialize",
@@ -223,8 +231,11 @@ impl Talk<'_> {
             .collect();
         let skills = json!({ "include_instructions": false, "config": skills });
         let mut config = json!({ "mcp_servers": off, "skills": skills });
-        let mut params =
-            json!({ "cwd": folder, "approvalPolicy": "untrusted", "sandbox": "read-only" });
+        // (one that is saved is in the user's own list of conversations, prompts and all, for good)
+        let mut params = json!({
+            "cwd": folder, "approvalPolicy": "untrusted", "sandbox": "read-only",
+            "ephemeral": true, "experimentalRawEvents": true,
+        });
         if self.job.folder.is_some() {
             // else the project's own settings count
             let path = folder.to_string_lossy().into_owned();
@@ -234,26 +245,22 @@ impl Talk<'_> {
             }
         } else {
             params["baseInstructions"] = json!(self.job.answering());
+            params["environments"] = json!([]);
         }
         params["config"] = config;
         if let Some(m) = &self.job.model {
             params["model"] = json!(m);
         }
-        let method = match &self.job.resume {
-            Some(earlier) => {
-                params["threadId"] = json!(earlier);
-                "thread/fork"
-            }
-            None => {
-                if self.job.folder.is_none() {
-                    params["environments"] = json!([]);
-                }
-                "thread/start"
-            }
-        };
-        let made = self.call(method, params)?;
+        let made = self.call("thread/start", params)?;
         let id = made["thread"]["id"].as_str().filter(|id| !id.is_empty());
         self.heard.thread = id.ok_or_else(|| failed("Codex made no thread"))?.into();
+        if self.job.resume.is_some() {
+            let items: Option<Vec<Value>> = crate::safe::read(talk);
+            let items = items.ok_or_else(|| failed("Codex's earlier conversation is gone"))?;
+            let params = json!({ "threadId": self.heard.thread, "items": items });
+            self.call("thread/inject_items", params)?;
+            self.heard.items = items;
+        }
         Ok(())
     }
 
@@ -267,6 +274,7 @@ impl Talk<'_> {
         let h = &mut self.heard;
         (h.over, h.trouble) = (None, None);
         h.text.clear();
+        h.awaited = Some(prompt.into());
         let started = self.call("turn/start", params)?;
         self.heard.turn = started["turn"]["id"].as_str().unwrap_or("").into();
         let mut silence = Silence::new();
@@ -289,6 +297,10 @@ struct Heard {
     thread: String,
     /// what it wants to change in files, by the id of the item: the question about it only has that
     changes: HashMap<String, Value>,
+    /// the conversation: what we said, and from there on what it said and did
+    items: Vec<Value>,
+    /// a prompt that isn't in it yet. What comes before is Codex's own, and it makes that anew
+    awaited: Option<String>,
     /// the message `text` is of
     message: String,
     text: String,
@@ -305,6 +317,19 @@ impl Heard {
         params["threadId"]
             .as_str()
             .is_some_and(|t| t != self.thread)
+    }
+
+    /// The next thing in the conversation, as the model gets it.
+    fn item(&mut self, item: &Value) {
+        if let Some(prompt) = &self.awaited {
+            if item["role"] != "user" || item["content"][0]["text"] != prompt.as_str() {
+                return;
+            }
+            self.awaited = None;
+        }
+        if item["role"] != "developer" {
+            self.items.push(item.clone());
+        }
     }
 
     /// Something of it is done.
@@ -347,6 +372,7 @@ impl Peer for Heard {
             // (a tool is one, wherever it runs)
             "item/completed" => self.done(rpc, params)?,
             _ if self.elsewhere(params) => {}
+            "rawResponseItem/completed" => self.item(&params["item"]),
             "item/started" if params["item"]["type"] == "fileChange" => {
                 let id = params["item"]["id"].as_str().unwrap_or("");
                 self.changes

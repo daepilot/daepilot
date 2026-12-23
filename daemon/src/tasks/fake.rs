@@ -557,7 +557,7 @@ fn pi(args: &[String]) {
 fn codex(args: &[String], version: &str, out: bool) {
     // everything it was told, for `args`
     let mut told = args.to_vec();
-    let (mut turn, mut script) = (0, String::new());
+    let (mut turn, mut script, mut before) = (0, String::new(), String::new());
     loop {
         let m = take();
         let (id, p) = (&m["id"], &m["params"]);
@@ -583,25 +583,35 @@ fn codex(args: &[String], version: &str, out: bool) {
                 answer(json!({ "data": [{ "cwd": "x", "skills": skills }] }));
             }
             "thread/start" => answer(json!({ "thread": { "id": "th1" } })),
-            "thread/fork" => {
-                let id = format!("{}+", p["threadId"].as_str().unwrap());
-                answer(json!({ "thread": { "id": id } }));
+            "thread/inject_items" => {
+                before = p["items"].to_string();
+                answer(json!({}));
             }
             "turn/start" => {
                 let prompt = p["input"][0]["text"].as_str().unwrap();
                 if turn == 0 {
                     script = prompt.lines().next().unwrap().into();
                     if script == "history" {
-                        script = format!("say {}", p["threadId"].as_str().unwrap());
+                        script = format!("say {before}");
                     }
                 }
                 answer(json!({ "turn": { "id": format!("n{turn}") } }));
+                // what the model gets: Codex's own words, then the prompt
+                for (role, text) in [("developer", "x"), ("user", "<context>"), ("user", prompt)] {
+                    raw(role, text);
+                }
                 codex_turn(&act(&script, turn, &told), &format!("n{turn}"));
                 turn += 1;
             }
             _ => {}
         }
     }
+}
+
+/// A piece of the conversation as the model gets it.
+fn raw(role: &str, text: &str) {
+    let item = json!({ "type": "message", "role": role, "content": [{ "text": text }] });
+    put(json!({ "method": "rawResponseItem/completed", "params": { "item": item } }));
 }
 
 fn codex_turn(act: &Act, turn: &str) {
@@ -618,6 +628,7 @@ fn codex_turn(act: &Act, turn: &str) {
             sleep();
         }
         done(json!({ "type": "agentMessage", "id": id, "text": text }));
+        raw("assistant", text);
     };
     let over = |status: &str, error: Value| {
         let turn = json!({ "id": turn, "status": status, "error": error });
