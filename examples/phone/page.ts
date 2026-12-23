@@ -139,8 +139,14 @@ function addApproval(from: Device, { id, tool, input, canAlways }: Approval): vo
   button("Allow", "allow");
   if (canAlways) button("Always", "always");
   button("Deny", "deny");
-  const shown = typeof input === "string" ? input : JSON.stringify(input, null, 2);
-  row.append(make("div", "", tool), make("pre", "", shown), buttons);
+  row.append(make("div", "", tool));
+  // Field by field, with real line breaks: what is agreed to has to be readable.
+  const fields: [string, unknown][] = typeof input === "object" && input ? Object.entries(input) : [["", input]];
+  for (const [name, value] of fields) {
+    const shown = typeof value === "string" ? value : JSON.stringify(value, null, 2);
+    row.append(make("div", "quiet", name), make("pre", "", shown));
+  }
+  row.append(buttons);
   $("approval-list").append(row);
   $("approvals").hidden = false;
 }
@@ -163,6 +169,8 @@ runForm.onsubmit = async (event) => {
   const answer = $("answer");
   const folder = $<HTMLInputElement>("folder").value.trim();
   run.disabled = true;
+  for (const row of [...$("approval-list").children]) if (!row.querySelector("button")) row.remove();
+  $("approvals").hidden = !$("approval-list").children.length;
   answer.textContent = $("run-error").textContent = "";
   try {
     const task = await from.run($<HTMLTextAreaElement>("prompt").value, folder ? { folder } : {});
@@ -172,7 +180,8 @@ runForm.onsubmit = async (event) => {
     task.onText((text, at) => (answer.textContent = answer.textContent!.slice(0, at) + text));
     answer.textContent = await task.result();
   } catch (error) {
-    if (from === device) $("run-error").textContent = say(error);
+    const stopped = error instanceof DaepilotError && error.kind === "cancelled";
+    if (from === device && !stopped) $("run-error").textContent = say(error);
   } finally {
     run.disabled = false;
     stop.disabled = true;
@@ -197,7 +206,14 @@ async function showTasks(from: Device): Promise<void> {
       followed.delete(id);
       if (from === device && from.state !== "ended") void showTasks(from);
     };
-    from.task(id).result().then(ended, ended);
+    const task = from.task(id);
+    let text = "";
+    task.onText((more, at) => {
+      text = text.slice(0, at) + more;
+      const row = list.querySelector<HTMLElement>(`[data-id="${id}"]`);
+      if (from === device && row) fill(row, text, "running");
+    });
+    task.result().then(ended, ended);
   }
 }
 
@@ -206,13 +222,24 @@ function taskRow({ id, state, createdAt, text, error }: TaskInfo, open: boolean)
   details.dataset.id = id;
   details.open = open;
   const summary = make("summary", "");
-  const time = new Date(createdAt).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
-  const all = error?.message ?? text ?? "";
-  summary.append(make("span", "quiet", time), make("span", "first", all.trim().split("\n")[0]), make("span", "quiet", state));
-  details.append(summary, make("div", "text", all));
+  const at = new Date(createdAt);
+  const today = at.toDateString() === new Date().toDateString();
+  const time = at.toLocaleString("en-GB", today ? { hour: "2-digit", minute: "2-digit" } : { day: "numeric", month: "short" });
+  summary.append(make("span", "quiet", time), make("span", "first"), make("span", "quiet", state));
+  details.append(summary, make("div", "text"));
+  fill(details, error?.message ?? text ?? "", state);
   const row = make("li", "");
   row.append(details);
   return row;
+}
+
+function fill(row: HTMLElement, text: string, state: TaskInfo["state"]): void {
+  const none = !text.trim();
+  row.classList.toggle("none", none);
+  const running = state === "running" || state === "queued";
+  const shown = none ? (running ? "No text yet" : "No text") : text.trim();
+  row.querySelector(".first")!.textContent = shown.split("\n")[0]!;
+  row.querySelector(".text")!.textContent = shown;
 }
 
 // --- start ---

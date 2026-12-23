@@ -35,7 +35,7 @@ test("the device entry runs without anything of Node", async () => {
   const page = { crypto, TextEncoder, TextDecoder, AbortController, performance, setTimeout, clearTimeout, atob, btoa, WebSocket };
   const invite = { code: "c", key: "A".repeat(42) + "E", urls: ["ws://a/v1", "wss://b/v1/to/x"] };
   const failed = runInNewContext(`${text}; sdk.pair(${JSON.stringify(invite)}, { name: "x" }).catch((error) => error)`, page);
-  assert.equal((await failed).message, "can't connect to wss://b/v1/to/x: not from this page");
+  assert.equal((await failed).message, "can't connect to wss://b: not from this page");
   assert.deepEqual(sockets, ["ws://a/v1/sealed", "wss://b/v1/to/x"]);
 });
 

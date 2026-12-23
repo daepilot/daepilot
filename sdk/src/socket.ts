@@ -54,6 +54,9 @@ export interface Handlers {
   request(method: string, params: any): unknown;
 }
 
+/** For people: the rest of a relay's address is a long number. */
+export const origin = (url: string): string => url.replace(/\/v1\b.*$/, "");
+
 /** What is needed of a WebSocket. */
 export interface Wire {
   readonly url: string;
@@ -104,7 +107,7 @@ export class Socket {
         ws.onopen = ws.onerror = null;
         if (!socket) ws.onclose = null;
         ws.close();
-        reject(new DaepilotError("disconnected", ws.why ?? `nothing answers at ${ws.url}`));
+        reject(new DaepilotError("disconnected", ws.why ?? `nothing answers at ${origin(ws.url)}`));
       };
       const timer = setTimeout(failed, openMs);
       signal.addEventListener("abort", failed);
