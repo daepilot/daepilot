@@ -5,8 +5,8 @@ use crate::home;
 use crate::ws;
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use daepilot_protocol::{
-    Approval, ApprovalAsk, Choice, ErrorKind, Failure, Grant, PROTOCOL, Process, ProcessStart,
-    Terminal, proof,
+    Approval, ApprovalAsk, CLOSE_STOPPED, Choice, ErrorKind, Failure, Grant, PROTOCOL, Process,
+    ProcessStart, Terminal, proof,
 };
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde_json::{Value, json};
@@ -23,6 +23,9 @@ use std::time::{Duration, Instant};
 pub const LEASE: Duration = Duration::from_millis(1200);
 const KEEP_TERMINAL: usize = 1024 * 1024;
 const KEEP_PIPE: usize = 8 * 1024 * 1024;
+
+/// In place of a message: the user stops the daemon.
+const STOPPED: &str = "";
 
 type Answer = Result<Value, Failure>;
 
@@ -134,7 +137,7 @@ impl Fake {
         let _ = TcpStream::connect(("127.0.0.1", self.port));
         let _ = std::fs::remove_file(self.home.join("daemon.json"));
         for p in s.peers.lock().unwrap().values() {
-            let _ = p.stream.shutdown(Shutdown::Both);
+            let _ = p.out.send(STOPPED.into());
         }
         let running: Vec<_> = s.running.lock().unwrap().values().cloned().collect();
         thread::scope(|scope| {
@@ -198,6 +201,12 @@ impl Shared {
         let (out, queue) = mpsc::channel::<String>();
         thread::spawn(move || {
             for message in queue {
+                if message == STOPPED {
+                    let code = CLOSE_STOPPED.to_be_bytes();
+                    let _ = writer.write_all(&ws::frame(ws::CLOSE, &code, None));
+                    let _ = writer.shutdown(Shutdown::Both);
+                    return;
+                }
                 if writer
                     .write_all(&ws::frame(ws::TEXT, message.as_bytes(), None))
                     .is_err()

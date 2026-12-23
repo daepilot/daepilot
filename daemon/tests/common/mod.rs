@@ -1,6 +1,8 @@
 //! A temporary home and a client that can also misbehave.
 #![allow(dead_code)]
 
+pub mod place;
+
 use daepilot::server::{files, ws};
 use serde_json::{Value, json};
 use std::collections::VecDeque;

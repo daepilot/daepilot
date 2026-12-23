@@ -242,6 +242,9 @@ fn output_goes_on_after_a_drop_with_nothing_lost_and_nothing_twice() {
     c.start(&piped("p", count), o, e).unwrap();
     let (term, o, e) = listen();
     let t = c.start(&shell("t"), o, e).unwrap();
+    // connected, and told so: a client that goes offline before that isn't told
+    let up = || wait(|| links.try_iter().any(|l| matches!(l, Link::Up { .. })));
+    assert!(up());
     for n in [300, 3000] {
         assert!(
             wait(|| heard.text(0).lines().count() > n),
@@ -252,7 +255,7 @@ fn output_goes_on_after_a_drop_with_nothing_lost_and_nothing_twice() {
         assert!(wait(|| !c.connected()));
         assert!(matches!(t.write(b"x"), Err(Error::Offline(_))));
         c.offline(false);
-        assert!(wait(|| c.connected()));
+        assert!(up());
     }
     assert_eq!(
         heard.exit(),
@@ -271,11 +274,7 @@ fn output_goes_on_after_a_drop_with_nothing_lost_and_nothing_twice() {
     assert!(term.says("after-the-drop"), "{:?}", term.text(0));
     t.kill().unwrap();
     assert!(!term.exit().lost);
-    let ups = links
-        .try_iter()
-        .filter(|l| matches!(l, Link::Up { .. }))
-        .count();
-    assert_eq!(ups, 3);
+    assert_eq!(links.try_iter().count(), 0, "it dropped once more");
     c.close();
 }
 
