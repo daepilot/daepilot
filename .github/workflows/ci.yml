@@ -1,0 +1,60 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUST: "1.99.1"
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Rust
+        run: |
+          rustup toolchain install "$RUST" --profile minimal --component clippy,rustfmt
+          rustup default "$RUST"
+
+      - run: node scripts/version.mjs
+      - run: node --test scripts/scripts.test.mjs
+
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - name: The Rust client with the real daemon
+        run: DAEPILOT_BIN="$PWD/target/debug/daepilot$EXE" cargo test --locked -p daepilot-client
+        env:
+          EXE: ${{ runner.os == 'Windows' && '.exe' || '' }}
+
+      - run: npm ci
+        working-directory: sdk
+      - run: npm run check
+        working-directory: sdk
+      - run: npm run build
+        working-directory: sdk
+      - run: npm test
+        working-directory: sdk
