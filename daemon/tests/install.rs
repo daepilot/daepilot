@@ -126,6 +126,26 @@ fn a_busy_daemon_goes_on_until_it_is_idle() {
     assert_eq!(log.matches("started: pid").count(), 2, "{log}");
 }
 
+/// The older one was being started while the newer was installed, so the install found none to tell.
+#[test]
+fn an_older_daemon_hears_of_a_newer_program_that_came_first() {
+    let p = Place::new();
+    let old = like("0.0.", "1");
+    p.install(&mine());
+    p.run(&p.program(&old), &["daemon", "start"]);
+    assert_eq!(p.info().version, old);
+    // as a client does next
+    let said = p.run(&p.installed(), &["daemon", "start"]);
+    let now = p.info();
+    assert_eq!(now.version, VERSION);
+    assert!(said.contains(&format!("pid {}", now.pid)), "{said}");
+    // one that isn't installed starts nothing in the place of another
+    p.run(&p.installed(), &["daemon", "stop"]);
+    p.run(&p.program(&old), &["daemon", "start"]);
+    p.run(&mine(), &["daemon", "start"]);
+    assert_eq!(p.info().version, old);
+}
+
 /// The daemon crashes after the newer program came and before it could take over.
 #[test]
 fn a_crash_in_between() {

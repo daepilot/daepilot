@@ -50,7 +50,7 @@ After a crash `daemon.json` stays, and any program, another user's too, may list
 
 ### Installing
 
-`daepilot install` puts the program that is run into `<home>/bin`, unless that version or a newer one is there (versions compared as semver), and prints the path. A link in the way is replaced, not followed; a folder is an error. When an older daemon runs, it is told to make room (`daemon.stop` with `restart`): it goes on, new work included, until nothing runs, then it stops and starts the installed one. `install` waits for that only when nothing runs; else the old daemon stays in use meanwhile, by the app that installed too.
+`daepilot install` puts the program that is run into `<home>/bin`, unless that version or a newer one is there (versions compared as semver), and prints the path. A link in the way is replaced, not followed; a folder is an error. When an older daemon runs, it is told to make room (`daemon.stop` with `restart`): it goes on, new work included, until nothing runs, then it stops and starts the installed one. `install` waits for that only when nothing runs; else the old daemon stays in use meanwhile, by the app that installed too. The installed program's `daemon start` tells an older daemon the same.
 
 An app brings the program with it: the TypeScript SDK in `@daepilot/bin-<platform>-<arch>` or by a path the app gives (`connect({ program })`), the Rust client by a path (`Options::program`). Before starting the daemon, or when the one that runs is older than what it brought, a client runs `install` of its own copy. When that fails it goes on with what is there. `DAEPILOT_BIN` turns this off.
 

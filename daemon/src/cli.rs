@@ -130,7 +130,10 @@ fn on_home(c: Command, home: &Path, named: bool) -> Result<String, String> {
         Command::Run { consent } => serve(home, named, consent),
         Command::Start => {
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-            let info = start::start(home, &exe)?;
+            let mut info = start::start(home, &exe)?;
+            if install::is_place(home, &exe) {
+                info = install::renew(home, info);
+            }
             Ok(format!(
                 "the daemon runs: pid {}, port {}",
                 info.pid, info.port
