@@ -88,7 +88,7 @@ pub fn write_token(path: &Path, token: &str) -> std::io::Result<()> {
     let done = open
         .open(&tmp)
         .and_then(|mut f| f.write_all(token.as_bytes()))
-        .and_then(|()| std::fs::rename(&tmp, path));
+        .and_then(|()| replace(&tmp, path));
     if done.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
@@ -99,6 +99,19 @@ pub fn write_token(path: &Path, token: &str) -> std::io::Result<()> {
 pub fn start(home: &Path) -> Result<(), Error> {
     let bin = binary(home).ok_or_else(|| Error::NoDaemon("daepilot isn't installed".into()))?;
     run(&bin, &["daemon", "start"], home, START_MAX).map(drop)
+}
+
+/// Windows refuses while the app's other copy or a virus scanner has the old one open.
+fn replace(new: &Path, old: &Path) -> std::io::Result<()> {
+    for _ in 0..20 {
+        match std::fs::rename(new, old) {
+            Err(e) if cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            done => return done,
+        }
+    }
+    std::fs::rename(new, old)
 }
 
 /// Runs the `install` of a program the app brought: afterwards it's in `home`, or a newer one is.
@@ -159,6 +172,29 @@ fn run(bin: &Path, args: &[&str], home: &Path, max: Duration) -> Result<String, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// As a virus scanner does.
+    #[cfg(windows)]
+    #[test]
+    fn a_token_that_is_being_read_is_replaced() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let home = std::env::temp_dir().join(format!("daepilot-read-{}", std::process::id()));
+        let path = app_token(&home, "a");
+        write_token(&path, "one").unwrap();
+        // for others to read, not to replace
+        let mut open = std::fs::OpenOptions::new();
+        let held = open.read(true).share_mode(1).open(&path).unwrap();
+        assert!(std::fs::rename(&path, home.join("x")).is_err());
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(50));
+                drop(held);
+            });
+            write_token(&path, "two").unwrap();
+        });
+        assert_eq!(read_token(&path).as_deref(), Some("two"));
+        std::fs::remove_dir_all(home).unwrap();
+    }
 
     #[test]
     fn a_token_is_kept_and_replaced() {

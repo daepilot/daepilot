@@ -7,8 +7,8 @@ mod uninstall;
 
 use crate::autostart;
 use crate::consent::{Dialogs, FromFile};
+use crate::env;
 use crate::module::Consent;
-use crate::path;
 use crate::remote;
 use crate::safe;
 use crate::server::{self, Limits, Options, Refused, VERSION, files};
@@ -50,6 +50,7 @@ enum Command {
     Version,
     Run { consent: Option<PathBuf> },
     Start,
+    Env,
     Stop { when_idle: bool },
     Status,
     Install,
@@ -71,6 +72,8 @@ fn parse(args: &[String]) -> Result<Command, String> {
             consent: Some(file.into()),
         },
         ["daemon", "start"] => Command::Start,
+        // for the daemon's own use, see `env`
+        ["daemon", "env"] => Command::Env,
         ["daemon", "stop"] => Command::Stop { when_idle: false },
         ["daemon", "stop", "--when-idle"] => Command::Stop { when_idle: true },
         ["daemon", "status"] => Command::Status,
@@ -92,6 +95,9 @@ pub fn run(args: &[String]) -> u8 {
     let result = parse(args).map_err(|e| (2, e)).and_then(|c| match c {
         Command::Help => Ok(HELP.into()),
         Command::Version => Ok(format!("daepilot {VERSION}")),
+        Command::Env => env::say()
+            .map(|()| String::new())
+            .map_err(|e| (1, e.to_string())),
         c => home()
             .and_then(|(home, named)| on_home(c, &home, named))
             .map_err(|e| (1, e)),
@@ -185,7 +191,7 @@ fn on_home(c: Command, home: &Path, named: bool) -> Result<String, String> {
         }
         Command::Reset => reset(home),
         Command::Uninstall { yes } => uninstall::uninstall(home, yes),
-        Command::Help | Command::Version => Ok(String::new()),
+        Command::Help | Command::Version | Command::Env => Ok(String::new()),
     }
 }
 
@@ -278,7 +284,7 @@ fn serve(home: &Path, named: bool, file: Option<PathBuf>) -> Result<String, Stri
     };
     // before the extensions start. Never in a test: it runs the user's own files
     if !answered {
-        path::ask_ahead(home);
+        env::ask_ahead(home);
     }
     match server::serve(home, options) {
         Ok(daemon) => {

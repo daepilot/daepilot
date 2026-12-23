@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-/// Bumped when a message changes shape.
+/// Bumped when a message changes shape. The daemon goes on speaking all before it.
 pub const PROTOCOL: u32 = 1;
 
 /// The WebSocket close code of a daemon that the user stopped: a client doesn't start it again by itself.
@@ -124,7 +124,7 @@ pub struct ProcessStart {
     /// changes to the environment: a value sets, null removes
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, Option<String>>,
-    /// the whole environment to start from; absent = the daemon's
+    /// the whole environment to start from; absent = the user's
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_env: Option<BTreeMap<String, String>>,
     /// in a pseudo terminal of this size; absent = plain pipes

@@ -127,8 +127,12 @@ fn who_does_not_read_is_dropped_and_the_other_goes_on() {
     });
     assert_eq!(lines, LINES);
     assert!(longest < Duration::from_secs(5), "{longest:?}");
-    let s = other.call("daemon.status", json!({})).unwrap();
-    assert_eq!(s["connections"], 1);
+    // it may read nothing for 2 s, and the other can have it all before that
+    let until = Instant::now() + Duration::from_secs(20);
+    while other.call("daemon.status", json!({})).unwrap()["connections"] != 1 {
+        assert!(Instant::now() < until, "it is still connected");
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 #[test]

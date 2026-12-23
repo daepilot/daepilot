@@ -4,6 +4,7 @@
 
 use crate::common::{Home, wait_for};
 use daepilot::server::{VERSION, files};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -126,7 +127,13 @@ impl Drop for Place {
 
 /// The version a program says it has.
 pub fn said(program: &Path) -> String {
-    let o = Command::new(program).arg("--version").output().unwrap();
+    // on Linux it can't run while what another test starts at this moment still holds the file that was written
+    let mut o = Err(ErrorKind::ExecutableFileBusy.into());
+    wait_for("the program to be free", || {
+        o = Command::new(program).arg("--version").output();
+        !matches!(&o, Err(e) if e.kind() == ErrorKind::ExecutableFileBusy)
+    });
+    let o = o.unwrap();
     let text = String::from_utf8(o.stdout).unwrap();
     text.trim().strip_prefix("daepilot ").unwrap().into()
 }

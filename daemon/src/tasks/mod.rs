@@ -61,8 +61,8 @@ pub struct Tasks {
     approver: Arc<dyn Approver>,
     /// in the order in which one is picked when the app names none
     agents: Vec<Box<dyn Agent>>,
-    /// what the last look at the agents found, and when it began
-    looked: Mutex<Option<(Instant, Vec<AgentInfo>)>>,
+    /// what the last look at the agents found, when it began, and whether the environment was `settled`
+    looked: Mutex<Option<(Instant, bool, Vec<AgentInfo>)>>,
     loose: Loose,
     store: Store,
     state: Mutex<State>,
@@ -226,12 +226,14 @@ impl Tasks {
     /// calls that come during one share it.
     fn agents(&self) -> Vec<AgentInfo> {
         let mut looked = self.looked.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, found)) = looked.as_ref().filter(|(at, _)| at.elapsed() < LOOKED) {
+        let settled = crate::env::settled();
+        let holds = |(at, then, _): &&(Instant, bool, _)| *then == settled && at.elapsed() < LOOKED;
+        if let Some((_, _, found)) = looked.as_ref().filter(holds) {
             return found.clone();
         }
-        let before = looked.take().map(|(_, found)| found).unwrap_or_default();
-        let found = self.look(&before);
-        *looked = Some((Instant::now(), found.clone()));
+        let before = looked.take().map(|(_, _, found)| found);
+        let found = self.look(&before.unwrap_or_default());
+        *looked = Some((Instant::now(), settled, found.clone()));
         found
     }
 

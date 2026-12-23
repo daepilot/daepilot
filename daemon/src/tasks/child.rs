@@ -109,7 +109,11 @@ fn start(command: &[String], args: &[String], folder: &Path) -> Command {
     c.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    for name in leaked(std::env::vars_os().filter_map(|(k, _)| k.into_string().ok())) {
+    let env = crate::env::user();
+    let names = env.iter().filter_map(|(k, _)| k.clone().into_string().ok());
+    let leaked = leaked(names);
+    c.env_clear().envs(env);
+    for name in leaked {
         c.env_remove(name);
     }
     #[cfg(windows)]
@@ -124,7 +128,7 @@ fn start(command: &[String], args: &[String], folder: &Path) -> Command {
         crate::unix::mark(&mut c);
         // an npm program starts with `env node`, and node is often only beside it (an app's PATH is short)
         if let Some(dir) = Path::new(&command[0]).parent() {
-            let path = crate::path::path();
+            let path = crate::env::path();
             let dirs = std::env::split_paths(&path).chain([dir.to_path_buf()]);
             if let Ok(path) = std::env::join_paths(dirs) {
                 c.env("PATH", path);

@@ -30,7 +30,7 @@ const LOOSE: [&str; 6] = [ACP[2], ACP[3], ACP[4], ACP[5], ACP[6], ACP[7]];
 fn like(like: &'static [&'static str]) -> Vec<Box<dyn Agent>> {
     let mut all: Vec<Box<dyn Agent>> = vec![
         Box::new(Fake(claude::Claude, like)),
-        Box::new(Fake(codex::Codex(None), like)),
+        Box::new(Fake(codex::Codex(Some("none".into())), like)),
         Box::new(Fake(pi::Pi, like)),
     ];
     for id in ACP {

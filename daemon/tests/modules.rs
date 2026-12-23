@@ -488,11 +488,10 @@ fn an_update_waits_for_a_call_at_work() {
             assert!(c.call("daemon.status", json!({})).is_ok());
             t.fake.go.store(true, Ordering::SeqCst);
             assert_eq!(c.answer(call), Ok(json!("waited")));
-        } else {
-            wait_for("the end", || c.ended());
-            t.fake.go.store(true, Ordering::SeqCst);
         }
         t.daemon.take().unwrap().wait();
+        assert!(c.ended());
+        t.fake.go.store(true, Ordering::SeqCst);
     }
 }
 

@@ -1070,9 +1070,10 @@ impl Module for Remote {
     fn stop(&self) {
         let mut st = self.lock();
         st.stopped = true;
+        // nobody new
         st.doors.clear();
         st.turn_over();
-        // they stay until the server says why it ends, but nothing is written for them any more
+        // who is connected stays until the server says why it ends, but nothing is written for them any more
         st.conns.clear();
     }
 }

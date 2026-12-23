@@ -4,6 +4,8 @@ For people who write a client. To use daepilot from TypeScript, see [guide.md](g
 
 Version 1. The types are in `protocol/src/lib.rs`; this file says what they mean. When the two disagree, fix one of them in the same change.
 
+All apps share one daemon, and it is as new as the newest of them. So a daemon speaks every version there ever was: the client says in `hello` which one it speaks, and the daemon answers in that. `unsupported` is only for a version it doesn't know; then the client may say `hello` again with an older one, because a busy daemon can't be replaced at once. A new method, field, event, `kind` or grant is not a new version: who doesn't know it passes over it.
+
 ## Transport
 
 - One WebSocket per client, `ws://127.0.0.1:<port>/v1`. Text frames, one JSON-RPC 2.0 message each. No batches.
@@ -48,7 +50,9 @@ On unix files are `0600` and folders `0700`. On Windows the daemon creates its h
 
 ## Finding and starting the daemon
 
-A client reads `daemon.json` and connects. When there is none, or nothing answers, it runs `daepilot daemon start`, which returns once the daemon answers, and reads the files again. The binary: `DAEPILOT_BIN`, then `~/.daepilot/bin/daepilot[.exe]`, then `PATH`. A daemon that no terminal started (at login, by an app opened from the desktop) has a short `PATH` on Linux and macOS: it asks the user's shell once for the one a new terminal has, in the background and for at most 10 s, and looks there first for agents and other programs. What it starts has that `PATH` too.
+A client reads `daemon.json` and connects. When there is none, or nothing answers, it runs `daepilot daemon start`, which returns once the daemon answers, and reads the files again. The binary: `DAEPILOT_BIN`, then `~/.daepilot/bin/daepilot[.exe]`, then `PATH`.
+
+`daemon start` gives the daemon the environment of the user, not that of the app that ran it, which may hold the app's secrets: on Windows what the registry has for the user, on Linux and macOS what belongs to the session (`HOME`, `LANG`, `DISPLAY`, `XDG_*`, `SSH_AUTH_SOCK`, the proxies and the like; the list is in `daemon/src/env.rs`) and `PATH`; everywhere `DAEPILOT_*`. On Linux and macOS the daemon then asks the user's login shell once, in the background, for all a new terminal has, `PATH` and the user's own keys included. That is what agents, extensions and processes without `baseEnv` get, and where programs are looked for. Who needs it in the first 10 s waits for it; a shell that doesn't say within a minute is given up. The shell has `VSCODE_RESOLVING_ENVIRONMENT=1`, so that a `.zshrc` that starts tmux can leave that out. `daemon run`, and an automated run with `DAEPILOT_CONSENT`, keeps the environment it is run with; `daemon run` asks the shell only when it has no `TERM`.
 
 After a crash `daemon.json` stays, and any program, another user's too, may listen on that port since. So a client that found the daemon this way reads `daemon.token`, asks for `daemon.prove`, and compares the proof in constant time before it sends anything else or believes anything it is sent. A wrong proof, or none within a few seconds, is the same as no daemon. An extension has its address and token from the daemon itself, and a device can't read the file: they start with `hello`.
 
