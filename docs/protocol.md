@@ -26,7 +26,7 @@ Version 1. The types are in `protocol/src/lib.rs`; this file says what they mean
 | `apps.json` | registered apps: id, name, executable, grants, SHA-256 of the token |
 | `clients/<app>.token` | where the SDKs keep an app's token, readable by this user only |
 | `tasks/<app>/<id>.json` | tasks and their answers |
-| `tasks/<app>/<id>.agent/` | what the agent keeps of a task's conversation, when it can keep it apart from its own |
+| `tasks/<app>/<id>.agent/`, `tasks/<app>/<id>.pi.jsonl` | what an agent needs to go on from a task, prompts included, when it can keep it apart from its own. Claude Code can't: it keeps it in `~/.claude/projects`, where it stays when the app is removed |
 | `tasks/<app>/loose.json` | what the user agreed to for each agent that is only loosely held |
 | `extensions/<name>/`, `extensions/<name>.json` | installed extensions; what the user agreed to for each |
 | `devices.json` | paired devices, SHA-256 of their tokens; whether `remote` is on, its port and other options |
