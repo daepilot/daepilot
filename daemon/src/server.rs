@@ -110,6 +110,8 @@ pub(crate) struct Server {
     draining: AtomicBool,
     /// new work being handed over right now
     starting: AtomicUsize,
+    /// calls of `rpc::NOT_TWICE` at work
+    once: AtomicUsize,
     /// connections that haven't said `hello`, by `Way`
     strangers: [AtomicUsize; 4],
     /// refusals of strangers from the network that were logged, and since when
@@ -126,10 +128,17 @@ pub(crate) struct Server {
     stopped: Condvar,
 }
 
-/// New work on its way to a module: a daemon waiting to be idle sees it.
-pub(crate) struct Starting<'a>(&'a AtomicUsize);
+/// A call on its way to a module: a daemon waiting to be idle sees it.
+pub(crate) struct Counted<'a>(&'a AtomicUsize);
 
-impl Drop for Starting<'_> {
+impl Counted<'_> {
+    fn new(n: &AtomicUsize) -> Counted<'_> {
+        n.fetch_add(1, Ordering::SeqCst);
+        Counted(n)
+    }
+}
+
+impl Drop for Counted<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
     }
@@ -141,9 +150,8 @@ impl Server {
     }
 
     /// Counted before `draining` is looked at, so work is either refused or seen by `stop_when_idle`.
-    fn start_work(&self) -> Result<Starting<'_>, Failure> {
-        self.starting.fetch_add(1, Ordering::SeqCst);
-        let s = Starting(&self.starting);
+    fn start_work(&self) -> Result<Counted<'_>, Failure> {
+        let s = Counted::new(&self.starting);
         if self.draining.load(Ordering::SeqCst) {
             return Err(Failure::new(
                 ErrorKind::Draining,
@@ -203,11 +211,12 @@ impl Server {
     fn idle(&self) -> bool {
         let asking = || {
             let all = self.hub.all();
-            all.iter().any(|c| c.asking.load(Ordering::SeqCst))
+            self.once.load(Ordering::SeqCst) > 0
+                || all.iter().any(|c| c.asking.load(Ordering::SeqCst))
         };
         self.starting.load(Ordering::SeqCst) == 0
             && self.busy() == 0
-            // a question on the screen doesn't vanish for an update
+            // neither a question on the screen nor a call that can't be made again is cut off for an update
             && (self.drain_asked.load(Ordering::SeqCst) || !asking())
     }
 
@@ -363,6 +372,7 @@ pub fn serve(home: &Path, options: Options) -> Result<Daemon, Refused> {
             limits: options.limits,
             draining: AtomicBool::new(false),
             starting: AtomicUsize::new(0),
+            once: AtomicUsize::new(0),
             strangers: Default::default(),
             refusals: Mutex::new((Instant::now(), 0)),
             stop_asked: AtomicBool::new(false),

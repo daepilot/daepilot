@@ -94,7 +94,7 @@ What the token protects against: other users of the computer, web pages, and an 
 | `app.remove` (command line) | `{app}` | `{}` |
 
 - `whenIdle`: stops once nothing is running. Until then new work gets `draining`.
-- `restart`: the same, but new work is taken until then, and the installed program starts in its place. A stop without it wins.
+- `restart`: the same, but new work is taken until then, and the installed program starts in its place. It waits for a question to the person and an `extension.call` at work too. A stop without it wins.
 - The command line says `hello` with the protocol number in `daemon.json`: `daemon.prove`, its `hello`, `daemon.status` and `daemon.stop` stay the same in every version, so a newer program can replace any older daemon.
 
 ## Processes: `process`
