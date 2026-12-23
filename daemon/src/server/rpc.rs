@@ -546,7 +546,7 @@ fn register(server: &Server, conn: &Conn, params: Value) -> Answer {
         ),
     );
     if !yes {
-        return Err(Failure::new(ErrorKind::ConsentDenied, "the user said no"));
+        return Err(server.consent.denied());
     }
     let token = server.hub.apps.register(&r.app, name, &exe, &r.grants)?;
     // nobody keeps what was allowed before, its devices neither; this connection hasn't said hello
@@ -607,6 +607,7 @@ fn own(server: &Arc<Server>, method: &str, params: Value) -> Answer {
             "connections": hub.all().iter().filter(|c| c.caller().is_some()).count(),
             "busy": server.busy(),
             "draining": server.draining.load(Ordering::SeqCst),
+            "cannotAsk": server.consent.cannot(),
         })),
         "daemon.stop" => {
             if read::<Stop>(params)?.when_idle {

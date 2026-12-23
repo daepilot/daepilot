@@ -3,7 +3,7 @@
 mod link;
 mod start;
 
-use crate::consent::{Dialogs, FromFile, cannot};
+use crate::consent::{Dialogs, FromFile};
 use crate::module::Consent;
 use crate::safe;
 use crate::server::{self, Limits, Options, Refused, VERSION, files};
@@ -126,8 +126,12 @@ fn on_home(c: Command, home: &Path, named: bool) -> Result<String, String> {
             } else {
                 ""
             };
+            let nobody = match s["cannotAsk"].as_str() {
+                Some(why) => format!("\nnobody can be asked, so every app is refused: {why}"),
+                None => String::new(),
+            };
             Ok(format!(
-                "the daemon runs: version {}, pid {}, {} connected, {} busy{draining}",
+                "the daemon runs: version {}, pid {}, {} connected, {} busy{draining}{nobody}",
                 s["version"].as_str().unwrap_or("?"),
                 s["pid"],
                 // not this command itself
@@ -180,7 +184,6 @@ fn apps(list: &Value) -> String {
 }
 
 fn serve(home: &Path, named: bool, file: Option<PathBuf>) -> Result<String, String> {
-    let asks = file.is_none();
     let consent: Arc<dyn Consent> = match file {
         None => Arc::new(Dialogs::default()),
         Some(file) => {
@@ -207,6 +210,7 @@ fn serve(home: &Path, named: bool, file: Option<PathBuf>) -> Result<String, Stri
         }
     };
     start::take_ctrl_c();
+    let nobody = consent.cannot();
     let options = Options {
         consent,
         modules: Box::new(crate::wiring::modules),
@@ -214,7 +218,7 @@ fn serve(home: &Path, named: bool, file: Option<PathBuf>) -> Result<String, Stri
     };
     match server::serve(home, options) {
         Ok(daemon) => {
-            if asks && let Some(why) = cannot() {
+            if let Some(why) = nobody {
                 let line = format!("nobody can be asked, so every app is refused: {why}");
                 eprintln!("{line}");
                 files::log(home, &line);

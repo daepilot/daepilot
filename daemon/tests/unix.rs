@@ -129,13 +129,18 @@ fn a_terminal_doesnt_become_the_daemons_own() {
 #[test]
 fn nothing_is_open_to_others_whatever_the_umask() {
     let (home, mut daemon) = started(&format!("umask 0; {RUN}"));
-    home.register("one", json!([]));
+    // a relay that isn't there: the key is made all the same
+    let relay = json!({ "relay": "ws://127.0.0.1:1", "lan": false });
+    let mut c = home.app("one", json!(["remote"]));
+    c.call("remote.enable", relay).unwrap();
     for f in [
         "daemon.json",
         "daemon.token",
         "daemon.lock",
         "daemon.log",
         "apps.json",
+        "devices.json",
+        "remote.key",
     ] {
         let mode = fs::metadata(home.0.join(f)).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600, "{f}");
@@ -160,9 +165,12 @@ fn without_a_screen_every_question_is_a_no() {
     let asked = home
         .connect()
         .call("app.register", home.register_params("one", json!([])));
+    let status = sh(&home, r#"exec "$1" daemon status"#).output().unwrap();
     signal(daemon.id(), libc::SIGTERM);
     daemon.wait().unwrap();
     assert_eq!(asked, common::kind("consent_denied"));
+    let status = String::from_utf8(status.stdout).unwrap();
+    assert!(status.contains("nobody can be asked"), "{status}");
     assert!(home.log().contains("nobody can be asked"));
 }
 
