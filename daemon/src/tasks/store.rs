@@ -107,6 +107,13 @@ impl Store {
         Ok(self.0.join(name))
     }
 
+    /// Whether a folder is in the daemon's home.
+    pub fn holds(&self, folder: &Path) -> bool {
+        let home = self.0.parent().and_then(|h| h.canonicalize().ok());
+        let real = folder.canonicalize();
+        home.is_some_and(|h| real.is_ok_and(|f| f.starts_with(h)))
+    }
+
     /// Where a task's files start.
     pub fn files(&self, app: &str, id: &str) -> std::io::Result<PathBuf> {
         if !is_id(id) {

@@ -342,7 +342,14 @@ impl Tasks {
                     "a task with a folder needs the folder grant",
                 ));
             }
-            Some(f) => Some(real_folder(f)?),
+            Some(f) => {
+                let f = real_folder(f)?;
+                // an agent reads there without asking: the daemon's token, other apps' tasks
+                if self.store.holds(&f) {
+                    return Err(Failure::invalid("folder: it is daepilot's own"));
+                }
+                Some(f)
+            }
             None => None,
         };
         if let Some(m) = &ask.model {

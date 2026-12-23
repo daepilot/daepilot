@@ -129,7 +129,7 @@ Events, to attached connections:
 
 - `run` answers at once with a queued or running task. `get` with `waitMs` (at most 60000) answers when it ends or the time is up.
 - A running task's `text` is what is written so far, and the `at` of its next `task.text` is its length: a client that reconnects goes on from there.
-- Without `folder` the agent only answers: no tools, no files, no commands, no settings of the user's projects, in an empty folder. With `folder` (needs the `folder` grant) it may read there; each change or command is approved first, and so is reading elsewhere.
+- Without `folder` the agent only answers: no tools, no files, no commands, no settings of the user's projects, in an empty folder. With `folder` (needs the `folder` grant; not one in daepilot's own home) it may read there; each change or command is approved first, and so is reading elsewhere.
 - No settings, hooks, instruction files or MCP servers of the user or the project apply to a task, in a folder either.
 - Not every agent can be held to these two. `AgentInfo` says how far for each kind of task, `answers` (without a folder) and `folder`: `{hold, why}`. `strict`: to all of it. `loose`: not to all, and `why` says in a sentence what it may do. `no`: it can't do such a task, or it is too old a version.
 - `loose` runs only when the task has `loose: true` and the user agreed: `run` asks them once per app and agent, in a system dialog that says what the agent may do, and answers when they did. `consent_denied`: they didn't; they aren't asked again for 5 minutes. A yes holds until the app is removed or the agent may do something else than what was said. Otherwise `unsupported`.

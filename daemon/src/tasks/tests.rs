@@ -753,8 +753,11 @@ fn failures_have_their_kind() {
 #[test]
 fn what_is_asked_for_is_checked() {
     let d = daemon();
-    let file = d.home.path().join("file");
+    let place = temp();
+    let file = place.path().join("file");
     std::fs::write(&file, "").unwrap();
+    d.run(json!({ "prompt": "say x" }));
+    let events = d.events.of("app", "task.changed").len();
     for bad in [
         json!({}),
         json!({ "prompt": " " }),
@@ -764,6 +767,9 @@ fn what_is_asked_for_is_checked() {
         json!({ "prompt": "x", "folder": "relative" }),
         json!({ "prompt": "x", "folder": d.home.path().join("none") }),
         json!({ "prompt": "x", "folder": file }),
+        // where the daemon keeps its token, and what other apps asked
+        json!({ "prompt": "x", "folder": d.home.path() }),
+        json!({ "prompt": "x", "folder": d.home.path().join("tasks").join("..").join("tasks") }),
     ] {
         assert_eq!(d.refused(bad.clone()), ErrorKind::Invalid, "{bad}");
     }
@@ -771,7 +777,7 @@ fn what_is_asked_for_is_checked() {
         d.refused(json!({ "prompt": "x", "continue": "../../x" })),
         ErrorKind::NotFound
     );
-    let folder = json!({ "prompt": "x", "folder": d.home.path() });
+    let folder = json!({ "prompt": "x", "folder": place.path() });
     let only_run = caller("app", &[Grant::Run]);
     assert_eq!(
         d.tasks
@@ -786,10 +792,10 @@ fn what_is_asked_for_is_checked() {
         assert_eq!(d.refused(f), ErrorKind::Unsupported);
     }
     // pi can't, whatever the app takes
-    let f = json!({ "prompt": "x", "folder": d.home.path(), "agent": "pi", "loose": true });
+    let f = json!({ "prompt": "x", "folder": place.path(), "agent": "pi", "loose": true });
     assert_eq!(d.refused(f), ErrorKind::Unsupported);
     assert!(d.dialog.asked.lock().unwrap().is_empty());
-    assert!(d.events.of("app", "task.changed").is_empty());
+    assert_eq!(d.events.of("app", "task.changed").len(), events);
 }
 
 #[test]
