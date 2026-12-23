@@ -9,6 +9,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { WebSocketServer } from "ws";
+import { VERSION } from "../src/version.ts";
 import type { AgentInfo, Approval, Choice, Grant, Invite, ProcessInfo, TaskInfo } from "../src/wire.ts";
 import { publicBytes, SealedEnd } from "./sealed-end.ts";
 
@@ -23,6 +24,7 @@ class Refusal extends Error {
 /** The daemon's end of a connection: a WebSocket, or a sealed one. */
 interface End {
   send(text: string): void;
+  close(code: number): void;
   terminate(): void;
   pause(): void;
 }
@@ -188,7 +190,7 @@ export class FakeDaemon {
     await mkdir(this.home, { recursive: true });
     await writeFile(join(this.home, "daemon.token"), "daemon-token\n");
     const { port } = server.address() as AddressInfo;
-    const info = { pid: process.pid, port, version: "0.0.0", protocol: 1, startedAt: Date.now() };
+    const info = { pid: process.pid, port, version: VERSION, protocol: 1, startedAt: Date.now() };
     await writeFile(join(this.home, "daemon.json"), JSON.stringify(info));
   }
 
@@ -199,6 +201,15 @@ export class FakeDaemon {
     this.drop();
     if (server) await new Promise((done) => server.close(done));
     this.processes = [];
+  }
+
+  /** Ends in order: `code` says why. */
+  async end(code: number): Promise<void> {
+    const server = this.#server;
+    this.#server = undefined;
+    await rm(join(this.home, "daemon.json"));
+    for (const { ws } of this.#conns) ws.close(code);
+    if (server) await new Promise((done) => server.close(done));
   }
 
   async remove(): Promise<void> {
@@ -298,6 +309,7 @@ export class FakeDaemon {
     this.seen.push({ method, params });
     this.onRequest(method, params);
     if (this.cutOn.delete(method)) return conn.ws.terminate();
+    if (!this.#server) return;
     let after = () => {};
     const slow = ["task.run", "task.get", "approval.wait"].includes(method);
     if (slow) conn.slow++;
@@ -342,7 +354,7 @@ export class FakeDaemon {
 
     switch (method) {
       case "daemon.status":
-        return { version: "0.0.0", protocol: 1, pid: 1, startedAt: 0, connections: this.#conns.size, busy: 0, draining: false };
+        return { version: VERSION, protocol: 1, pid: 1, startedAt: 0, connections: this.#conns.size, busy: 0, draining: false };
       case "agent.list":
         return { agents: [AGENT] };
       case "task.run": {
@@ -481,7 +493,7 @@ export class FakeDaemon {
       conn.app = app;
       conn.grants = known.grants;
     }
-    return { protocol: 1, version: "0.0.0", app: conn.app!, grants: conn.grants, ...(device && { urls: this.urls }) };
+    return { protocol: 1, version: VERSION, app: conn.app!, grants: conn.grants, ...(device && { urls: this.urls }) };
   }
 
   #task(app: string, id: string) {

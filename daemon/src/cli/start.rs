@@ -8,19 +8,19 @@ use serde_json::json;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-/// The daemon that answers, if one does.
-fn running(home: &Path) -> Option<Info> {
+/// The daemon that answers, if one does, and how much runs in it.
+pub fn running(home: &Path) -> Option<(Info, u64)> {
     let info = files::read_info(home)?;
     let status = Link::open(home)
         .ok()?
         .call("daemon.status", json!({}))
         .ok()?;
-    (status["pid"] == info.pid).then_some(info)
+    (status["pid"] == info.pid).then(|| (info, status["busy"].as_u64().unwrap_or(0)))
 }
 
-/// Starts a daemon unless one runs, and returns once it answers.
-pub fn start(home: &Path) -> Result<Info, String> {
-    if let Some(info) = running(home) {
+/// Starts `exe` as the daemon unless one runs, and returns once it answers.
+pub fn start(home: &Path, exe: &Path) -> Result<Info, String> {
+    if let Some((info, _)) = running(home) {
         return Ok(info);
     }
     safe::create_dir(home).map_err(|e| format!("{}: {e}", home.display()))?;
@@ -29,15 +29,14 @@ pub fn start(home: &Path) -> Result<Info, String> {
     safe::write_bytes(&probe, &[0; 4096])
         .and_then(|()| std::fs::remove_file(&probe))
         .map_err(|e| format!("{} can't be written: {e}", home.display()))?;
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let launch =
-        |apart| Child::start(&exe, home, apart).map_err(|e| format!("can't start the daemon: {e}"));
+        |apart| Child::start(exe, home, apart).map_err(|e| format!("can't start the daemon: {e}"));
     let mut apart = in_a_service();
     let mut child = launch(apart).or_else(|_| launch(false))?;
     let see = || format!("see {}", files::log_file(home).display());
     let until = Instant::now() + Duration::from_secs(20);
     while Instant::now() < until {
-        if let Some(info) = running(home) {
+        if let Some((info, _)) = running(home) {
             // another start was faster: ours must not wait for its turn
             if info.pid != child.pid() {
                 child.kill();

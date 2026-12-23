@@ -1,4 +1,5 @@
 import { DaepilotError } from "./error.ts";
+import { STOPPED } from "./link.ts";
 import { Initiator, MAX_MESSAGE, TAG, type Cipher } from "./noise.ts";
 import { MAX_FRAME, origin, type Wire } from "./socket.ts";
 import { Utf8 } from "./utf8.ts";
@@ -75,7 +76,8 @@ export class Sealed implements Wire {
     ws.onerror = () => this.#end();
     ws.onclose = ({ code }) => {
       this.why = RELAY[code] ?? this.why;
-      this.#end();
+      // Whoever is in between can say this too, so only what does no harm when it's a lie is passed on.
+      this.#end(code === STOPPED ? code : undefined);
     };
   }
 
@@ -150,7 +152,7 @@ export class Sealed implements Wire {
   }
 
   /** Doesn't wait for the other end, which may be gone. */
-  #end(): void {
+  #end(code?: number): void {
     if (this.#over) return;
     this.#over = true;
     this.#rest();
@@ -160,7 +162,7 @@ export class Sealed implements Wire {
     ws.onopen = ws.onmessage = ws.onclose = null;
     ws.onerror = () => {};
     ws.close();
-    this.onclose?.({});
+    this.onclose?.({ code });
   }
 }
 

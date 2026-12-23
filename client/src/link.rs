@@ -6,13 +6,14 @@ use base64::{
     Engine as _,
     engine::general_purpose::{STANDARD as B64, URL_SAFE_NO_PAD},
 };
-use daepilot_protocol::{ErrorKind, Failure, Grant, PROTOCOL, Process, proof, same};
+use daepilot_protocol::{CLOSE_STOPPED, ErrorKind, Failure, Grant, PROTOCOL, Process, proof, same};
+use semver::Version;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{BufReader, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, mpsc};
 use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
@@ -28,6 +29,19 @@ const START_WAIT: Duration = Duration::from_secs(60);
 const TOKEN_CHANGES: Duration = Duration::from_secs(1);
 const RETRY_FIRST: Duration = Duration::from_millis(200);
 const RETRY_LAST: Duration = Duration::from_secs(60);
+/// How often a client looks whether a daemon the user stopped runs again.
+const LOOK: Duration = Duration::from_secs(2);
+/// What starts a daemon that the user stopped.
+const NEW: [&str; 8] = [
+    "task.run",
+    "process.start",
+    "approval.ask",
+    "extension.install",
+    "extension.start",
+    "extension.call",
+    "remote.enable",
+    "remote.invite",
+];
 
 /// A callback that panicked must not take the connection with it.
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -117,6 +131,13 @@ struct Early {
     stream: TcpStream,
     reader: BufReader<TcpStream>,
     kept: Vec<u8>,
+    /// `Inner::stopped`
+    stopped: Arc<AtomicBool>,
+}
+
+/// Whether the daemon ended a connection because the user stopped it.
+fn says_stopped(close: &[u8]) -> bool {
+    close.starts_with(&CLOSE_STOPPED.to_be_bytes())
 }
 
 impl Early {
@@ -146,7 +167,10 @@ impl Early {
                         .write_all(&ws::frame(ws::PONG, &data, mask()))
                         .map_err(offline)?;
                 }
-                (ws::CLOSE, _) => {
+                (ws::CLOSE, data) => {
+                    if says_stopped(&data) {
+                        self.stopped.store(true, Ordering::SeqCst);
+                    }
                     return Err(Error::Offline("daepilot closed the connection".into()));
                 }
                 _ => {}
@@ -249,6 +273,12 @@ pub struct Inner {
     /// processes to end at the next connect: killed while offline, or started without the app hearing of it
     doomed: Mutex<Vec<String>>,
     on_event: Mutex<Vec<OnEvent>>,
+    /// the user stopped the daemon: it isn't started from here until the app wants something new
+    stopped: Arc<AtomicBool>,
+    /// the version of `Options::program`
+    brought: OnceLock<Option<Version>>,
+    /// when the daemon started that was told of it: once is enough
+    told: AtomicU64,
     state: Mutex<State>,
     changed: Condvar,
 }
@@ -262,6 +292,9 @@ impl Inner {
             tracks: Mutex::default(),
             doomed: Mutex::default(),
             on_event: Mutex::default(),
+            stopped: Arc::default(),
+            brought: OnceLock::new(),
+            told: AtomicU64::new(0),
             state: Mutex::default(),
             changed: Condvar::new(),
         })
@@ -274,6 +307,17 @@ impl Inner {
     pub fn live(&self) -> Result<Arc<Conn>, Error> {
         self.conn()
             .ok_or_else(|| Error::Offline("not connected to daepilot".into()))
+    }
+
+    /// `live`, for a request that starts a stopped daemon if it's a new one. Not waited for.
+    pub fn live_for(&self, method: &str) -> Result<Arc<Conn>, Error> {
+        self.live().inspect_err(|_| {
+            if NEW.contains(&method) {
+                let _state = lock(&self.state);
+                self.stopped.store(false, Ordering::SeqCst);
+                self.changed.notify_all();
+            }
+        })
     }
 
     pub fn on_event(&self, f: OnEvent) {
@@ -357,13 +401,18 @@ impl Inner {
                 self.lose_all();
             }
             // while processes wait for it, looked after often enough to be back before the daemon ends them
-            let nap = if lock(&self.tracks).is_empty() {
-                retry
-            } else {
+            let nap = if !lock(&self.tracks).is_empty() {
                 retry.min(Duration::from_secs(1))
+            } else if self.stopped.load(Ordering::SeqCst) {
+                retry.min(LOOK)
+            } else {
+                retry
             };
             let state = lock(&self.state);
-            let same = |s: &mut State| !s.closed && s.away == away;
+            let stopped = self.stopped.load(Ordering::SeqCst);
+            let same = |s: &mut State| {
+                !s.closed && s.away == away && self.stopped.load(Ordering::SeqCst) == stopped
+            };
             drop(self.changed.wait_timeout_while(state, nap, same));
         }
     }
@@ -467,11 +516,30 @@ impl Inner {
     /// A WebSocket to the daemon, started if none answers.
     fn reach(&self) -> Result<(Early, DaemonInfo), Error> {
         let o = &self.options;
-        let (early, daemon) = match self.knock()? {
+        let mut found = self.knock()?;
+        let brought = o
+            .program
+            .as_deref()
+            .filter(|_| o.start && std::env::var_os("DAEPILOT_BIN").is_none_or(|b| b.is_empty()));
+        if let (Some((_, daemon)), Some(program)) = (&found, brought)
+            && self.told.swap(daemon.started_at, Ordering::SeqCst) != daemon.started_at
+            && self.brings_newer(program, &daemon.version)
+        {
+            drop(found.take());
+            // when it can't be replaced now, or at all, the old one does
+            let _ = home::install(program, &o.home);
+            found = self.knock()?;
+        }
+        let (early, daemon) = match found {
             Some(found) => found,
             None if !o.start => return Err(Error::NoDaemon("no daepilot daemon runs".into())),
+            None if self.stopped.load(Ordering::SeqCst) => {
+                return Err(Error::NoDaemon("daepilot was stopped".into()));
+            }
             None => {
-                home::start(&o.home)?;
+                let installed = brought.map_or(Ok(()), |p| home::install(p, &o.home));
+                // without it, one that was there before will do
+                home::start(&o.home).map_err(|e| installed.err().unwrap_or(e))?;
                 self.knock()?
                     .ok_or_else(|| Error::Offline("the daemon started but doesn't answer".into()))?
             }
@@ -480,6 +548,12 @@ impl Inner {
             check(&early.stream).map_err(Error::Untrusted)?;
         }
         Ok((early, daemon))
+    }
+
+    fn brings_newer(&self, program: &Path, running: &str) -> bool {
+        let version = || home::version(program, &self.options.home);
+        let brought = self.brought.get_or_init(version);
+        brought.as_ref().is_some_and(|b| *b > home::parse(running))
     }
 
     /// A WebSocket to the daemon the files in `home` tell of. None: it isn't there, whoever else may be.
@@ -504,6 +578,7 @@ impl Inner {
                 stream,
                 reader,
                 kept: vec![],
+                stopped: self.stopped.clone(),
             })
             .ok()
             .and_then(|mut e| e.proves(&token, info.port).then_some(e));
@@ -528,7 +603,9 @@ impl Inner {
             stream,
             reader,
             kept,
+            ..
         } = early;
+        self.stopped.store(false, Ordering::SeqCst);
         let _ = reader.get_ref().set_read_timeout(Some(SILENCE));
         let (over, ended) = mpsc::channel();
         let conn = Arc::new(Conn {
@@ -584,7 +661,10 @@ impl Inner {
             match opcode {
                 ws::TEXT => self.message(conn, serde_json::from_slice(&data).unwrap_or_default()),
                 ws::PING => drop(conn.send(ws::PONG, &data)),
-                ws::CLOSE => break,
+                ws::CLOSE => {
+                    self.stopped.store(says_stopped(&data), Ordering::SeqCst);
+                    break;
+                }
                 _ => {}
             }
         }
@@ -684,7 +764,7 @@ impl Inner {
         on_output: OnOutput,
         on_exit: OnExit,
     ) -> Result<Process, Error> {
-        let conn = self.live()?;
+        let conn = self.live_for(method)?;
         let track = Arc::new(Track {
             name: name.into(),
             id: OnceLock::new(),

@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
-import { findBinary } from "./daemon.ts";
+import { findBinary, packaged } from "./daemon.ts";
 import { DaepilotError, hasKind } from "./error.ts";
 import type { JsonSchema } from "./task.ts";
 
@@ -49,7 +49,7 @@ export type ScriptedAgent = (turn: Turn) => unknown;
 export interface TestDaemonOptions {
   /** Default: it answers with the prompt. */
   agent?: ScriptedAgent;
-  /** The `daepilot` program. Default: the one `connect` would start. */
+  /** The `daepilot` program. Default: the one `connect` would install or start. */
   program?: string;
   /**
    * More for the daemon's environment, which its processes and extensions get. Its `PATH` has only Node and what comes
@@ -63,7 +63,8 @@ export interface TestDaemonOptions {
  * a time. After `close` it finds none.
  */
 export async function startTestDaemon(options: TestDaemonOptions = {}): Promise<TestDaemon> {
-  const program = options.program ?? (usual ??= findBinary());
+  // The app's own copy, as `connect` would install it, before an installed one.
+  const program = options.program ?? (usual ??= (!process.env.DAEPILOT_BIN && packaged()) || findBinary());
   const daemon = new TestDaemon(program, options);
   try {
     await daemon._listen();

@@ -414,9 +414,10 @@ dependencies = [
 
 [[package]]
 name = "daepilot"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "daepilot-client",
  "daepilot-protocol",
  "getrandom 0.3.4",
  "jsonschema",
@@ -424,6 +425,7 @@ dependencies = [
  "portable-pty",
  "rustls",
  "rustls-native-certs",
+ "semver",
  "serde",
  "serde_json",
  "sha1 0.10.7",
@@ -434,19 +436,20 @@ dependencies = [
 
 [[package]]
 name = "daepilot-client"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "daepilot-client",
  "daepilot-protocol",
  "portable-pty",
+ "semver",
  "serde",
  "serde_json",
 ]
 
 [[package]]
 name = "daepilot-protocol"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -456,7 +459,7 @@ dependencies = [
 
 [[package]]
 name = "daepilot-relay"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "daepilot",

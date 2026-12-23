@@ -227,7 +227,7 @@ try {
 - `task.cancel()` ends one.
 - A task doesn't outlive the computer, or the daemon: it is then `failed`, with `interrupted`.
 
-When the daemon restarts or was updated, the connection comes back by itself. What you ask meanwhile waits, up to a minute. `daepilot.onState` tells you, if you want to show it. After the state `ended` it doesn't come back: call `connect` again when the user wants something.
+When the daemon restarts or was updated, the connection comes back by itself. What you ask meanwhile waits, up to a minute. When the user stopped the daemon, your app doesn't start it again by itself: what waits fails after a few seconds with `disconnected`, and the daemon starts when your app asks for something new, such as a task or a process. `daepilot.onState` tells you, if you want to show it. After the state `ended` it doesn't come back: call `connect` again when the user wants something.
 
 ## Processes and terminals
 
@@ -402,12 +402,12 @@ test("the user allows a change", async () => {
 
 ## Shipping it
 
-Not there yet: for now the program is the one you built, as above. This is how it will work, and it hasn't been tried in a packed Electron app.
+The SDK brings the daemon's program with it, in a package for each system that npm picks by itself. `connect` puts it into `~/.daepilot/bin` and starts it. All apps of the user share one daemon: a newer one takes the place of an older one as soon as nothing runs in that, and your app works with the older one until then. For an app that runs from `node_modules` there is nothing to do.
 
-The SDK brings the daemon's program with it, in a package for each system that npm picks by itself. `connect` puts it into `~/.daepilot/bin` and starts it, and replaces an older one. All apps of the user share one daemon, the newest. For an app that runs from `node_modules` there is nothing to do.
+These packages aren't on npm yet, so for now the program is the one you built, as above. `scripts/npm.mjs` makes them from programs you built. While `DAEPILOT_BIN` is set, nothing is installed and `program` isn't looked at.
 
 - **Bundled into one file**: the bundler finds the SDK but not the program. Ship `bin/daepilot` (`daepilot.exe` on Windows) from `@daepilot/bin-<platform>-<arch>` beside your app and give `connect` its full path as `program`. The SDK is an ES module for Node; tell the bundler so (`--platform=node` in esbuild).
-- **Electron**: use the SDK in the main process only. The daemon refuses web pages, and a renderer is one. A program can't be run from inside `app.asar`, so unpack it (`asarUnpack` in electron-builder) and give its path:
+- **Electron**: use the SDK in the main process only. The daemon refuses web pages, and a renderer is one. A program can't be run from inside `app.asar`, so unpack it (`asarUnpack` in electron-builder) and give its path. This was tried with the same folders, not yet in a packed Electron app:
 
 ```ts electron
 import { join } from "node:path";

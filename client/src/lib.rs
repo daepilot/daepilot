@@ -4,6 +4,9 @@
 //! let the app in, and connects again after a drop. A process started or opened through it goes on across drops: its
 //! output continues at the byte where it stopped, nothing lost (as far back as the daemon keeps it) and nothing twice.
 //!
+//! A daemon the user stopped isn't started again by itself, only when the app wants something new of it (starts a
+//! process, puts a prompt up). That request still fails with `Error::Offline`; the ones after `Link::Up` don't.
+//!
 //! Output and events are handed over on the connection's reading thread. A callback may send (`write`, `resize`) but
 //! not wait for an answer: a request made there fails.
 
@@ -89,6 +92,9 @@ pub struct Options {
     pub home: PathBuf,
     /// start the daemon when none runs
     pub start: bool,
+    /// The `daepilot` program the app brought with it, installed when there is none or an older one. The daemon is
+    /// started from where it's installed, never from here. Not looked at when `DAEPILOT_BIN` is set.
+    pub program: Option<PathBuf>,
     /// how long the daemon may be out of reach before the app's processes there count as ended
     pub lost_after: Duration,
     pub check: Option<Check>,
@@ -103,6 +109,7 @@ impl Options {
             grants: grants.to_vec(),
             home: default_home(),
             start: true,
+            program: None,
             lost_after: Duration::from_secs(12),
             check: None,
         }
@@ -203,7 +210,7 @@ impl Client {
     ) -> Result<T, Error> {
         let params =
             serde_json::to_value(params).map_err(|e| Error::Refused(Failure::invalid(e)))?;
-        let answer = self.inner.live()?.call(method, params, max)?;
+        let answer = self.inner.live_for(method)?.call(method, params, max)?;
         serde_json::from_value(answer)
             .map_err(|e| Error::Refused(Failure::internal(format!("{method}: {e}"))))
     }

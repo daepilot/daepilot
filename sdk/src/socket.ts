@@ -52,6 +52,8 @@ export interface Handlers {
   event(method: string, params: any): void;
   /** A request from the daemon. */
   request(method: string, params: any): unknown;
+  /** The connection was closed, with this code if one is known. */
+  closed?(code?: number): void;
 }
 
 /** For people: the rest of a relay's address is a long number. */
@@ -136,7 +138,8 @@ export class Socket {
     ws.onmessage = (message) => this.#read(String(message.data));
     ws.onerror = null;
     this.#closed = new Promise((closed) => {
-      ws.onclose = () => {
+      ws.onclose = ({ code }) => {
+        if (!this.#over) handlers.closed?.(code);
         signal.removeEventListener("abort", abort);
         this.#end();
         closed();

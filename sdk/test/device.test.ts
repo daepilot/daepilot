@@ -438,6 +438,34 @@ test("a device that is no longer paired", async () => {
   await waitFor(() => daemon.connections === 0);
 });
 
+test("the user stops the daemon: the device is told, and is back when it runs again", async () => {
+  const device = connected(await paired());
+  const why: string[] = [];
+  device.onState((_, error) => error && why.push(error.message));
+  await device.agents();
+  daemon.port = Number(new URL(daemon.url).port);
+  await daemon.end(4000);
+  // it can't start one, whatever it asks
+  await assert.rejects(device.run("hi"), { kind: "disconnected", message: "daepilot was stopped" });
+  assert.deepEqual([...new Set(why)], ["daepilot was stopped"]);
+  await daemon.start();
+  device.resume();
+  assert.equal((await device.agents()).length, 1);
+});
+
+test("nobody in between can have a task run twice", async () => {
+  const device = connected(await paired());
+  await device.agents();
+  daemon.onRequest = (method) => {
+    if (method !== "task.run") return;
+    daemon.onRequest = () => {};
+    daemon.sealed[0]!.close(1012);
+  };
+  await assert.rejects(device.run("hi"), { kind: "disconnected" });
+  await device.agents();
+  assert.equal(daemon.seen.filter((s) => s.method === "task.run").length, 1);
+});
+
 test("asked before the daemon can be reached, answered when it is", async () => {
   const pairing = await paired();
   daemon.port = Number(new URL(daemon.url).port);

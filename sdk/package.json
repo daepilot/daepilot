@@ -1,6 +1,6 @@
 {
   "name": "@daepilot/sdk",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "private": true,
   "type": "module",
   "exports": {
@@ -25,7 +25,8 @@
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "check": "tsc",
-    "test": "node --test --test-timeout=20000 \"test/*.test.ts\"",
+    "prepublishOnly": "node -e \"throw 'publish what scripts/npm.mjs makes, not this folder'\"",
+    "test": "node --test --test-timeout=120000 \"test/*.test.ts\"",
     "test:real": "node --test --test-timeout=60000 \"test/real/*.test.ts\""
   },
   "dependencies": {

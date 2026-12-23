@@ -13,6 +13,9 @@ Version 1. The types are in `protocol/src/lib.rs`; this file says what they mean
 - Requests of one connection are handled in order, except slow ones, which answer when they are done.
 - A handshake with an `Origin` header is refused: web pages can't talk to the daemon.
 - A close frame is answered with one, then the socket is closed.
+- A daemon that ends closes with 4000 when the user stopped it, with 1012 when a newer one takes its place, else with 1001. After a crash there is no close frame.
+- After 4000 a client doesn't start the daemon again by itself. It takes up one that runs, and starts one only when its app asks for something new: `task.run`, `process.start`, `approval.ask`, `extension.install`, `extension.start`, `extension.call`, `remote.enable`, `remote.invite`, or is started again itself.
+- Through a sealed connection the close code comes from whoever is in between. A device takes 4000 as a reason to show, and never sends a request again because of 1012.
 - The daemon pings every 30 s. A client that hears nothing for 90 s reconnects. A client that doesn't read is dropped.
 - A frame is at most 16 MB, and 64 KB before `hello`. At most 256 connections from this computer, 32 from Tailscale, 32 from private networks and 32 through a relay may be waiting for their `hello`; the next one is hung up on.
 
@@ -25,6 +28,8 @@ Version 1. The types are in `protocol/src/lib.rs`; this file says what they mean
 | `daemon.json` | `{pid, port, version, protocol, startedAt}` |
 | `daemon.token` | the daemon's own token, readable by this user only |
 | `daemon.lock`, `daemon.log` | one daemon per home; its log |
+| `bin/daepilot[.exe]`, `install.lock` | the installed program; one install at a time |
+| `bin/daepilotw.exe` | Windows, with autostart on: starts the daemon without a console window |
 | `apps.json` | registered apps: id, name, executable, grants, SHA-256 of the token |
 | `clients/<app>.token` | where the SDKs keep an app's token, readable by this user only |
 | `tasks/<app>/<id>.json` | tasks and their answers |
@@ -44,9 +49,11 @@ After a crash `daemon.json` stays, and any program, another user's too, may list
 
 ### Installing
 
-`daepilot install` puts the program that is run into `<home>/bin`, unless a newer one is there (versions compared as semver), and prints the path. When an older daemon runs, it is told to stop once nothing runs, and the new one starts in its place. An app brings the program with it: the TypeScript SDK in `@daepilot/bin-<platform>-<arch>`, the Rust client by a path the app gives. Before starting the daemon, or when the one that runs is older than what it brought, a client runs `install` of its own copy. `DAEPILOT_BIN` turns this off.
+`daepilot install` puts the program that is run into `<home>/bin`, unless that version or a newer one is there (versions compared as semver), and prints the path. A link in the way is replaced, not followed; a folder is an error. When an older daemon runs, it is told to make room (`daemon.stop` with `restart`): it goes on, new work included, until nothing runs, then it stops and starts the installed one. `install` waits for that only when nothing runs; else the old daemon stays in use meanwhile, by the app that installed too.
 
-`daepilot autostart on|off|status`: start with the computer, for this user, without administrator rights.
+An app brings the program with it: the TypeScript SDK in `@daepilot/bin-<platform>-<arch>` or by a path the app gives (`connect({ program })`), the Rust client by a path (`Options::program`). Before starting the daemon, or when the one that runs is older than what it brought, a client runs `install` of its own copy. When that fails it goes on with what is there. `DAEPILOT_BIN` turns this off.
+
+`daepilot autostart on|off|status`: start the installed program when the user logs in, without administrator rights: a value under the user's `Run` key on Windows, a LaunchAgent on macOS, a systemd user unit on Linux or, on a desktop that doesn't tell systemd about itself, an XDG autostart entry. Each home has an entry of its own.
 
 ## Before `hello`
 
@@ -81,11 +88,13 @@ What the token protects against: other users of the computer, web pages, and an 
 | Method | Params | Result |
 |---|---|---|
 | `daemon.status` | `{}` | `{version, protocol, pid, startedAt, connections, busy, draining, cannotAsk}`; `cannotAsk`: why nobody can be asked for consent there, or null |
-| `daemon.stop` (command line) | `{whenIdle}` | `{}` |
+| `daemon.stop` (command line) | `{whenIdle, restart}` | `{}` |
 | `app.list` (command line) | `{}` | `{apps: [{app, name, exe, grants, connected}]}` |
 | `app.remove` (command line) | `{app}` | `{}` |
 
-`whenIdle`: stops once nothing is running. Until then new work gets `draining`.
+- `whenIdle`: stops once nothing is running. Until then new work gets `draining`.
+- `restart`: the same, but new work is taken until then, and the installed program starts in its place. A stop without it wins.
+- The command line says `hello` with the protocol number in `daemon.json`: `daemon.prove`, its `hello`, `daemon.status` and `daemon.stop` stay the same in every version, so a newer program can replace any older daemon.
 
 ## Processes: `process`
 

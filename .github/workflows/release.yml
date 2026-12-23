@@ -1,0 +1,129 @@
+# Builds everything a release is made of and puts it in a draft. Publishing, here or on npm, is done by hand.
+name: release
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  RUST: "1.99.1"
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { name: win32-x64, target: x86_64-pc-windows-msvc, os: windows-latest }
+          - { name: win32-arm64, target: aarch64-pc-windows-msvc, os: windows-latest }
+          - { name: darwin-x64, target: x86_64-apple-darwin, os: macos-latest }
+          - { name: darwin-arm64, target: aarch64-apple-darwin, os: macos-latest }
+          # The oldest there is: the program needs this glibc or a newer one.
+          - { name: linux-x64, target: x86_64-unknown-linux-gnu, os: ubuntu-22.04 }
+          - { name: linux-arm64, target: aarch64-unknown-linux-gnu, os: ubuntu-22.04-arm }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      NAME: ${{ matrix.name }}
+      TARGET: ${{ matrix.target }}
+      EXE: ${{ startsWith(matrix.name, 'win32') && '.exe' || '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust
+        run: |
+          rustup toolchain install "$RUST" --profile minimal --target "$TARGET"
+          rustup default "$RUST"
+      - name: Build
+        run: |
+          # Windows: runs where the Visual C++ runtime isn't installed.
+          if [ -n "$EXE" ]; then export RUSTFLAGS="-Ctarget-feature=+crt-static"; fi
+          cargo build --locked --release --package daepilot --target "$TARGET"
+          mkdir programs
+          cp "target/$TARGET/release/daepilot$EXE" "programs/daepilot-$NAME$EXE"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: program-${{ matrix.name }}
+          path: programs/
+          if-no-files-found: error
+
+  pack:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: program-*
+          path: programs
+          merge-multiple: true
+      - name: Version
+        id: version
+        run: |
+          version=$(node scripts/version.mjs)
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "The tag is $GITHUB_REF_NAME, the version $version."
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: SDK
+        working-directory: sdk
+        run: |
+          npm ci
+          npm run build
+      - name: npm packages
+        run: |
+          # Artifacts lose it on their way.
+          chmod +x programs/*
+          node scripts/npm.mjs programs packages
+          mkdir npm
+          for package in packages/*; do npm pack "./$package" --pack-destination npm; done
+      - name: Checksums
+        working-directory: programs
+        run: |
+          sha256sum daepilot-* > SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm
+          path: npm/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: programs/
+          if-no-files-found: error
+
+  draft:
+    needs: pack
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: release
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.pack.outputs.version }}
+        run: gh release create "v$VERSION" --draft --target "$GITHUB_SHA" --title "v$VERSION" --notes "" release/*

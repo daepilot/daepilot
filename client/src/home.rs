@@ -1,14 +1,17 @@
 //! The daemon's files, and starting it.
 
 use crate::Error;
+use semver::Version;
 use serde::Deserialize;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 /// How long `daepilot daemon start` may take.
 const START_MAX: Duration = Duration::from_secs(20);
+/// `daepilot install`: another one may be at work, a virus scanner looks at the new program, the old daemon ends.
+const INSTALL_MAX: Duration = Duration::from_secs(60);
 
 /// `daemon.json`.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -90,14 +93,36 @@ pub fn write_token(path: &Path, token: &str) -> std::io::Result<()> {
 /// Runs `daepilot daemon start`, which returns once a daemon answers.
 pub fn start(home: &Path) -> Result<(), Error> {
     let bin = binary(home).ok_or_else(|| Error::NoDaemon("daepilot isn't installed".into()))?;
-    let failed =
-        |e: &dyn std::fmt::Display| Error::NoDaemon(format!("{} daemon start: {e}", bin.display()));
-    let mut cmd = Command::new(&bin);
-    // no pipes: the daemon would hold them open
-    cmd.args(["daemon", "start"])
+    run(&bin, &["daemon", "start"], home, START_MAX).map(drop)
+}
+
+/// Runs the `install` of a program the app brought: afterwards it's in `home`, or a newer one is.
+pub fn install(program: &Path, home: &Path) -> Result<(), Error> {
+    run(program, &["install"], home, INSTALL_MAX).map(drop)
+}
+
+/// The version of a program the app brought.
+pub fn version(program: &Path, home: &Path) -> Option<Version> {
+    let said = run(program, &["--version"], home, INSTALL_MAX).ok()?;
+    Some(parse(said.trim().strip_prefix("daepilot ")?))
+}
+
+/// One that can't be read is older than any.
+pub fn parse(version: &str) -> Version {
+    Version::parse(version).unwrap_or(Version::new(0, 0, 0))
+}
+
+fn run(bin: &Path, args: &[&str], home: &Path, max: Duration) -> Result<String, Error> {
+    let failed = |e: &dyn std::fmt::Display| {
+        Error::NoDaemon(format!("{} {}: {e}", bin.display(), args.join(" ")))
+    };
+    // a daemon must not hold a pipe of ours open; one that says its version starts none
+    let says = args == ["--version"];
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
         .env("DAEPILOT_HOME", home)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(if says { Stdio::piped() } else { Stdio::null() })
         .stderr(Stdio::null());
     #[cfg(windows)]
     {
@@ -109,9 +134,9 @@ pub fn start(home: &Path) -> Result<(), Error> {
     let began = Instant::now();
     loop {
         match child.try_wait().map_err(|e| failed(&e))? {
-            Some(status) if status.success() => return Ok(()),
+            Some(status) if status.success() => break,
             Some(status) => return Err(failed(&status)),
-            None if began.elapsed() > START_MAX => {
+            None if began.elapsed() > max => {
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(failed(&"no answer"));
@@ -119,6 +144,11 @@ pub fn start(home: &Path) -> Result<(), Error> {
             None => std::thread::sleep(Duration::from_millis(30)),
         }
     }
+    let mut said = String::new();
+    if let Some(out) = child.stdout.take() {
+        let _ = out.take(200).read_to_string(&mut said);
+    }
+    Ok(said)
 }
 
 #[cfg(test)]

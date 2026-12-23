@@ -1,69 +1,107 @@
 import { execFile, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { homedir, userInfo } from "node:os";
 import { delimiter, dirname, isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
 import { DaepilotError, hasKind } from "./error.ts";
 import { proveDaemon } from "./proof.ts";
 import { Socket, type Handlers } from "./socket.ts";
+import { VERSION } from "./version.ts";
 
 const START_MS = 30_000;
+/** Another install may be at work, a virus scanner looks at the new program, the old daemon ends. */
+const INSTALL_MS = 60_000;
 const windows = process.platform === "win32";
 
 export function daepilotHome(): string {
   return process.env.DAEPILOT_HOME || join(homedir(), ".daepilot");
 }
 
-/** Connects to the running daemon. With `start` it is started when nothing answers. */
-export async function reach(start: boolean, handlers: Handlers, signal: AbortSignal): Promise<Socket> {
+/** When the daemon started that was last told of a newer program: once is enough. */
+let told: unknown;
+
+/**
+ * Connects to the running daemon. With `start` it is started when nothing answers, and `program`, or else the one of
+ * the package for this computer, is installed when it is newer than what is there.
+ */
+export async function reach(start: boolean, handlers: Handlers, signal: AbortSignal, program?: string): Promise<Socket> {
+  const brought = start && !process.env.DAEPILOT_BIN ? (program ?? packaged()) : undefined;
+  const { version, startedAt } = await runningInfo();
+  // `install` compares versions itself. The package has the SDK's, which saves asking it.
+  if (brought && startedAt !== undefined && startedAt !== told && (program || version !== VERSION)) {
+    told = startedAt;
+    // Can't it be replaced now, the one that runs does.
+    await install(brought).catch(() => {});
+  }
   try {
     return await openRunning(handlers, signal);
   } catch (error) {
     if (!start || signal.aborted || !hasKind(error, "disconnected")) throw error;
   }
-  await startDaemon();
+  const failed = brought && (await install(brought).then(() => undefined, (error: unknown) => error));
+  try {
+    await run(findBinary(), ["daemon", "start"], START_MS);
+  } catch (error) {
+    throw failed ?? error;
+  }
   return openRunning(handlers, signal);
 }
 
+const infoFile = () => join(daepilotHome(), "daemon.json");
+
+/** Empty: none runs, or the file is half written. After a crash it is still there. */
+async function runningInfo(): Promise<{ port?: unknown; version?: unknown; startedAt?: unknown }> {
+  try {
+    return JSON.parse(await readFile(infoFile(), "utf8")) ?? {};
+  } catch {
+    return {};
+  }
+}
+
 async function openRunning(handlers: Handlers, signal: AbortSignal): Promise<Socket> {
-  const file = join(daepilotHome(), "daemon.json");
   // Written in this order.
   const key = await daemonToken().catch(() => "");
-  const text = await readFile(file, "utf8").catch(() => "");
-  let port: unknown;
-  try {
-    port = JSON.parse(text).port;
-  } catch {
-    // none, or half written: the same as no daemon
-  }
-  if (typeof port !== "number" || !key) throw new DaepilotError("disconnected", `no running daemon in ${file}`);
+  const { port } = await runningInfo();
+  if (typeof port !== "number" || !key) throw new DaepilotError("disconnected", `no running daemon in ${infoFile()}`);
   return Socket.open(`ws://127.0.0.1:${port}/v1`, handlers, signal, proveDaemon(key, port));
 }
 
+const programName = windows ? "daepilot.exe" : "daepilot";
+
 export function findBinary(): string {
   if (process.env.DAEPILOT_BIN) return process.env.DAEPILOT_BIN;
-  const name = windows ? "daepilot.exe" : "daepilot";
   // PATH is searched here because Windows would look in the current folder first.
   const folders = (process.env.PATH ?? "").split(delimiter).filter(isAbsolute);
-  const found = [join(daepilotHome(), "bin"), ...folders].map((f) => join(f, name)).find((f) => existsSync(f));
+  const found = [join(daepilotHome(), "bin"), ...folders].map((f) => join(f, programName)).find((f) => existsSync(f));
   if (!found) throw new DaepilotError("daemon_missing", "daepilot is not installed on this computer");
   return found;
 }
 
-/** `daepilot daemon start` returns once the daemon answers. */
-function startDaemon(): Promise<void> {
-  const binary = findBinary();
+/** The program npm installed with the SDK. None: no package for this computer, or the app is packed without it. */
+export function packaged(): string | undefined {
+  try {
+    const name = `@daepilot/bin-${process.platform}-${process.arch}`;
+    return createRequire(import.meta.url).resolve(`${name}/bin/${programName}`);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Puts the program in the daemon's folder, unless that version or a newer one is there. */
+function install(program: string): Promise<void> {
+  return run(program, ["install"], INSTALL_MS);
+}
+
+function run(binary: string, args: string[], maxMs: number): Promise<void> {
   return new Promise((resolve, reject) => {
     const fail = (why: string) => {
       clearTimeout(timer);
-      reject(new DaepilotError("daemon_missing", `${binary} daemon start: ${why}`));
+      reject(new DaepilotError("daemon_missing", `${binary} ${args.join(" ")}: ${why}`));
     };
-    const child = spawn(binary, ["daemon", "start"], {
-      stdio: ["ignore", "ignore", "pipe"],
-      windowsHide: true,
-    });
-    const timer = setTimeout(() => child.kill(), START_MS);
+    const child = spawn(binary, args, { stdio: ["ignore", "ignore", "pipe"], windowsHide: true });
+    const timer = setTimeout(() => child.kill(), maxMs);
     let said = "";
     child.stderr.setEncoding("utf8").on("data", (text: string) => (said += text));
     child.on("error", (error) => fail(error.message));

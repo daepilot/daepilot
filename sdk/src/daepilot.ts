@@ -107,8 +107,9 @@ export class Daepilot {
    * - `connected`: also after each reconnect. Events of the time between are not made up for, so lists the app shows are
    *   to be asked for again.
    * - `connecting`: with the reason after each try that failed.
-   * - `ended`: it won't come back; `connect` makes a new one. With `closed` the app called `close()`; with `consent_denied` the user removed the
-   *   app and said no when it asked again; with `unauthorized` a device is no longer paired.
+   * - `ended`: it won't come back; `connect` makes a new one. With `closed` the app called `close()`; with
+   *   `consent_denied` the user removed the app and said no when it asked again; with `unauthorized` a device is no
+   *   longer paired.
    */
   onState(listener: (state: ConnectionState, why?: DaepilotError) => void): () => void {
     return this.#onState.add(listener);
@@ -280,6 +281,7 @@ export class Extensions {
 
   /** Asks the extension itself, once it has started. `unsupported` when it doesn't run. */
   async call<T = unknown>(name: string, method: string, params: unknown = {}): Promise<T> {
+    this.#link.restart();
     if (!this.#running.has(name)) await this.#started((await this.list()).find((e) => e.name === name));
     return this.#link.request("extension.call", { name, method, params });
   }

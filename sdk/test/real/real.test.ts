@@ -241,17 +241,22 @@ describe("against the real daemon and relay", { skip: unready }, () => {
       const done = await device.run("say before");
       assert.equal(await done.result(), "before");
       const running = await device.run("wait on and on");
-      const result = running.result();
-      const failed = assert.rejects(result, { kind: "interrupted" });
+      const failed = assert.rejects(running.result(), { kind: "interrupted" });
       await device.process.start({ name: "p", command: [process.execPath, "-e", "setInterval(() => {}, 1000)"], keep: true });
       await until(async () => (await running.info()).text);
 
       await daemon.stop({ crash });
       await until(() => device.state === "connecting");
       const asked = daemon.asked.length;
-      const tasks = device.tasks();
+      if (!crash) {
+        // What waits is told soon, through the relay too, and the app doesn't start it again.
+        await assert.rejects(device.tasks(), { kind: "disconnected", message: "daepilot was stopped" });
+        await assert.rejects(daepilot.tasks(), { kind: "disconnected", message: "daepilot was stopped" });
+      }
+      const tasks = crash && device.tasks();
       await daemon.start();
-      assert.deepEqual((await tasks).map((t) => [t.id, t.state]), [[running.id, "failed"], [done.id, "done"]]);
+      await until(() => device.state === "connected");
+      assert.deepEqual((await (tasks || device.tasks())).map((t) => [t.id, t.state]), [[running.id, "failed"], [done.id, "done"]]);
       await failed;
       assert.deepEqual(await device.process.list(), []);
       assert.equal(await (await daepilot.run("say after")).result(), "after");

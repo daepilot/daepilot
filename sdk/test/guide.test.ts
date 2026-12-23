@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
@@ -14,15 +13,10 @@ const ELECTRON = `declare module "electron" {
 }
 declare namespace NodeJS { interface Process { resourcesPath: string } }`;
 
-/** `connect({ program })` comes with the daemon's packages. Until then this block can't be checked. */
-const early = !/^ {2}program\?:/m.test(readFileSync(new URL("../src/client.ts", import.meta.url), "utf8"));
-
-test("the code in the guide fits the SDK", (t) => {
+test("the code in the guide fits the SDK", () => {
   const files = new Map([[`${here}guide-electron.d.ts`, ELECTRON]]);
   for (const { language, name, code } of blocks) {
-    if (language !== "ts") continue;
-    if (name === "electron" && early) t.diagnostic("not checked: electron, there is no `program` in ConnectOptions yet");
-    else files.set(`${here}guide-${name}.ts`, `${code}\nexport {};\n`);
+    if (language === "ts") files.set(`${here}guide-${name}.ts`, `${code}\nexport {};\n`);
   }
   assert.ok(files.size > 10);
 

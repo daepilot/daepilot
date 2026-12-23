@@ -197,7 +197,7 @@ describe("the code in docs/guide.md, run", { skip: unready }, () => {
   });
 
   after(() => {
-    // Electron isn't here.
+    // That one is in test/install.test.ts.
     const all = blocks.filter(({ name }) => name && name !== "electron").map(({ name }) => name);
     assert.deepEqual([...ran].sort(), all.sort());
   });
