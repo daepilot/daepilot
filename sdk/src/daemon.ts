@@ -166,10 +166,22 @@ export async function saveToken(app: string, token: string): Promise<void> {
     await writeFile(draft, "", { mode: 0o600 });
     if (windows) await onlyOwner(draft);
     await writeFile(draft, token);
-    await rename(draft, file);
+    await replace(draft, file);
   } catch (error) {
     await rm(draft, { force: true });
     throw new DaepilotError("internal", `can't save the app's token in ${file}: ${(error as Error).message}`);
+  }
+}
+
+/** Windows refuses while the app's other copy or a virus scanner has the old one open. */
+async function replace(draft: string, file: string): Promise<void> {
+  for (let tries = 0; ; tries++) {
+    try {
+      return await rename(draft, file);
+    } catch (error) {
+      if (!windows || tries === 20 || !["EPERM", "EACCES", "EBUSY"].includes((error as { code: string }).code)) throw error;
+      await new Promise((done) => setTimeout(done, 10));
+    }
   }
 }
 
