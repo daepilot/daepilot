@@ -131,6 +131,8 @@ function addApproval(from: Device, { id, tool, input, canAlways }: Approval): vo
         await from.approvals.answer(id, choice);
         settle(id, choice);
       } catch (error) {
+        // Answered at the computer just before: `onResolved` tells how.
+        if (error instanceof DaepilotError && error.kind === "not_found") return;
         buttons.replaceChildren(make("p", "error", say(error)));
       }
     };
