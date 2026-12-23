@@ -2,6 +2,7 @@
 
 use super::pi::SESSION;
 use crate::safe;
+use crate::server::apps::valid_id;
 use crate::server::files;
 use daepilot_protocol::Task;
 use serde::{Deserialize, Serialize};
@@ -41,28 +42,19 @@ pub fn new_id() -> String {
 }
 
 /// An app's folder name: its id; for an extension (`ext:<name>`) and the command line (empty) one with a `+`, which no
-/// app id has. None: not an id, or a name Windows keeps for itself. The server checks ids too; a path is never built from
-/// anything else.
+/// app id has. None: not an id. The server looked already; a path is never built from anything else.
 fn folder_name(app: &str) -> Option<String> {
-    let edge = |b: Option<&u8>| b.is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
     if app.is_empty() {
         return Some("+cli".into());
     }
     if let Some(name) = app.strip_prefix("ext:") {
-        let ok = |b: &u8| edge(Some(b)) || b"_-".contains(b);
-        let fits =
-            name.len() <= 64 && edge(name.as_bytes().first()) && name.as_bytes().iter().all(ok);
-        return fits.then(|| format!("ext+{name}"));
+        let edge = |b: &u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+        let ok = |b: &u8| edge(b) || b"_-".contains(b);
+        let name = name.as_bytes();
+        let fits = name.len() <= 64 && name.first().is_some_and(edge) && name.iter().all(ok);
+        return fits.then(|| app.replacen(':', "+", 1));
     }
-    let (id, stem) = (app.as_bytes(), app.split('.').next().unwrap_or(""));
-    let device = ["con", "prn", "aux", "nul"].contains(&stem)
-        || (stem.len() == 4
-            && ["com", "lpt"].iter().any(|d| stem.starts_with(d))
-            && stem.as_bytes()[3].is_ascii_digit());
-    let ok = |b: &u8| edge(Some(b)) || b"._-".contains(b);
-    let fits =
-        id.len() <= 64 && edge(id.first()) && edge(id.last()) && id.iter().all(ok) && !device;
-    fits.then(|| app.into())
+    valid_id(app).then(|| app.into())
 }
 
 /// After a task's id: the folder its agent keeps its things in.
