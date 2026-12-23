@@ -122,8 +122,10 @@ fn a_busy_daemon_goes_on_until_it_is_idle() {
     two.call("process.kill", json!({ "name": "b" })).unwrap();
     p.runs(VERSION);
     assert_eq!(goodbye(two), 1012);
-    let log = p.home.log();
-    assert_eq!(log.matches("started: pid").count(), 2, "{log}");
+    // (it says so after `daemon.json` is there)
+    let starts = || p.home.log().matches("started: pid").count();
+    wait_for("the second start", || starts() >= 2);
+    assert_eq!(starts(), 2);
 }
 
 /// The older one was being started while the newer was installed, so the install found none to tell.
