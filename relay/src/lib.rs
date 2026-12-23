@@ -286,17 +286,20 @@ async fn connection(relay: Arc<Relay>, tcp: TcpStream, from: SocketAddr) {
         refused();
         return;
     }
+    // before a word is said, or one address could take all of `waiting`. Behind a proxy it's known only after that
+    let place = (!relay.options.proxy).then(|| Place::of(&relay, from.ip()));
+    if matches!(place, Some(None)) {
+        refused();
+        return;
+    }
     let _ = tcp.set_nodelay(true);
     // apart, so that what the handshake needs is gone after it
     let opened = Box::pin(timeout(SOON, open(&relay, tcp)));
     let Ok(Ok(Some((ws, path, forwarded)))) = opened.await else {
         return;
     };
-    let ip = match forwarded.filter(|_| relay.options.proxy) {
-        Some(ip) => ip,
-        None => from.ip(),
-    };
-    let Some(place) = Place::of(&relay, ip) else {
+    let caller = || Place::of(&relay, forwarded.unwrap_or(from.ip()));
+    let Some(place) = place.flatten().or_else(caller) else {
         refused();
         return ws.close(4429).await;
     };
