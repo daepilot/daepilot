@@ -1,4 +1,6 @@
 // The page for the phone: node serve.ts [--lan] [--port 8080]
+// With --lan it is plain HTTP: somebody in the same network could change the page on its way, and so get what is typed
+// into it and the pairing. Only for trying it out at home; a real page comes over https.
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { networkInterfaces } from "node:os";
@@ -40,4 +42,5 @@ server.listen(Number(values.port), values.lan ? "0.0.0.0" : "127.0.0.1", () => {
   const outside = addresses.filter((a) => a.family === "IPv4" && !a.internal).map((a) => a.address);
   const { port } = server.address() as { port: number };
   for (const host of ["127.0.0.1", ...(values.lan ? outside : [])]) console.log(`http://${host}:${port}/`);
+  if (values.lan) console.log("Plain HTTP: somebody in this network could change the page on its way. Use it at home, to try it out.");
 });
