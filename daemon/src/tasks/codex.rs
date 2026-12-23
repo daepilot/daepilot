@@ -234,7 +234,7 @@ impl Talk<'_> {
         // (one that is saved is in the user's own list of conversations, prompts and all, for good)
         let mut params = json!({
             "cwd": folder, "approvalPolicy": "untrusted", "sandbox": "read-only",
-            "ephemeral": true, "experimentalRawEvents": true,
+            "ephemeral": true, "experimentalRawEvents": true, "approvalsReviewer": "user",
         });
         if self.job.folder.is_some() {
             // else the project's own settings count
@@ -383,6 +383,10 @@ impl Peer for Heard {
                     "Codex typed into a program without asking and was ended",
                 ));
             }
+            "item/fileChange/patchUpdated" => {
+                let id = params["itemId"].as_str().unwrap_or("");
+                self.changes.insert(id.into(), params["changes"].clone());
+            }
             "item/agentMessage/delta" => {
                 let id = params["itemId"].as_str().unwrap_or("");
                 if id != self.message {
@@ -414,18 +418,29 @@ impl Peer for Heard {
             rpc.unknown(id);
             return Ok(());
         }
-        let (tool, given) = match method {
+        // `seen`: the person can tell what a yes is to, and it is only to this
+        let (tool, seen, given) = match method {
             "item/commandExecution/requestApproval" => (
                 "Command",
-                json!({ "command": params["command"], "cwd": params["cwd"], "reason": params["reason"] }),
+                params["command"].is_string()
+                    && matches!(params["kind"].as_str(), None | Some("command")),
+                shown(
+                    params,
+                    &[
+                        "command",
+                        "cwd",
+                        "reason",
+                        "additionalPermissions",
+                        "networkApprovalContext",
+                    ],
+                ),
             ),
             "item/fileChange/requestApproval" => {
                 let id = params["itemId"].as_str().unwrap_or("");
-                let changes = self.changes.get(id).cloned();
-                (
-                    "Edit",
-                    json!({ "changes": changes, "reason": params["reason"] }),
-                )
+                let mut given = shown(params, &["reason"]);
+                given["changes"] = json!(self.changes.get(id));
+                let once = params["grantRoot"].is_null();
+                ("Edit", once && !given["changes"].is_null(), given)
             }
             // more rights, or something to choose: nobody is asked
             "item/permissions/requestApproval" => {
@@ -451,14 +466,19 @@ impl Peer for Heard {
             yes: json!({ "decision": "accept" }),
             no: json!({ "decision": "decline" }),
         };
-        // (a change nobody can see isn't asked for)
-        if self.in_folder && !(tool == "Edit" && given["changes"].is_null()) {
+        if self.in_folder && seen {
             rpc.put(q, tool.into(), given);
         } else {
             rpc.answer(q, false);
         }
         Ok(())
     }
+}
+
+/// What the person is shown of a question: those of its parts that are there.
+fn shown(params: &Value, parts: &[&str]) -> Value {
+    let there = parts.iter().filter(|p| !params[**p].is_null());
+    there.map(|p| (p.to_string(), params[*p].clone())).collect()
 }
 
 /// Why it failed, by its own category when that says more.

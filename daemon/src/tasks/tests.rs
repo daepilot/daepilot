@@ -844,6 +844,23 @@ fn codex_asks_in_a_folder() {
         (a[1].1.tool.as_str(), &a[1].1.input["changes"][0]["diff"]),
         ("Edit", &json!("+x"))
     );
+    // it is shown as it is by now, and with all it brings
+    let edit =
+        "tool Edit {\"changes\":[{\"path\":\"a\"}],\"then\":[{\"path\":\"a\",\"diff\":\"+y\"}]}";
+    assert_eq!(ask(edit), "allowed");
+    assert_eq!(
+        ask("tool Command {\"command\":\"ls\",\"additionalPermissions\":{\"network\":1}}"),
+        "allowed"
+    );
+    let a = asked();
+    assert_eq!(a[0].1.input["changes"][0]["diff"], "+y");
+    assert_eq!(a[1].1.input["additionalPermissions"]["network"], 1);
+    // more than this once, or something else than a command
+    let all = "tool Edit {\"changes\":[{\"path\":\"a\"}],\"grantRoot\":\"/\"}";
+    assert_eq!(ask(all), "denied");
+    let typed = "tool Command {\"command\":\"python\",\"kind\":\"writeStdin\"}";
+    assert_eq!(ask(typed), "denied");
+    assert_eq!(ask("tool Command {}"), "denied");
     // a change nobody can see, and what isn't a question of yes or no
     assert_eq!(ask("tool Edit {}"), "denied");
     assert_eq!(ask("tool item/permissions/requestApproval {}"), "denied");

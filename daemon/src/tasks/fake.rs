@@ -658,6 +658,10 @@ fn codex_turn(act: &Act, turn: &str) {
             };
             let item = json!({ "type": kind, "id": "i1", "changes": input["changes"] });
             tell("item/started", json!({ "item": item }));
+            if input["then"].is_array() {
+                let new = json!({ "itemId": "i1", "changes": input["then"] });
+                tell("item/fileChange/patchUpdated", new);
+            }
             let mut ask = input.clone();
             ask["itemId"] = json!("i1");
             put(json!({ "id": 77, "method": method, "params": ask }));
