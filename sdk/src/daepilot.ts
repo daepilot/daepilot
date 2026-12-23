@@ -232,6 +232,7 @@ export class Remote {
     return this.#link.request("remote.enable", options, ({ remote }) => remote);
   }
 
+  /** Closes every device's connection. They stay paired; `lan` and `relay` are to be given again to `enable`. */
   disable(): Promise<RemoteInfo> {
     return this.#link.request("remote.disable", {}, ({ remote }) => remote);
   }

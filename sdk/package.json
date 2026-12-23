@@ -21,7 +21,8 @@
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "check": "tsc",
-    "test": "node --test --test-timeout=20000 \"test/*.test.ts\""
+    "test": "node --test --test-timeout=20000 \"test/*.test.ts\"",
+    "test:real": "node --test --test-timeout=60000 \"test/real/*.test.ts\""
   },
   "dependencies": {
     "@noble/ciphers": "^2.5.0",
