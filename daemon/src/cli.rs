@@ -287,6 +287,12 @@ fn serve(home: &Path, named: bool, file: Option<PathBuf>) -> Result<String, Stri
 
 fn stop(home: &Path, when_idle: bool) -> Result<String, String> {
     if !files::lock_held(home) {
+        // after a crash an app is about to start it again
+        if home.is_dir()
+            && let Ok(Some(_alone)) = files::take_lock(home)
+        {
+            let _ = safe::create(&files::stopped_file(home));
+        }
         return Err(NOT_RUNNING.into());
     }
     let mut link = Link::open(home)?;

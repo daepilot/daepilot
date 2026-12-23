@@ -275,6 +275,8 @@ pub struct Inner {
     on_event: Mutex<Vec<OnEvent>>,
     /// the user stopped the daemon: it isn't started from here until the app wants something new
     stopped: Arc<AtomicBool>,
+    /// the app wants something new since there is no connection, or was just started: a stop doesn't hold for that
+    wanted: AtomicBool,
     /// the version of `Options::program`
     brought: OnceLock<Option<Version>>,
     /// when the daemon started that was told of it: once is enough
@@ -293,6 +295,7 @@ impl Inner {
             doomed: Mutex::default(),
             on_event: Mutex::default(),
             stopped: Arc::default(),
+            wanted: AtomicBool::new(true),
             brought: OnceLock::new(),
             told: AtomicU64::new(0),
             state: Mutex::default(),
@@ -315,6 +318,7 @@ impl Inner {
             if NEW.contains(&method) {
                 let _state = lock(&self.state);
                 self.stopped.store(false, Ordering::SeqCst);
+                self.wanted.store(true, Ordering::SeqCst);
                 self.changed.notify_all();
             }
         })
@@ -533,7 +537,7 @@ impl Inner {
         let (early, daemon) = match found {
             Some(found) => found,
             None if !o.start => return Err(Error::NoDaemon("no daepilot daemon runs".into())),
-            None if self.stopped.load(Ordering::SeqCst) => {
+            None if self.is_stopped() => {
                 return Err(Error::NoDaemon("daepilot was stopped".into()));
             }
             None => {
@@ -548,6 +552,14 @@ impl Inner {
             check(&early.stream).map_err(Error::Untrusted)?;
         }
         Ok((early, daemon))
+    }
+
+    /// By the user, as the daemon said or, if this wasn't connected then, left in a file.
+    fn is_stopped(&self) -> bool {
+        if !self.wanted.load(Ordering::SeqCst) && home::stopped(&self.options.home) {
+            self.stopped.store(true, Ordering::SeqCst);
+        }
+        self.stopped.load(Ordering::SeqCst)
     }
 
     fn brings_newer(&self, program: &Path, running: &str) -> bool {
@@ -606,6 +618,7 @@ impl Inner {
             ..
         } = early;
         self.stopped.store(false, Ordering::SeqCst);
+        self.wanted.store(false, Ordering::SeqCst);
         let _ = reader.get_ref().set_read_timeout(Some(SILENCE));
         let (over, ended) = mpsc::channel();
         let conn = Arc::new(Conn {

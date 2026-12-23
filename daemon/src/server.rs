@@ -158,6 +158,10 @@ impl Server {
     }
 
     fn stop_now(&self) {
+        // before anybody is turned away. Its answer is of no use: a full disk doesn't keep the daemon running
+        if self.goodbye() == daepilot_protocol::CLOSE_STOPPED {
+            let _ = safe::create(&files::stopped_file(&self.home));
+        }
         self.draining.store(true, Ordering::SeqCst);
         *lock(&self.stop) = true;
         self.stopped.notify_all();
@@ -306,6 +310,7 @@ pub struct Daemon {
 pub fn serve(home: &Path, options: Options) -> Result<Daemon, Refused> {
     safe::create_dir(home)?;
     let held = files::take_lock(home)?.ok_or(Refused::Running)?;
+    let _ = std::fs::remove_file(files::stopped_file(home));
     #[cfg(unix)]
     if crate::unix::tidy(&files::lock_file(home)).unwrap_or(false) {
         files::log(

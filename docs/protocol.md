@@ -14,7 +14,7 @@ Version 1. The types are in `protocol/src/lib.rs`; this file says what they mean
 - A handshake with an `Origin` header is refused: web pages can't talk to the daemon.
 - A close frame is answered with one, then the socket is closed.
 - A daemon that ends closes with 4000 when the user stopped it, with 1012 when a newer one takes its place, else with 1001. After a crash there is no close frame.
-- After 4000 a client doesn't start the daemon again by itself. It takes up one that runs, and starts one only when its app asks for something new: `task.run`, `process.start`, `approval.ask`, `extension.install`, `extension.start`, `extension.call`, `remote.enable`, `remote.invite`, or is started again itself.
+- After 4000, or when it finds `daemon.stopped` before it would start the daemon, a client doesn't start it by itself. It takes up one that runs, and starts one only when its app asks for something new: `task.run`, `process.start`, `approval.ask`, `extension.install`, `extension.start`, `extension.call`, `remote.enable`, `remote.invite`, or is started again itself.
 - Through a sealed connection the close code comes from whoever is in between. A device takes 4000 as a reason to show, and never sends a request again because of 1012.
 - The daemon pings every 30 s. A client that hears nothing for 90 s reconnects. A client that doesn't read is dropped.
 - A frame is at most 16 MB, and 64 KB before `hello`. At most 256 connections from this computer, 32 from Tailscale, 32 from private networks and 32 through a relay may be waiting for their `hello`; the next one is hung up on.
@@ -27,6 +27,7 @@ Version 1. The types are in `protocol/src/lib.rs`; this file says what they mean
 |---|---|
 | `daemon.json` | `{pid, port, version, protocol, startedAt}` |
 | `daemon.token` | the daemon's own token, readable by this user only |
+| `daemon.stopped` | there after the user stopped the daemon, before it hangs up, until one starts: for a client that wasn't connected then |
 | `daemon.lock`, `daemon.log` | one daemon per home; its log |
 | `bin/daepilot[.exe]`, `install.lock` | the installed program; one install at a time |
 | `bin/daepilotw.exe` | Windows, with autostart on: starts the daemon without a console window |

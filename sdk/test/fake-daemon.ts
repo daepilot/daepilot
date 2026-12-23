@@ -171,6 +171,7 @@ export class FakeDaemon {
     const server = new WebSocketServer({ host: "127.0.0.1", port: this.port, maxPayload: 16 * 1024 * 1024 });
     await once(server, "listening");
     this.#server = server;
+    await rm(join(this.home, "daemon.stopped"), { force: true });
     server.shouldHandle = ({ url }) => ["/v1", "/v1/sealed", new URL(this.relayUrl).pathname].includes(url!);
     server.on("connection", (socket, request) => {
       const plain = request.url === "/v1";

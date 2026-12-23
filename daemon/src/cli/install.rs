@@ -205,6 +205,10 @@ fn hand_over(home: &Path, program: &Path, version: &Version) -> std::result::Res
     let until = Instant::now() + HAND_OVER;
     while Instant::now() < until {
         if !files::lock_held(home) {
+            // the user stopped it meanwhile
+            if files::stopped_file(home).exists() {
+                return Ok(());
+            }
             // it starts the new one itself, unless it was ended before it could
             return start::start(home, program).map(drop);
         }

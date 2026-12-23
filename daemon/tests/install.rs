@@ -194,6 +194,47 @@ fn a_stop_by_the_user_is_told_from_an_end() {
     }
 }
 
+/// Apps that aren't connected at that moment, and an install at work, read it in a file.
+#[test]
+fn a_stop_by_the_user_is_left_in_a_file() {
+    let p = Place::new();
+    let file = files::stopped_file(&p.home.0);
+    p.run(&mine(), &["daemon", "start"]);
+    assert!(!file.exists());
+    p.run(&mine(), &["daemon", "stop"]);
+    assert!(file.exists());
+    // whoever starts it means it
+    p.run(&mine(), &["daemon", "start"]);
+    assert!(!file.exists());
+
+    // a crash isn't a stop, but the user may stop it before an app starts it again
+    crash(p.info().pid);
+    wait_for("the end", || !files::lock_held(&p.home.0));
+    assert!(!file.exists());
+    let stop = p.command(&mine(), &["daemon", "stop"]).output().unwrap();
+    assert!(!stop.status.success() && file.exists());
+
+    // making room isn't one either
+    std::fs::remove_file(&file).unwrap();
+    let old = like("0.0.", "1");
+    p.run(&p.program(&old), &["daemon", "start"]);
+    p.install(&mine());
+    assert_eq!(p.info().version, VERSION);
+    assert!(!file.exists());
+}
+
+/// A daemon this test started, by its id.
+fn crash(pid: u32) {
+    let pid = pid.to_string();
+    let args = if cfg!(windows) {
+        vec!["taskkill", "/f", "/pid", &pid]
+    } else {
+        vec!["kill", "-9", &pid]
+    };
+    let mut c = std::process::Command::new(args[0]);
+    assert!(c.args(&args[1..]).output().unwrap().status.success());
+}
+
 /// Also when a newer one was to take its place.
 #[test]
 fn a_stop_by_the_user_wins_over_an_update() {

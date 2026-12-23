@@ -51,9 +51,15 @@ const REPEATABLE = new Set([
 
 /**
  * Makes a connection that has said `hello`. `downMs`: how long there has been none, 0 at first. `stopped`: by the user,
- * so the daemon is not to be started.
+ * so the daemon is not to be started. `wanted`: whether the app asked for something new since there was none.
  */
-export type Dial = (handlers: Handlers, signal: AbortSignal, downMs: number, stopped: boolean) => Promise<Socket>;
+export type Dial = (
+  handlers: Handlers,
+  signal: AbortSignal,
+  downMs: number,
+  stopped: boolean,
+  wanted: () => boolean,
+) => Promise<Socket>;
 
 /** `ended`: it won't come back. */
 export type ConnectionState = "connecting" | "connected" | "ended";
@@ -84,6 +90,8 @@ export class Link {
   /** What the last connection was closed with. */
   #code: number | undefined;
   #stopped = false;
+  /** Something new was asked for since there is no connection. */
+  #wanted = false;
   #hurry = false;
   #wake = () => {};
 
@@ -112,7 +120,9 @@ export class Link {
 
   /** The app wants something new: a daemon that the user stopped may be started for it. */
   restart(): void {
-    if (!this.#stopped || !this.#starts) return;
+    if (this.#socket || !this.#starts) return;
+    this.#wanted = true;
+    if (!this.#stopped) return;
     this.#stopped = false;
     this.#hurry = true;
     this.#wake();
@@ -143,14 +153,14 @@ export class Link {
         if (code === STOPPED) this.#stopped = true;
       },
     };
-    return this.#dial(handlers, this.#abort.signal, downMs, this.#stopped);
+    return this.#dial(handlers, this.#abort.signal, downMs, this.#stopped, () => this.#wanted);
   }
 
   #use(socket: Socket): void {
     if (this.#ended) return void socket.close();
     this.#socket = socket;
     this.#code = undefined;
-    this.#stopped = false;
+    this.#stopped = this.#wanted = false;
     socket.use((unanswered) => this.#dropped(unanswered));
     if (this.#socket !== socket) return;
     this.onBack();
@@ -168,6 +178,7 @@ export class Link {
       else call.fail(new DaepilotError("disconnected", `${call.method}: the connection was lost before the answer`));
     }
     this.#waiting.unshift(...again);
+    this.#wanted = again.some(({ method }) => NEW.has(method));
     if (this.#ended) return;
     void this.#comeBack();
     this.onState("connecting");

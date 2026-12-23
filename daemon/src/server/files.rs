@@ -34,6 +34,11 @@ pub fn log_file(home: &Path) -> PathBuf {
     home.join("daemon.log")
 }
 
+/// There while no daemon runs because the user stopped it. The daemon tells who is connected; who isn't, reads it here.
+pub fn stopped_file(home: &Path) -> PathBuf {
+    home.join("daemon.stopped")
+}
+
 pub fn read_info(home: &Path) -> Option<Info> {
     serde_json::from_slice(&std::fs::read(info_file(home)).ok()?).ok()
 }
