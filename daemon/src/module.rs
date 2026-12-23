@@ -192,6 +192,8 @@ pub trait Module: Send + Sync {
     fn busy(&self) -> usize {
         0
     }
+    /// The daemon is about to stop for a newer one: a part may leave word of what is to go on there. `stop` follows.
+    fn makes_room(&self) {}
     /// The daemon is stopping.
     fn stop(&self) {}
 }

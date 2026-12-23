@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { readFileSync, statSync, writeFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { createServer, type AddressInfo } from "node:net";
 import { join } from "node:path";
 import { afterEach, beforeEach, test } from "node:test";
@@ -230,6 +231,44 @@ test("a stopped daemon that somebody else starts is taken up", async () => {
   await waitFor(() => daemon.connections === 1);
   assert.equal((await daepilot.agents()).length, 1);
   await daepilot.close();
+});
+
+test("a stop that wasn't told, because there was no connection at that moment, holds too", async () => {
+  const daepilot = await connect(quiz);
+  // a crash; before the app starts another one, the user does and stops it
+  await daemon.stop();
+  await rm(join(daemon.home, "daemon.json"));
+  writeFileSync(join(daemon.home, "daemon.stopped"), "");
+  await assert.rejects(daepilot.agents(), { kind: "disconnected", message: "daepilot was stopped" });
+  assert.equal(daemon.starts, 1);
+  await daepilot.run("hi");
+  assert.equal(daemon.starts, 2);
+  // something new that is asked for before the app knows of the stop
+  await daemon.stop();
+  writeFileSync(join(daemon.home, "daemon.stopped"), "");
+  await waitFor(() => daepilot.state === "connecting");
+  await daepilot.run("hi");
+  assert.equal(daemon.starts, 3);
+  await daepilot.close();
+  // an app that is started is something new
+  await daemon.stop();
+  writeFileSync(join(daemon.home, "daemon.stopped"), "");
+  await (await connect(quiz)).close();
+  assert.equal(daemon.starts, 4);
+});
+
+test("an app that starts while a daemon makes room for a newer one", async () => {
+  for (const at of ["app.register", "hello"]) {
+    daemon.onRequest = (method) => {
+      if (method !== at) return;
+      daemon.onRequest = () => {};
+      void daemon.end(1012);
+    };
+    const daepilot = await connect(quiz);
+    assert.equal((await daepilot.agents()).length, 1);
+    await daepilot.close();
+  }
+  assert.equal(daemon.starts, 3);
 });
 
 test("a stop while the user is asked, too", async () => {

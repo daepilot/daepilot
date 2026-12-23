@@ -31,6 +31,8 @@ const RETRY_FIRST: Duration = Duration::from_millis(200);
 const RETRY_LAST: Duration = Duration::from_secs(60);
 /// How often a client looks whether a daemon the user stopped runs again.
 const LOOK: Duration = Duration::from_secs(2);
+/// How often a client tries at once when it comes upon a daemon that makes room for a newer one.
+const ROOM_TRIES: u32 = 5;
 /// What starts a daemon that the user stopped.
 const NEW: [&str; 8] = [
     "task.run",
@@ -133,6 +135,13 @@ struct Early {
     kept: Vec<u8>,
     /// `Inner::stopped`
     stopped: Arc<AtomicBool>,
+    /// `Inner::room`
+    room: Arc<AtomicBool>,
+}
+
+/// Whether the daemon ended a connection to make room for a newer one.
+fn says_restart(close: &[u8]) -> bool {
+    close.starts_with(&1012u16.to_be_bytes())
 }
 
 /// Whether the daemon ended a connection because the user stopped it.
@@ -171,6 +180,7 @@ impl Early {
                     if says_stopped(&data) {
                         self.stopped.store(true, Ordering::SeqCst);
                     }
+                    self.room.store(says_restart(&data), Ordering::SeqCst);
                     return Err(Error::Offline("daepilot closed the connection".into()));
                 }
                 _ => {}
@@ -275,6 +285,10 @@ pub struct Inner {
     on_event: Mutex<Vec<OnEvent>>,
     /// the user stopped the daemon: it isn't started from here until the app wants something new
     stopped: Arc<AtomicBool>,
+    /// the daemon ended a connection that hadn't said hello to make room for a newer one
+    room: Arc<AtomicBool>,
+    /// the app wants something new since there is no connection, or was just started: a stop doesn't hold for that
+    wanted: AtomicBool,
     /// the version of `Options::program`
     brought: OnceLock<Option<Version>>,
     /// when the daemon started that was told of it: once is enough
@@ -293,6 +307,8 @@ impl Inner {
             doomed: Mutex::default(),
             on_event: Mutex::default(),
             stopped: Arc::default(),
+            room: Arc::default(),
+            wanted: AtomicBool::new(true),
             brought: OnceLock::new(),
             told: AtomicU64::new(0),
             state: Mutex::default(),
@@ -315,6 +331,7 @@ impl Inner {
             if NEW.contains(&method) {
                 let _state = lock(&self.state);
                 self.stopped.store(false, Ordering::SeqCst);
+                self.wanted.store(true, Ordering::SeqCst);
                 self.changed.notify_all();
             }
         })
@@ -374,7 +391,7 @@ impl Inner {
                 return;
             }
             if !away {
-                match self.connect(on_link) {
+                match self.connect_to_who_stays(on_link) {
                     Ok((early, daemon)) => {
                         let up_since = Instant::now();
                         self.run(early, || on_link(Link::Up { daemon }));
@@ -429,6 +446,21 @@ impl Inner {
         }
     }
 
+    /// `connect`, again at once when it came upon a daemon that makes room for a newer one: nothing failed.
+    fn connect_to_who_stays(&self, on_link: &dyn Fn(Link)) -> Result<(Early, DaemonInfo), Error> {
+        for _ in 1..ROOM_TRIES {
+            self.room.store(false, Ordering::SeqCst);
+            match self.connect(on_link) {
+                Err(e)
+                    if self.room.load(Ordering::SeqCst)
+                        || e.kind() == Some(ErrorKind::Draining) => {}
+                r => return r,
+            }
+            thread::sleep(RETRY_FIRST);
+        }
+        self.connect(on_link)
+    }
+
     /// A connection that said hello, the user asked for leave if need be.
     fn connect(&self, on_link: &dyn Fn(Link)) -> Result<(Early, DaemonInfo), Error> {
         let o = &self.options;
@@ -468,7 +500,10 @@ impl Inner {
                 ErrorKind::Unauthorized,
                 "daepilot no longer knows this app",
             ))),
-            Err(Error::Refused(f)) => Some(Error::Refused(f.clone())),
+            // one that is about to stop didn't ask
+            Err(Error::Refused(f)) if f.kind != ErrorKind::Draining => {
+                Some(Error::Refused(f.clone()))
+            }
             Err(_) => None,
         };
         lock(&self.state).asked = again;
@@ -533,21 +568,45 @@ impl Inner {
         let (early, daemon) = match found {
             Some(found) => found,
             None if !o.start => return Err(Error::NoDaemon("no daepilot daemon runs".into())),
-            None if self.stopped.load(Ordering::SeqCst) => {
+            None if self.is_stopped() => {
                 return Err(Error::NoDaemon("daepilot was stopped".into()));
             }
             None => {
                 let installed = brought.map_or(Ok(()), |p| home::install(p, &o.home));
                 // without it, one that was there before will do
-                home::start(&o.home).map_err(|e| installed.err().unwrap_or(e))?;
-                self.knock()?
-                    .ok_or_else(|| Error::Offline("the daemon started but doesn't answer".into()))?
+                self.started().map_err(|e| match e {
+                    Error::NoDaemon(_) => installed.err().unwrap_or(e),
+                    e => e,
+                })?
             }
         };
         if let Some(check) = &o.check {
             check(&early.stream).map_err(Error::Untrusted)?;
         }
         Ok((early, daemon))
+    }
+
+    /// Starts the daemon. The one found by then may be about to make room for a newer one: then once more.
+    fn started(&self) -> Result<(Early, DaemonInfo), Error> {
+        for _ in 0..ROOM_TRIES {
+            home::start(&self.options.home)?;
+            if let Some(found) = self.knock()? {
+                return Ok(found);
+            }
+            if home::stopped(&self.options.home) {
+                break;
+            }
+        }
+        let why = "the daemon started but doesn't answer";
+        Err(Error::Offline(why.into()))
+    }
+
+    /// By the user, as the daemon said or, if this wasn't connected then, left in a file.
+    fn is_stopped(&self) -> bool {
+        if !self.wanted.load(Ordering::SeqCst) && home::stopped(&self.options.home) {
+            self.stopped.store(true, Ordering::SeqCst);
+        }
+        self.stopped.load(Ordering::SeqCst)
     }
 
     fn brings_newer(&self, program: &Path, running: &str) -> bool {
@@ -579,6 +638,7 @@ impl Inner {
                 reader,
                 kept: vec![],
                 stopped: self.stopped.clone(),
+                room: self.room.clone(),
             })
             .ok()
             .and_then(|mut e| e.proves(&token, info.port).then_some(e));
@@ -606,6 +666,7 @@ impl Inner {
             ..
         } = early;
         self.stopped.store(false, Ordering::SeqCst);
+        self.wanted.store(false, Ordering::SeqCst);
         let _ = reader.get_ref().set_read_timeout(Some(SILENCE));
         let (over, ended) = mpsc::channel();
         let conn = Arc::new(Conn {

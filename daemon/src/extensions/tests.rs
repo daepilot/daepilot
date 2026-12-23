@@ -478,6 +478,88 @@ fn a_lost_connection_may_come_back() {
     assert_eq!(*s.w.out.closed.lock().unwrap(), [9]);
 }
 
+/// Not only those that start by themselves. Its app may not be there to start it.
+#[test]
+fn what_ran_goes_on_after_an_update() {
+    let s = Scene::new(FAST);
+    s.install(&app("a"), &s.folder(json!({ "autostart": false })))
+        .unwrap();
+    let next = |url| {
+        let x = Extensions::with(s.w.ctx(), FAST);
+        x.started(url);
+        x
+    };
+    // it didn't run
+    s.x.makes_room();
+    s.x.stop();
+    let second = next("ws://127.0.0.1:2/v1");
+    let state = |x: &Extensions| {
+        x.call(&cli(9), "extension.list", json!({})).unwrap()["extensions"][0]["state"].clone()
+    };
+    assert_eq!(state(&second), "stopped");
+    second
+        .call(&app("a"), "extension.start", json!({ "name": "phone" }))
+        .unwrap();
+    s.kid();
+    second.makes_room();
+    second.stop();
+    let third = next("ws://127.0.0.1:3/v1");
+    assert_eq!(s.kid().is["url"], "ws://127.0.0.1:3/v1");
+    // that was for one start; then it's `autostart` again
+    third.stop();
+    let last = next("ws://127.0.0.1:4/v1");
+    assert_eq!(state(&last), "stopped");
+}
+
+#[test]
+fn what_was_stopped_stays_so_after_an_update() {
+    let s = Scene::new(FAST);
+    s.install(&app("a"), &s.folder(json!({}))).unwrap();
+    s.kid();
+    s.call(&app("a"), "extension.stop", json!({ "name": "phone" }))
+        .unwrap();
+    s.x.makes_room();
+    s.x.stop();
+    let next = Extensions::with(s.w.ctx(), FAST);
+    next.started("ws://127.0.0.1:2/v1");
+    let list = next.call(&cli(9), "extension.list", json!({})).unwrap();
+    assert_eq!(list["extensions"][0]["state"], "stopped");
+}
+
+/// The daemon ended after the old folder was put aside and before the new one was in its place.
+#[test]
+fn a_replacement_cut_off_leaves_the_old_one() {
+    let s = Scene::new(FAST);
+    s.install(&app("a"), &s.folder(json!({ "autostart": false })))
+        .unwrap();
+    s.x.stop();
+    let place = s.x.dir.join("phone");
+    let aside = aside(&s.x.dir, "phone");
+    std::fs::rename(&place, &aside).unwrap();
+    let next = Extensions::with(s.w.ctx(), FAST);
+    assert!(place.join(folder::MANIFEST).is_file() && !aside.exists());
+    next.stop();
+    // one that was replaced goes
+    std::fs::create_dir(&aside).unwrap();
+    Extensions::with(s.w.ctx(), FAST);
+    assert!(place.join(folder::MANIFEST).is_file() && !aside.exists());
+}
+
+/// Windows doesn't move a folder somebody reads a file in.
+#[cfg(windows)]
+#[test]
+fn one_that_cannot_be_replaced_goes_on() {
+    let s = Scene::new(FAST);
+    s.install(&app("a"), &s.folder(json!({}))).unwrap();
+    s.kid();
+    let read = std::fs::File::open(s.x.dir.join("phone").join("port")).unwrap();
+    let again = s.install(&app("a"), &s.folder(json!({ "version": "2" })));
+    assert_eq!(again, Err(ErrorKind::Internal));
+    drop(read);
+    s.kid();
+    assert_eq!(s.state().0, "starting");
+}
+
 #[test]
 fn a_new_daemon_runs_what_was_agreed_to() {
     let s = Scene::new(FAST);

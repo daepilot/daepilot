@@ -36,6 +36,8 @@ const ON_ITS_WAY: usize = 4 * 1024 * 1024;
 const HELD_UP: Duration = Duration::from_secs(10);
 /// This many ends within `Times::window`: it is failed.
 const ENDS: usize = 5;
+/// What ran in a daemon that made room for a newer one: a list of names, in `extensions/` until that one starts.
+const RAN: &str = ".ran.json";
 /// The end of what it wrote to stderr, kept to say why it ended.
 const TAIL: usize = 600;
 
@@ -129,6 +131,8 @@ struct State {
     all: BTreeMap<String, Ext>,
     /// apps with an install under way: one at a time, each is a copy on disk and a question to the person
     installing: HashSet<String>,
+    /// what ran in the daemon this one took the place of: that goes on, whatever `autostart` says
+    ran: Option<Vec<String>>,
     stopped: bool,
 }
 
@@ -162,6 +166,9 @@ impl Extensions {
     fn with(ctx: Ctx, times: Times) -> Arc<Extensions> {
         let dir = ctx.home.join("extensions");
         let mut state = State::default();
+        put_back(&dir);
+        state.ran = safe::read(&dir.join(RAN));
+        let _ = std::fs::remove_file(dir.join(RAN));
         for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
             let file = entry.file_name().to_string_lossy().into_owned();
             // left by a daemon that ended in the middle
@@ -184,12 +191,17 @@ impl Extensions {
         })
     }
 
-    /// The daemon answers on `url`: starts those that start by themselves.
+    /// The daemon answers on `url`: starts those that start by themselves, or after an update those that ran.
     pub fn started(&self, url: &str) {
         let names: Vec<(String, String)> = {
             let mut st = self.lock();
             st.url = url.into();
-            let own = st.all.values().map(|e| &e.record).filter(|r| r.autostart);
+            let ran = st.ran.take();
+            let goes = |r: &&Record| {
+                ran.as_ref()
+                    .map_or(r.autostart, |ran| ran.contains(&r.name))
+            };
+            let own = st.all.values().map(|e| &e.record).filter(goes);
             own.map(|r| (r.name.clone(), r.app.clone())).collect()
         };
         let _op = self.ops.lock().unwrap();
@@ -334,10 +346,13 @@ impl Extensions {
         }
         let ran = self.halt(&m.name);
         let place = self.dir.join(&m.name);
-        let old = self.dir.join(format!(".old-{}", safe::id()));
+        let old = aside(&self.dir, &m.name);
         let had = place.exists();
-        if had {
-            rename(&place, &old)?;
+        if had && let Err(e) = rename(&place, &old) {
+            if ran {
+                self.start(&m.name);
+            }
+            return Err(e);
         }
         let record = Record {
             name: m.name.clone(),
@@ -374,7 +389,7 @@ impl Extensions {
     fn remove(&self, name: &str) -> Result<(), Failure> {
         self.halt(name);
         let place = self.dir.join(name);
-        let old = self.dir.join(format!(".old-{}", safe::id()));
+        let old = self.dir.join(format!(".gone-{}", safe::id()));
         if place.exists() {
             rename(&place, &old)?;
         }
@@ -563,6 +578,9 @@ impl Extensions {
         cmd.env("DAEPILOT_URL", url)
             .env("DAEPILOT_EXTENSION", &r.name)
             .env("DAEPILOT_TOKEN", token);
+        if cfg!(unix) {
+            cmd.env("PATH", crate::path::path());
+        }
         let (mut child, tree) = tree::spawn(&mut cmd)?;
         let tree = Arc::new(tree);
         let (read, done) = channel::<()>();
@@ -596,6 +614,24 @@ impl Extensions {
             let _ = to.send(Msg::Ended(format!("it ended ({how}){colon}{said}")));
         });
         Ok(tree)
+    }
+}
+
+/// Where the folder of extension `name` is while another takes its place.
+fn aside(dir: &Path, name: &str) -> PathBuf {
+    dir.join(format!(".old-{name}.{}", safe::id()))
+}
+
+/// Puts back the folders whose replacement never came: the daemon ended in the middle.
+fn put_back(dir: &Path) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let file = entry.file_name().to_string_lossy().into_owned();
+        if let Some((name, _)) = file.strip_prefix(".old-").and_then(|f| f.split_once('.'))
+            && folder::name_ok(name)
+            && !dir.join(name).exists()
+        {
+            let _ = std::fs::rename(entry.path(), dir.join(name));
+        }
     }
 }
 
@@ -763,6 +799,15 @@ impl Module for Extensions {
                 )
             }
             _ => Err(Failure::new(ErrorKind::UnknownMethod, method)),
+        }
+    }
+
+    fn makes_room(&self) {
+        let st = self.lock();
+        let ran = st.all.iter().filter(|(_, e)| e.is != Is::Stopped);
+        let ran: Vec<&String> = ran.map(|(name, _)| name).collect();
+        if !st.all.is_empty() {
+            let _ = safe::write(&self.dir.join(RAN), &ran);
         }
     }
 

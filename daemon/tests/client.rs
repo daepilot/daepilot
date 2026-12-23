@@ -19,6 +19,10 @@ const START: Duration = Duration::from_secs(60);
 
 /// A client as an app has it, which brought `program`, and what it was told.
 fn app(p: &Place, program: Option<PathBuf>) -> (Client, Arc<Mutex<Vec<Link>>>) {
+    app_called("one", p, program)
+}
+
+fn app_called(id: &str, p: &Place, program: Option<PathBuf>) -> (Client, Arc<Mutex<Vec<Link>>>) {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
         let consent = std::env::temp_dir().join("daepilot-test-consent");
@@ -35,7 +39,7 @@ fn app(p: &Place, program: Option<PathBuf>) -> (Client, Arc<Mutex<Vec<Link>>>) {
     let options = Options {
         home: p.home.0.clone(),
         program,
-        ..Options::new("one", "One", "1", &[Grant::Process])
+        ..Options::new(id, id, "1", &[Grant::Process])
     };
     let told: Arc<Mutex<Vec<Link>>> = Arc::default();
     let t = told.clone();
@@ -127,11 +131,6 @@ fn a_stop_by_the_user_holds_and_a_crash_does_not() {
 
     // looked for a few times, and not started; asking how it is changes nothing
     p.run(&mine(), &["daemon", "stop"]);
-    let tries = |told: &Mutex<Vec<Link>>| {
-        let stopped =
-            |l: &&Link| matches!(l, Link::Down(Error::NoDaemon(why)) if why.contains("stopped"));
-        told.lock().unwrap().iter().filter(stopped).count()
-    };
     wait_for("three tries", || {
         assert!(matches!(
             c.processes(),
@@ -152,6 +151,59 @@ fn a_stop_by_the_user_holds_and_a_crash_does_not() {
     assert!(matches!(e, Err(Error::Offline(_))), "{e:?}");
     wait_for("the client", || c.connected());
     c.close();
+}
+
+/// Whichever comes first: both are connected at their first try, and the newer daemon is the one that stays.
+#[test]
+fn two_apps_of_different_versions_at_the_same_moment() {
+    let old = like("0.0.", "1");
+    let rounds = std::env::var("TEST_ROUNDS").map_or(3, |r| r.parse().unwrap());
+    for round in 0..rounds {
+        let p = Place::new();
+        let both = [("a", p.program(&old)), ("b", mine())];
+        let both = both.map(|(id, program)| app_called(id, &p, Some(program)));
+        for (i, (c, told)) in both.iter().enumerate() {
+            let first = c.wait(START);
+            assert!(
+                first.is_ok(),
+                "round {round}, app {i}: {first:?}, {:?}\n{}",
+                told.lock().unwrap(),
+                p.home.log()
+            );
+        }
+        p.runs(VERSION);
+        for (c, _) in &both {
+            wait_for("the client to come along", || c.connected());
+            c.close();
+        }
+        let starts = p.home.log().matches("started: pid").count();
+        assert!(starts <= 2, "round {round}: {}", p.home.log());
+    }
+}
+
+/// How often it found that the user had stopped the daemon.
+fn tries(told: &Mutex<Vec<Link>>) -> usize {
+    let stopped =
+        |l: &&Link| matches!(l, Link::Down(Error::NoDaemon(why)) if why.contains("stopped"));
+    told.lock().unwrap().iter().filter(stopped).count()
+}
+
+/// It lost the daemon in a crash, and wasn't there when the user stopped the next one.
+#[test]
+fn a_stop_holds_for_a_client_that_was_not_connected() {
+    let p = Place::new();
+    let (c, told) = app(&p, Some(mine()));
+    c.wait(START).unwrap();
+    std::fs::write(files::stopped_file(&p.home.0), "").unwrap();
+    kill(p.info().pid);
+    wait_for("three tries", || tries(&told) >= 3);
+    assert!(!files::lock_held(&p.home.0));
+    // an app that is started is something new
+    let (other, _) = app(&p, Some(mine()));
+    other.wait(START).unwrap();
+    wait_for("the client", || c.connected());
+    c.close();
+    other.close();
 }
 
 /// A daemon this test started, by its id.

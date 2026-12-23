@@ -7,10 +7,12 @@ import { delimiter, dirname, isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
 import { DaepilotError, hasKind } from "./error.ts";
 import { proveDaemon } from "./proof.ts";
+import { STOPPED } from "./link.ts";
 import { Socket, type Handlers } from "./socket.ts";
 import { VERSION } from "./version.ts";
 
 const START_MS = 30_000;
+const START_TRIES = 5;
 /** Another install may be at work, a virus scanner looks at the new program, the old daemon ends. */
 const INSTALL_MS = 60_000;
 const windows = process.platform === "win32";
@@ -24,9 +26,16 @@ let told: unknown;
 
 /**
  * Connects to the running daemon. With `start` it is started when nothing answers, and `program`, or else the one of
- * the package for this computer, is installed when it is newer than what is there.
+ * the package for this computer, is installed when it is newer than what is there. One that the user stopped is started
+ * only when it is `wanted`.
  */
-export async function reach(start: boolean, handlers: Handlers, signal: AbortSignal, program?: string): Promise<Socket> {
+export async function reach(
+  start: boolean,
+  wanted: () => boolean,
+  handlers: Handlers,
+  signal: AbortSignal,
+  program?: string,
+): Promise<Socket> {
   const brought = start && !process.env.DAEPILOT_BIN ? (program ?? packaged()) : undefined;
   const { version, startedAt } = await runningInfo();
   // `install` compares versions itself. The package has the SDK's, which saves asking it.
@@ -39,15 +48,30 @@ export async function reach(start: boolean, handlers: Handlers, signal: AbortSig
     return await openRunning(handlers, signal);
   } catch (error) {
     if (!start || signal.aborted || !hasKind(error, "disconnected")) throw error;
+    if (!wanted() && isStopped()) {
+      // It told only those that were connected.
+      handlers.closed?.(STOPPED);
+      throw error;
+    }
   }
   const failed = brought && (await install(brought).then(() => undefined, (error: unknown) => error));
-  try {
-    await run(findBinary(), ["daemon", "start"], START_MS);
-  } catch (error) {
-    throw failed ?? error;
+  for (let tries = 1; ; tries++) {
+    try {
+      await run(findBinary(), ["daemon", "start"], START_MS);
+    } catch (error) {
+      throw failed ?? error;
+    }
+    try {
+      return await openRunning(handlers, signal);
+    } catch (error) {
+      // The one found by then may have been about to make room for a newer one: then once more.
+      if (tries === START_TRIES || signal.aborted || !hasKind(error, "disconnected") || isStopped()) throw error;
+    }
   }
-  return openRunning(handlers, signal);
 }
+
+/** By the user. */
+const isStopped = () => existsSync(join(daepilotHome(), "daemon.stopped"));
 
 const infoFile = () => join(daepilotHome(), "daemon.json");
 

@@ -85,7 +85,8 @@ jobs:
       - name: SDK
         working-directory: sdk
         run: |
-          npm ci
+          # Nothing of a dependency runs here: the programs to be released lie next to it.
+          npm ci --ignore-scripts
           npm run build
       - name: npm packages
         run: |

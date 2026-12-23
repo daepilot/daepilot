@@ -53,6 +53,11 @@ pub fn info(home: &Path) -> Option<DaemonInfo> {
     serde_json::from_str(&std::fs::read_to_string(home.join("daemon.json")).ok()?).ok()
 }
 
+/// Whether the user stopped the daemon. It tells who is connected; who isn't, reads it here.
+pub fn stopped(home: &Path) -> bool {
+    home.join("daemon.stopped").exists()
+}
+
 pub fn read_token(path: &Path) -> Option<String> {
     let token = std::fs::read_to_string(path).ok()?.trim().to_string();
     (!token.is_empty()).then_some(token)

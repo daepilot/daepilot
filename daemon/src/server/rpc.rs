@@ -3,7 +3,7 @@
 use super::apps::{NAME_MAX, valid_id, valid_name};
 use super::hub::Conn;
 use super::ws::{self, End, Message};
-use super::{Server, VERSION, files, lock, spawn};
+use super::{Counted, Server, VERSION, files, lock, spawn};
 use crate::module::{Caller, Kind, Opens, Outbox, Question, Way, Who};
 use crate::{peer, safe};
 use daepilot_protocol::{ErrorKind, Failure, Grant, PROTOCOL};
@@ -21,6 +21,8 @@ pub const OWN: [&str; 4] = ["daemon.status", "daemon.stop", "app.list", "app.rem
 const BEFORE_HELLO: [&str; 4] = ["daemon.prove", "hello", "app.register", "device.pair"];
 /// Refused while draining, as `app.register` is.
 const NEW_WORK: [&str; 3] = ["process.start", "task.run", "extension.start"];
+/// They ask the person or do who knows what: nobody can just call them again, so an update waits for them.
+const NOT_TWICE: [&str; 3] = ["extension.install", "extension.call", "remote.enable"];
 
 /// Connections waiting for their `hello`, by `Way`, and the largest message of one.
 const STRANGERS_MAX: [usize; 4] = [256, 32, 32, 32];
@@ -264,6 +266,9 @@ fn run(
 ) -> Answer {
     let call = || match (module, conn.caller()) {
         (Some(i), Some(who)) => {
+            let _once = NOT_TWICE
+                .contains(&method)
+                .then(|| Counted::new(&server.once));
             let _work = if NEW_WORK.contains(&method) {
                 Some(server.start_work()?)
             } else {
@@ -364,9 +369,12 @@ fn hello(server: &Server, conn: &Conn, params: Value) -> Answer {
                 kind: w.kind,
                 grants: w.grants,
             };
+            let was = (who.app.clone(), who.grants.clone());
             conn.is(who);
             // an app that changed meanwhile closes its connections, and may not have seen this one yet
-            if server.hub.apps.changes() != before {
+            if server.hub.apps.changes() != before
+                && self::who(server, conn, &h).map(|w| (w.app, w.grants)) != Ok(was)
+            {
                 conn.close(1000);
             }
             Ok(result)

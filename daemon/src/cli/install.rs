@@ -3,7 +3,7 @@
 use super::link::Link;
 use super::start;
 use crate::safe;
-use crate::server::files;
+use crate::server::files::{self, Info};
 use semver::Version;
 use serde_json::json;
 use std::fs::{File, OpenOptions, TryLockError};
@@ -13,7 +13,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const NAME: &str = if cfg!(windows) {
+pub const NAME: &str = if cfg!(windows) {
     "daepilot.exe"
 } else {
     "daepilot"
@@ -26,6 +26,21 @@ const HAND_OVER: Duration = Duration::from_secs(20);
 /// Where the program is installed.
 pub fn place(home: &Path) -> PathBuf {
     home.join("bin").join(NAME)
+}
+
+/// Whether `exe` is the installed program.
+pub fn is_place(home: &Path, exe: &Path) -> bool {
+    let real = |p: &Path| std::fs::canonicalize(p).ok();
+    real(exe).is_some_and(|exe| real(&place(home)) == Some(exe))
+}
+
+/// For the installed program, which found this daemon at work. An older one that was just starting when this was
+/// installed hasn't heard of it. Returns the daemon that is there then.
+pub fn renew(home: &Path, found: Info) -> Info {
+    if parse(&found.version) >= mine() || hand_over(home, &place(home), &mine()).is_err() {
+        return found;
+    }
+    start::running(home).map_or(found, |(now, _)| now)
 }
 
 /// The command: installs, then sees to the daemon. Returns the path.
@@ -205,6 +220,10 @@ fn hand_over(home: &Path, program: &Path, version: &Version) -> std::result::Res
     let until = Instant::now() + HAND_OVER;
     while Instant::now() < until {
         if !files::lock_held(home) {
+            // the user stopped it meanwhile
+            if files::stopped_file(home).exists() {
+                return Ok(());
+            }
             // it starts the new one itself, unless it was ended before it could
             return start::start(home, program).map(drop);
         }

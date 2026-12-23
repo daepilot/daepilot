@@ -43,9 +43,9 @@ export async function connect({ app, name, grants = ["run"], program }: ConnectO
 
 function dialAsApp(app: string, name: string, grants: Grant[], program: string | undefined): Dial {
   const home = daepilotHome();
-  return async (handlers, signal, downMs, stopped) => {
+  return async (handlers, signal, downMs, stopped, news) => {
     const start = !stopped && (downMs === 0 || downMs > RESTART_MS);
-    const open = () => reach(start, handlers, signal, program);
+    const open = () => reach(start, () => downMs === 0 || news(), handlers, signal, program);
     let wanted = grants;
     let refused: string | undefined;
     // A connection that a test forgot must not go on to the user's own daemon.

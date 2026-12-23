@@ -124,7 +124,7 @@ fn start(command: &[String], args: &[String], folder: &Path) -> Command {
         crate::unix::mark(&mut c);
         // an npm program starts with `env node`, and node is often only beside it (an app's PATH is short)
         if let Some(dir) = Path::new(&command[0]).parent() {
-            let path = std::env::var_os("PATH").unwrap_or_default();
+            let path = crate::path::path();
             let dirs = std::env::split_paths(&path).chain([dir.to_path_buf()]);
             if let Ok(path) = std::env::join_paths(dirs) {
                 c.env("PATH", path);

@@ -58,6 +58,7 @@ impl Module for Fake {
             ("process.start", Some(Grant::Process)),
             ("fake.echo", None),
             ("fake.wait", None),
+            ("extension.call", None),
             ("fake.events", None),
             ("fake.back", None),
             ("fake.panic", None),
@@ -67,7 +68,10 @@ impl Module for Fake {
         ]
     }
     fn slow(&self, method: &str) -> bool {
-        matches!(method, "fake.wait" | "fake.back" | "fake.flood")
+        matches!(
+            method,
+            "fake.wait" | "extension.call" | "fake.back" | "fake.flood"
+        )
     }
     fn call(&self, who: &Caller, method: &str, params: Value) -> Result<Value, Failure> {
         let out = &self.ctx.out;
@@ -77,7 +81,8 @@ impl Module for Fake {
                 Ok(json!({}))
             }
             "fake.echo" | "fake.replay" => Ok(params),
-            "fake.wait" => {
+            "fake.wait" | "extension.call" => {
+                self.saw("waits".into());
                 wait_for("go", || self.go.load(Ordering::SeqCst));
                 Ok(json!("waited"))
             }
@@ -459,6 +464,33 @@ fn stop_when_idle_waits_for_work_and_takes_no_new() {
     t.daemon.take().unwrap().wait();
     assert!(t.fake.has_seen("stop"));
     assert!(c.ended());
+}
+
+/// What can't be asked for again. A stop when idle that the user asked for does cut it off.
+#[test]
+fn an_update_waits_for_a_call_at_work() {
+    for update in [true, false] {
+        let mut t = start(Limits::default());
+        let mut c = t.home.app("one", json!([]));
+        let call = c.send("extension.call", json!({}));
+        wait_for("the call", || t.fake.has_seen("waits"));
+        let how = if update { "restart" } else { "whenIdle" };
+        t.home
+            .cli()
+            .call("daemon.stop", json!({ how: true }))
+            .unwrap();
+        if update {
+            // the daemon looks five times a second
+            std::thread::sleep(Duration::from_millis(500));
+            assert!(c.call("daemon.status", json!({})).is_ok());
+            t.fake.go.store(true, Ordering::SeqCst);
+            assert_eq!(c.answer(call), Ok(json!("waited")));
+        } else {
+            wait_for("the end", || c.ended());
+            t.fake.go.store(true, Ordering::SeqCst);
+        }
+        t.daemon.take().unwrap().wait();
+    }
 }
 
 #[test]
