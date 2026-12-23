@@ -195,7 +195,7 @@ fn start(limits: Limits) -> Test {
         *m.lock().unwrap() = Some(fake.clone());
         std::thread::spawn(move || {
             for s in network.incoming().flatten() {
-                accept(false, daepilot::server::plain(s));
+                accept(Way::Private, daepilot::server::plain(s));
             }
         });
         Modules {

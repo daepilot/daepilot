@@ -23,10 +23,10 @@ test("approvals: ask in one connection, answer in another", async () => {
   assert.deepEqual((await window.approvals.list()).map((a) => a.context), [{ tab: 2 }]);
   const waiting: string[][] = [];
   window.approvals.onWaiting((all) => waiting.push(all.map((a) => a.id)));
+  await waitFor(() => waiting.length === 1);
   const answer = third.answer();
   daemon.drop();
-  await waitFor(() => daemon.connections === 0);
-  await waitFor(() => daemon.connections === 2);
+  await waitFor(() => waiting.length === 2);
   await third.withdraw();
   assert.equal(await answer, "withdrawn");
   await assert.rejects(window.approvals.answer(third.id, "allow"), { kind: "not_found" });

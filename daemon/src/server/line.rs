@@ -39,6 +39,8 @@ pub struct Line {
     /// came with the handshake
     early: Mutex<Vec<u8>>,
     quit: AtomicBool,
+    /// true: it ends as with `quit`, together with every other line that has this one
+    over: Option<Arc<AtomicBool>>,
     /// a read later than this fails
     until: Mutex<Option<Instant>>,
 }
@@ -55,8 +57,15 @@ impl Line {
             sending: Mutex::new(()),
             early: Mutex::default(),
             quit: AtomicBool::new(false),
+            over: None,
             until: Mutex::new(Some(Instant::now() + max)),
         })
+    }
+
+    /// Ends it, too, once `over` is true.
+    pub fn with(mut self, over: Arc<AtomicBool>) -> Line {
+        self.over = Some(over);
+        self
     }
 
     /// TLS from here on, with the server that has a certificate for `name`.
@@ -108,9 +117,14 @@ impl Line {
     /// between.
     fn raw(&self, buf: &mut [u8]) -> Result<usize> {
         const LOOK: Duration = Duration::from_millis(250);
+        let mut there = false;
         loop {
-            if self.quit.load(Ordering::SeqCst) {
+            let over = |o: &Arc<AtomicBool>| o.load(Ordering::SeqCst);
+            if self.quit.load(Ordering::SeqCst) || self.over.as_ref().is_some_and(over) {
                 return Ok(0);
+            }
+            if there {
+                return (&self.tcp).read(buf);
             }
             let until = *lock(&self.until);
             let left = until.map_or(LOOK, |u| u.saturating_duration_since(Instant::now()));
@@ -118,9 +132,7 @@ impl Line {
                 return Err(ErrorKind::TimedOut.into());
             }
             // rounded up: 0 would be no wait at all
-            if readable(&self.tcp, left.min(LOOK).as_millis() as i32 + 1)? {
-                return (&self.tcp).read(buf);
-            }
+            there = readable(&self.tcp, left.min(LOOK).as_millis() as i32 + 1)?;
         }
     }
 

@@ -105,9 +105,19 @@ pub trait DeviceGate: Send + Sync {
 /// Makes a connection's handshake, within the time given. On the connection's own thread, once it's let in.
 pub type Opens = Box<dyn FnOnce(Duration) -> std::io::Result<Box<dyn Transport>> + Send>;
 
-/// Hands the server a connection from the network (remote/ listens, the server speaks), and whether it comes through
-/// a relay.
-pub type Accept = Arc<dyn Fn(bool, Opens) + Send + Sync>;
+/// Where a connection comes from. Counted apart: strangers of one don't keep out those of another.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Way {
+    /// this computer, any user of it
+    Here,
+    Tailscale,
+    /// a private network, where anybody may be
+    Private,
+    Relay,
+}
+
+/// Hands the server a connection from the network (remote/ listens, the server speaks).
+pub type Accept = Arc<dyn Fn(Way, Opens) + Send + Sync>;
 
 pub struct Question {
     /// who wants it, as the user knows it

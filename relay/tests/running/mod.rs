@@ -171,9 +171,9 @@ impl Daemon {
         raw.send(&second)
     }
 
-    /// Its line, once it's ready. Err: the code it was closed with.
+    /// Its line, once it's ready. Err: the code it was closed with, if it got that far.
     pub fn line(&self, relay: &str, hello: Value) -> Result<Raw, Option<u16>> {
-        let mut raw = Raw::to(&format!("{relay}/v1/host")).unwrap();
+        let mut raw = Raw::to(&format!("{relay}/v1/host")).map_err(|_| None)?;
         raw.say(&hello.to_string());
         if self.prove(&mut raw) && raw.hear() == Some(json!({ "ready": true })) {
             return Ok(raw);

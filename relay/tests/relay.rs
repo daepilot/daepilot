@@ -4,14 +4,14 @@
 mod common;
 mod running;
 
-use common::site::{Phone, Site};
+use common::site::{PING, Phone, Site, frame};
 use common::{Client, kind, wait_for};
 use daepilot::server::line::Transport;
 use daepilot::server::{Limits, ws};
 use daepilot_relay::{Options, serve};
 use running::{Daemon, Raw, Running, fetch};
 use serde_json::{Value, json};
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::TcpStream;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -264,15 +264,12 @@ fn it_has_limits() {
     // connections of one address: 2 lines, a pair, and up to 5 more
     let mut more = vec![];
     wait_for("the last place", || {
-        let n = Raw::to(&format!("{url}/v1/host")).unwrap();
-        n.line
-            .until(Some(Instant::now() + Duration::from_millis(200)));
-        let mut n = n;
-        let full = n.closed() == Some(4429);
-        more.push(n);
+        let one = Raw::to(&format!("{url}/v1/host"));
+        let full = one.is_err();
+        more.extend(one);
         full
     });
-    assert!(more.len() <= 6, "{}", more.len());
+    assert!(more.len() <= 5, "{}", more.len());
     drop((more, again));
     wait_for("places", || all[2].line(&url, all[2].hello()).is_ok());
 }
@@ -311,6 +308,28 @@ fn who_waits_too_long_or_in_too_great_a_number() {
         took >= Duration::from_secs(9) && took < Duration::from_secs(20),
         "{took:?}"
     );
+    wait_for("room again", || health(&relay).is_some());
+}
+
+/// Those that say nothing count for their address from the start: one address can't use up what is there for all.
+#[test]
+fn one_address_holds_only_its_places() {
+    let relay = Running::new(&["--waiting", "20", "--address", "5"]);
+    let all: Vec<TcpStream> = (0..20)
+        .map(|_| TcpStream::connect(&relay.at).unwrap())
+        .collect();
+    let begun = Instant::now();
+    let held = all.iter().filter(|s| {
+        s.set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        // hung up on: the end, or an error that isn't "nothing yet"
+        let got = (&**s).read(&mut [0; 1]);
+        got.is_err_and(|e| matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut))
+    });
+    assert_eq!(held.count(), 5);
+    // not because they waited too long
+    assert!(begun.elapsed() < Duration::from_secs(9));
+    drop(all);
     wait_for("room again", || health(&relay).is_some());
 }
 
@@ -368,6 +387,35 @@ fn only_so_much_in_a_second_and_not_for_nobody() {
     assert!(me.device(&url).send(b"x") && line.hear().is_some());
 }
 
+/// Answering pings costs the relay as much as passing on messages does.
+#[test]
+fn small_frames_count_too() {
+    let relay = Running::new(&["--rate", "20000"]);
+    let (url, me) = (relay.url(), Daemon::new());
+    let mut line = me.line(&url, me.hello()).ok().unwrap();
+    let device = me.device(&url);
+    let mut daemon = fetch(&url, &mut line);
+    // three seconds' worth, of which one goes at once
+    let begun = Instant::now();
+    for _ in 0..600 {
+        device.line.write(&frame(PING, &[0; 100], true)).unwrap();
+    }
+    assert!(device.send(b"x") && daemon.get().is_some());
+    let took = begun.elapsed();
+    assert!(took >= Duration::from_millis(1900), "{took:?}");
+    // a daemon's line has no more than a device
+    let begun = Instant::now();
+    for _ in 0..600 {
+        line.line.write(&frame(PING, &[0; 100], true)).unwrap();
+    }
+    line.from.binary = false;
+    for _ in 0..600 {
+        while line.from.read().unwrap() != ws::Message::Pong {}
+    }
+    let took = begun.elapsed();
+    assert!(took >= Duration::from_millis(1900), "{took:?}");
+}
+
 /// Behind a proxy it's the caller that counts, not the proxy, and not who the caller says to be.
 #[test]
 fn addresses_behind_a_proxy() {
@@ -404,7 +452,9 @@ fn addresses_behind_a_proxy() {
     // not behind one, nobody is believed
     let relay = Running::new(&["--address", "1"]);
     let _stays = held(&relay, "1.1.1.1");
-    assert_eq!(codes(&relay, &["2.2.2.2"]), [Some(4429)]);
+    let mut s = TcpStream::connect(&relay.at).unwrap();
+    let _ = s.write_all(b"GET /healthz HTTP/1.1\r\nX-Forwarded-For: 2.2.2.2\r\n\r\n");
+    assert_eq!(s.read(&mut [0; 1]).unwrap_or(0), 0);
 }
 
 /// A connection that says nothing for now.

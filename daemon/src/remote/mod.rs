@@ -25,7 +25,8 @@
 //!   connected, how much is sent and when; how long pieces are and how they come tells something of what is done.
 //!   Like anybody who knows the daemon's key, they can call it: use up the 5 tries so that a code must be made again,
 //!   and take the 32 places for who hasn't said hello through a relay. They can also hold back everything
-//! - somebody in the same network, likewise. They also see that this computer runs daepilot
+//! - somebody in the same private network, who can take the 32 places for who hasn't said hello from there, and sees
+//!   that this computer runs daepilot
 //!
 //! With `lan` it's any private network the computer joins, a café's too. How sure it is that an address is
 //! Tailscale's: see tailscale.rs. Grants an app loses are gone for a connected device at its next `hello`.
@@ -54,6 +55,7 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind as Io;
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -151,6 +153,9 @@ struct Door {
     listener: TcpListener,
 }
 
+/// Who came, whether to one of Tailscale's addresses, and `State::over`.
+type Knock = (TcpStream, bool, Arc<AtomicBool>);
+
 #[derive(Default)]
 struct State {
     saved: Saved,
@@ -161,6 +166,8 @@ struct State {
     missed: u64,
     /// one per app
     invites: Vec<Invite>,
+    /// true once a way in is taken away, for every connection let in before, however far it is
+    over: Arc<AtomicBool>,
     /// a device's open connections
     conns: HashMap<u64, String>,
     /// the `urls` each connection was last told, from its `hello` on
@@ -198,6 +205,7 @@ impl State {
     fn cut(&mut self) -> Vec<u64> {
         self.turn_over();
         self.invites.clear();
+        std::mem::take(&mut self.over).store(true, Ordering::SeqCst);
         // one that is between its `hello` and `came` is closed there
         self.told.clear();
         self.conns.drain().map(|(conn, _)| conn).collect()
@@ -367,8 +375,8 @@ impl Remote {
                     looked = Some(Instant::now());
                 }
                 let Some(new) = r.knocks(turn) else { return };
-                for (socket, tailscale) in new {
-                    r.let_in(socket, tailscale);
+                for (socket, tailscale, over) in new {
+                    r.let_in(socket, tailscale, over);
                 }
                 let tick = r.net.tick;
                 drop(r);
@@ -377,17 +385,17 @@ impl Remote {
         });
     }
 
-    fn let_in(&self, socket: TcpStream, tailscale: bool) {
+    fn let_in(&self, socket: TcpStream, tailscale: bool, over: Arc<AtomicBool>) {
         let Ok(key) = self.key() else { return };
-        let serves = if tailscale {
-            Serves::Both
+        let (way, serves) = if tailscale {
+            (Way::Tailscale, Serves::Both)
         } else {
-            Serves::Sealed
+            (Way::Private, Serves::Sealed)
         };
         (self.accept)(
-            false,
+            way,
             Box::new(move |max| {
-                let line = Line::new(socket, max)?;
+                let line = Line::new(socket, max)?.with(over);
                 let (sealed, rest) = ws::accept(&line, serves)?;
                 line.unread(rest);
                 if sealed {
@@ -458,17 +466,17 @@ impl Remote {
     }
 
     /// Who came since the last time, and whether to one of Tailscale's addresses. None: another turn, stop.
-    fn knocks(&self, turn: u64) -> Option<Vec<(TcpStream, bool)>> {
+    fn knocks(&self, turn: u64) -> Option<Vec<Knock>> {
         let mut st = self.lock();
         if st.turn != turn {
             return None;
         }
-        let mut new = vec![];
+        let (mut new, over) = (vec![], st.over.clone());
         st.doors.retain(|d| {
             for _ in 0..AT_ONCE {
                 match d.listener.accept() {
                     Ok((s, from)) if self.of_it(d.tailscale)(from.ip()) => {
-                        new.push((s, d.tailscale))
+                        new.push((s, d.tailscale, over.clone()))
                     }
                     // from elsewhere: hung up on by letting go of it
                     Ok(_) => {}
