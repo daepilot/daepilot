@@ -6,6 +6,7 @@ import { homedir, userInfo } from "node:os";
 import { delimiter, dirname, isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
 import { DaepilotError, hasKind } from "./error.ts";
+import { proveDaemon } from "./proof.ts";
 import { Socket, type Handlers } from "./socket.ts";
 import { VERSION } from "./version.ts";
 
@@ -64,7 +65,7 @@ async function openRunning(handlers: Handlers, signal: AbortSignal): Promise<Soc
   const key = await daemonToken().catch(() => "");
   const { port } = await runningInfo();
   if (typeof port !== "number" || !key) throw new DaepilotError("disconnected", `no running daemon in ${infoFile()}`);
-  return Socket.open(`ws://127.0.0.1:${port}/v1`, handlers, signal, key);
+  return Socket.open(`ws://127.0.0.1:${port}/v1`, handlers, signal, proveDaemon(key, port));
 }
 
 const programName = windows ? "daepilot.exe" : "daepilot";

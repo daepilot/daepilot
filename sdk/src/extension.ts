@@ -1,4 +1,5 @@
-import { Daepilot, sayHello } from "./client.ts";
+import { resolve } from "node:path";
+import { Daepilot, sayHello } from "./daepilot.ts";
 import { DaepilotError } from "./error.ts";
 import { Link } from "./link.ts";
 import { Socket } from "./socket.ts";
@@ -44,7 +45,7 @@ export async function extension(options: ExtensionOptions = {}): Promise<Extensi
       void socket.close();
       throw error;
     }
-  });
+  }, resolve);
   const self = new Extension(link);
   link.onRequest = (method, params) => {
     if (method !== "extension.invoke" || !options.onInvoke) throw new DaepilotError("unknown_method", method);

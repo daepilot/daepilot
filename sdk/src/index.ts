@@ -1,5 +1,6 @@
 export { connect } from "./client.ts";
-export type { Approvals, ConnectOptions, Daepilot, Extensions, Question, Remote } from "./client.ts";
+export type { ConnectOptions } from "./client.ts";
+export type { Approvals, Daepilot, Extensions, Question, Remote } from "./daepilot.ts";
 export { DaepilotError } from "./error.ts";
 export type { ErrorKind } from "./error.ts";
 export { extension } from "./extension.ts";
@@ -20,6 +21,7 @@ export type {
   Invite,
   ProcessInfo,
   RemoteInfo,
+  RemoteOptions,
   TaskInfo,
   TaskState,
   TerminalSize,

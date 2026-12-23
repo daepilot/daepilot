@@ -13,6 +13,7 @@ Version 1. The types are in `protocol/src/lib.rs`; this file says what they mean
 - A close frame is answered with one, then the socket is closed.
 - A daemon that ends closes with 4000 when the user stopped it, with 1012 when a newer one takes its place, else with 1001. After a crash there is no close frame.
 - After 4000 a client doesn't start the daemon again by itself. It takes up one that runs, and starts one only when its app asks for something new: `task.run`, `process.start`, `approval.ask`, `extension.install`, `extension.start`, `extension.call`, `remote.enable`, `remote.invite`, or is started again itself.
+- Through a sealed connection the close code comes from whoever is in between. A device takes 4000 as a reason to show, and never sends a request again because of 1012.
 - The daemon pings every 30 s. A client that hears nothing for 90 s reconnects. A client that doesn't read is dropped.
 - A frame is at most 16 MB, and 64 KB before `hello`. At most 256 connections from this computer and 32 from the network may be waiting for their `hello`; the next one is hung up on.
 
@@ -218,6 +219,7 @@ Off until an app turns it on.
 - `remote`: `{enabled, urls, key, lan, relay}`. `key`: the daemon's public key, base64url. `relay`: `{url, connected}` or null.
 - Three ways in, any of them together: the computer's Tailscale addresses (100.64.0.0/10, fd7a:115c:a1e0::/48), always; with `lan`, its private addresses; with `relay`, a relay server. With none of them there: `unsupported`. Over SSH, forward the local port instead; that needs nothing here.
 - `urls`, best first: `ws://<tailscale>:<port>/v1`, `ws://<private>:<port>/v1/sealed`, `wss://<relay>/v1/to/<host>`. Only Tailscale's addresses, which encrypt by themselves, take the plain `/v1`. Everywhere else a connection is sealed.
+- Tailscale's addresses take `/v1/sealed` too, and `@daepilot/sdk/device` only uses that, whatever the path in `urls`: a web page and React Native send an `Origin`, which `/v1` refuses, and outside the user's Tailscale a 100.64.0.0/10 address may be a stranger's computer, which must not be sent the token.
 - Turning it on asks the person at the computer once, naming the ways in; asking again meanwhile is `exists`. It stays on, on the same port, when the daemon starts again, and the daemon then starts with the computer. Without `port` the daemon picks one. On already with other options: it asks again, and the new ones take the place of the old.
 - It is on or off for all apps. Turning it off closes every device's connection; they stay paired.
 - A code has 10 characters, works once and for 5 minutes. After 5 wrong tries, whoever made them, it is gone. An app has one at a time. Without an address to connect to, `invite` is `unsupported`.

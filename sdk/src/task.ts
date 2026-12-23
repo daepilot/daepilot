@@ -1,4 +1,3 @@
-import { resolve } from "node:path";
 import { DaepilotError } from "./error.ts";
 import type { Link } from "./link.ts";
 import { callback, quiet } from "./listeners.ts";
@@ -241,9 +240,9 @@ export class Tasks {
   }
 
   async run(prompt: string, { schema, ...options }: RunOptions & { schema?: AnySchema }): Promise<Task<any>> {
-    const folder = options.folder === undefined ? undefined : resolve(options.folder);
-    const params = { ...options, prompt, folder, schema: schema && jsonSchema(schema) };
     const { link, asks } = this.#shared;
+    const folder = options.folder === undefined ? undefined : link.folder(options.folder);
+    const params = { ...options, prompt, folder, schema: schema && jsonSchema(schema) };
     return asks.take(() =>
       link.request("task.run", params, ({ task }) => {
         const mine = this.get(task.id, schema);

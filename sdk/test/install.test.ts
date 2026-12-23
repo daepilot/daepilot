@@ -141,7 +141,8 @@ test("nothing installed: the package's program is, starts and is connected to", 
   const { pid } = daemon();
   process.kill(pid, "SIGKILL");
   await waitFor(() => daemon().pid !== pid);
-  assert.equal((await one.does("daepilot.status()")).version, newer);
+  // all of them: one that isn't connected when the user stops the daemon isn't told
+  for (const app of [one, two, three]) assert.equal((await app.does("daepilot.status()")).version, newer);
 
   // stopped by the user: only something new starts it
   execFileSync(join(home, "bin", exe), ["daemon", "stop"], { env });

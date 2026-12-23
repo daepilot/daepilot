@@ -1,0 +1,17 @@
+{
+  "name": "phone-example",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "host": "node host.ts",
+    "serve": "node serve.ts"
+  },
+  "dependencies": {
+    "@daepilot/sdk": "file:../../sdk",
+    "esbuild": "^0.28.2",
+    "uqr": "^0.1.3"
+  }
+}
