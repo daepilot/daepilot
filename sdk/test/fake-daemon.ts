@@ -9,7 +9,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { WebSocketServer, type WebSocket } from "ws";
-import type { Approval, Choice, Grant, ProcessInfo, TaskInfo } from "../src/wire.ts";
+import type { AgentInfo, Approval, Choice, Grant, ProcessInfo, TaskInfo } from "../src/wire.ts";
 
 class Refusal extends Error {
   kind: string;
@@ -37,6 +37,15 @@ interface FakeProcess {
   input: Buffer[];
 }
 
+const AGENT: AgentInfo = {
+  id: "claude",
+  name: "Claude Code",
+  installed: true,
+  version: "1",
+  loggedIn: null,
+  answers: { hold: "strict", why: null },
+  folder: { hold: "loose", why: "It does as it likes." },
+};
 const NEEDS: [prefix: string, grant: Grant][] = [
   ["process.", "process"],
   ["task.", "run"],
@@ -263,7 +272,7 @@ export class FakeDaemon {
       case "daemon.status":
         return { version: "0.0.0", protocol: 1, pid: 1, startedAt: 0, connections: this.#conns.size, busy: 0, draining: false };
       case "agent.list":
-        return { agents: [{ id: "claude", name: "Claude Code", installed: true, version: "1", loggedIn: null }] };
+        return { agents: [AGENT] };
       case "task.run": {
         const info: TaskInfo = {
           id: `t${++this.#ids}`,
