@@ -63,7 +63,7 @@ pub fn uninstall(home: &Path, yes: bool) -> std::result::Result<String, String> 
             note(&name, again(|| remove_program(&e.path())));
         }
     }
-    let _ = std::fs::remove_dir(&bin);
+    let _ = remove_emptied(&bin, |name| name.starts_with("daepilot"));
     drop(lock);
     note(
         "daemon.lock",
@@ -75,7 +75,9 @@ pub fn uninstall(home: &Path, yes: bool) -> std::result::Result<String, String> 
             left.join("\n")
         ));
     }
-    let _ = std::fs::remove_dir(home);
+    let _ = remove_emptied(home, |name| {
+        FILES.contains(&name) || FOLDERS.contains(&name) || ["bin", "daemon.lock"].contains(&name)
+    });
     let rest = if home.exists() {
         format!(". What else is in {} stays", home.display())
     } else {
@@ -117,6 +119,19 @@ fn remove_program(file: &Path) -> Result<()> {
     }
 }
 
+/// Removes a folder unless something is in it that isn't `ours`. What was just deleted may be listed until the last
+/// who has it open lets go.
+fn remove_emptied(dir: &Path, ours: impl Fn(&str) -> bool) -> Result<()> {
+    again(|| {
+        let done = std::fs::remove_dir(dir);
+        let mut in_it = std::fs::read_dir(dir).into_iter().flatten().flatten();
+        if done.is_err() && in_it.any(|e| !ours(&e.file_name().to_string_lossy())) {
+            return Ok(());
+        }
+        done
+    })
+}
+
 /// What just ended, or a virus scanner, may have a file open for a moment.
 fn again(f: impl Fn() -> Result<()>) -> Result<()> {
     for _ in 0..50 {
@@ -128,4 +143,39 @@ fn again(f: impl Fn() -> Result<()>) -> Result<()> {
         }
     }
     f()
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_folder_somebody_still_looks_at_goes_a_moment_later() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let home = std::env::temp_dir().join(format!("daepilot-t{}", crate::safe::id()));
+        let bin = home.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        // as a virus scanner has it open: all shared but deleting
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        let open = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(3)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(&bin)
+            .unwrap();
+        let looks = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(open);
+        });
+        remove_emptied(&bin, |_| false).unwrap();
+        remove_emptied(&home, |name| name == "bin").unwrap();
+        looks.join().unwrap();
+        assert!(!home.exists());
+
+        std::fs::create_dir(&home).unwrap();
+        std::fs::write(home.join("mine.txt"), "").unwrap();
+        remove_emptied(&home, |name| name == "bin").unwrap();
+        assert!(home.join("mine.txt").exists());
+        std::fs::remove_dir_all(&home).unwrap();
+    }
 }
