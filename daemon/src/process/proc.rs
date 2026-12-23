@@ -2,7 +2,8 @@
 //!
 //! Every attached connection has a place in each stream, and one thread (`pump`) sends each connection what lies
 //! between its place and the end. Opening again only sets the place, so what is replayed and what comes next are one
-//! sequence without a gap or an overlap.
+//! sequence without a gap or an overlap. The one that reads fastest sets the pace of the process. The others may fall
+//! behind, up to what is kept: then they go on at the oldest kept byte.
 
 use super::input::Input;
 use super::spawn::{self, Started};
@@ -25,11 +26,11 @@ pub const KEEP_PIPE: usize = 8 * 1024 * 1024;
 /// Less than `PIECE` waits this long for more, and an event carries at most `PIECE`.
 const WINDOW: Duration = Duration::from_millis(16);
 pub const PIECE: usize = 64 * 1024;
-/// A stream isn't read further while an attached connection has more than this still to be sent: what it is due is
-/// never cut off. Far below what is kept.
+/// A stream isn't read further while every attached connection has more than this still to be sent: a single one never
+/// misses anything. Far below what is kept.
 const LAG: u64 = 256 * 1024;
-/// A connection gets nothing more while this much is on its way to it: one that reads slower than the process writes
-/// slows the process down. One that doesn't read at all is dropped by the server.
+/// A connection gets nothing more while this much is on its way to it. One that doesn't read at all is dropped by the
+/// server.
 const ON_ITS_WAY: usize = 4 * 1024 * 1024;
 /// How long the last output may take once the process has ended: something it started may hold its output open.
 const DRAIN: Duration = Duration::from_secs(2);
@@ -120,45 +121,49 @@ impl State {
         self.streams.iter().map(Stream::end).collect()
     }
 
-    /// The most a live connection still has to get of a stream.
+    /// What the live connection that has most of a stream still has to get of it.
     fn lag(&self, stream: usize) -> u64 {
         let end = self.streams[stream].end();
         self.attached
             .iter()
             .filter(|a| a.live)
             .map(|a| end - a.next[stream])
-            .max()
+            .min()
             .unwrap_or(0)
     }
 
-    /// Whether a stream isn't read further because a connection has too much of it still to get.
+    /// Whether a stream isn't read further because every connection has too much of it still to get.
     fn held_back(&self) -> bool {
         (0..self.streams.len()).any(|s| self.lag(s) > LAG)
     }
 
     fn unsent(&self) -> bool {
-        let exit = self.ended.is_some() && self.attached.iter().any(|a| a.live && !a.told_exit);
-        exit || (0..self.streams.len()).any(|s| self.lag(s) > 0)
+        let ends = self.ends();
+        let mut live = self.attached.iter().filter(|a| a.live);
+        live.any(|a| a.next != ends || self.ended.is_some() && !a.told_exit)
     }
 
     /// The next event, and who gets it: what lies before `until`, or a full piece. Its place moves on. Connections
-    /// that have no `room` are passed over.
+    /// that have no `room` are passed over, and who gets one has its next turn after the others.
     fn next(&mut self, until: &[u64], room: impl Fn(u64) -> bool) -> Option<(u64, Event)> {
-        for a in self.attached.iter_mut().filter(|a| a.live && room(a.conn)) {
+        let turns = self.attached.iter_mut().enumerate();
+        for (i, a) in turns.filter(|(_, a)| a.live && room(a.conn)) {
+            let conn = a.conn;
             for (stream, s) in self.streams.iter().enumerate() {
                 let at = a.next[stream].max(s.start);
                 let unsent = (s.end() - at) as usize;
                 if unsent > 0 && (at < until[stream] || unsent >= PIECE || self.ended.is_some()) {
                     let data = s.copy(at, unsent.min(PIECE));
                     a.next[stream] = at + data.len() as u64;
-                    return Some((a.conn, Event::Output { stream, at, data }));
+                    self.attached[i..].rotate_left(1);
+                    return Some((conn, Event::Output { stream, at, data }));
                 }
             }
             if let Some((_, code)) = self.ended
                 && !a.told_exit
             {
                 a.told_exit = true;
-                return Some((a.conn, Event::Exit(code)));
+                return Some((conn, Event::Exit(code)));
             }
         }
         None

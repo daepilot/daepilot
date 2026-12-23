@@ -22,9 +22,14 @@ impl Consent for Yes {
 }
 
 fn start() -> (Daemon, Home) {
+    start_with(Duration::from_secs(2))
+}
+
+/// `write`: how long a connection may read nothing.
+fn start_with(write: Duration) -> (Daemon, Home) {
     let home = Home::new();
     let limits = Limits {
-        write: Duration::from_secs(2),
+        write,
         queue: 8 * 1024 * 1024,
         ..Limits::default()
     };
@@ -124,6 +129,41 @@ fn who_does_not_read_is_dropped_and_the_other_goes_on() {
     assert!(longest < Duration::from_secs(5), "{longest:?}");
     let s = other.call("daemon.status", json!({})).unwrap();
     assert_eq!(s["connections"], 1);
+}
+
+#[test]
+fn who_reads_slowly_misses_some_and_the_other_gets_it_all() {
+    let (_daemon, home) = start_with(Duration::from_secs(600));
+    let token = home.register("one", json!(["process"]));
+    let connect = || {
+        let mut c = home.connect();
+        c.hello("one", &token).unwrap();
+        c
+    };
+    let (mut slow, mut other) = (connect(), connect());
+    start_flood(&mut slow);
+    let open: Value = json!({ "name": "flood", "from": [0, 0] });
+    other.call("process.open", open).unwrap();
+    // the slow one reads nothing until the other has its exit
+    assert_eq!(read_flood(&mut other, |_, _| {}), LINES);
+    let (mut next, mut jumps, mut last) = (0, 0, vec![]);
+    loop {
+        let e = slow.event();
+        if e["method"] == "process.exit" {
+            assert_eq!(e["params"]["code"], 7);
+            break;
+        }
+        if e["method"] != "process.output" || e["params"]["stream"] != 0 {
+            continue;
+        }
+        let at = e["params"]["at"].as_u64().unwrap();
+        assert!(at >= next, "an overlap");
+        jumps += usize::from(at > next);
+        last = B64.decode(e["params"]["b64"].as_str().unwrap()).unwrap();
+        next = at + last.len() as u64;
+    }
+    assert_eq!(jumps, 1);
+    assert!(last.ends_with(format!("{:08}\n", LINES - 1).as_bytes()));
 }
 
 const EVENTS: usize = 600; // 64 KB each: many times what may wait for a connection here

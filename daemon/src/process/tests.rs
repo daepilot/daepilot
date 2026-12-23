@@ -120,6 +120,8 @@ struct Sent {
     slow: Duration,
     /// what is on its way to every connection
     waiting: AtomicUsize,
+    /// a connection that has no room, whatever the others have
+    full: AtomicU64,
 }
 
 impl Sent {
@@ -138,7 +140,10 @@ impl Outbox for Sent {
         self.push(conn, event, params);
         true
     }
-    fn waiting(&self, _: u64) -> usize {
+    fn waiting(&self, conn: u64) -> usize {
+        if self.full.load(Ordering::SeqCst) == conn {
+            return usize::MAX;
+        }
         self.waiting.load(Ordering::SeqCst)
     }
     fn to_app(&self, _: &str, _: Option<Grant>, _: &str, _: Value) -> usize {
@@ -996,6 +1001,48 @@ fn the_last_output_waits_for_a_connection_without_room() {
     d.sent.waiting.store(0, Ordering::SeqCst);
     assert_eq!(d.wait_exit(1), 0);
     assert!(d.got(1).0[0].1.ends_with(&counted(HELD)));
+}
+
+#[test]
+fn who_has_no_room_holds_up_nobody_and_catches_up() {
+    let d = Daemon::new(LONG);
+    d.sent.full.store(2, Ordering::SeqCst);
+    d.start(1, "a", "count", json!({}));
+    d.app(2, "process.open", json!({ "name": "a" }));
+    assert_eq!(d.wait_exit(1), 7);
+    let whole = d.got(1).0[0].1.clone();
+    check_count(&whole);
+    assert_eq!(d.got(2), Run::default());
+    d.sent.full.store(0, Ordering::SeqCst);
+    assert_eq!(d.wait_exit(2), 7);
+    let ([(at, data), _], _) = d.got(2);
+    assert!(whole[at.unwrap() as usize..] == data);
+}
+
+#[test]
+fn two_that_read_get_their_output_at_the_same_pace() {
+    let slow = Duration::from_millis(1);
+    let d = Daemon::with(
+        LONG,
+        Sent {
+            slow,
+            ..Sent::default()
+        },
+    );
+    d.start(1, "a", "count", json!({}));
+    d.app(2, "process.open", json!({ "name": "a" }));
+    assert_eq!((d.wait_exit(1), d.wait_exit(2)), (json!(7), json!(7)));
+    let log = d.sent.log.lock().unwrap();
+    let opened = log.iter().position(|(c, ..)| *c == 2).unwrap();
+    let exit = log.iter().position(|(_, e, _)| e == "process.exit");
+    let bytes = |conn: u64| -> usize {
+        let both = log[opened..exit.unwrap()].iter();
+        both.filter(|(c, e, _)| *c == conn && e == "process.output")
+            .map(|(.., p)| p["b64"].as_str().unwrap().len())
+            .sum()
+    };
+    let (one, two) = (bytes(1), bytes(2));
+    assert!(one.min(two) > one.max(two) / 2, "{one} and {two}");
 }
 
 #[test]

@@ -274,6 +274,7 @@ console.log(`It ended with ${await server.ended()}.`);
 ```
 
 - `open` gives the output from before too, as far as it is kept: the last 8 MB of each stream, 1 MB of a terminal.
+- A slow reader, such as a phone on a bad network, doesn't slow a process down while another one reads faster. If it falls too far behind it misses some: `at` in `onOutput` jumps.
 - One that ended can be opened for 10 minutes more, to read its output. `start` with its name takes its place.
 - `baseEnv: process.env` gives it your app's environment. Without it, it has the daemon's.
 - Without `keep` it ends soon after your app is gone.
