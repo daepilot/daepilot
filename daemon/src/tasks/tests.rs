@@ -940,6 +940,20 @@ fn the_others_ask_in_a_folder() {
     assert!(asked().is_empty());
 }
 
+/// Copilot asks to read the paths in a command, and runs the command after a yes to that.
+#[test]
+fn a_question_about_a_part_shows_the_whole() {
+    let d = daemon();
+    let folder = temp();
+    let prompt = r#"tool execute {"command":"ls ..; rm x","asks":{"path":".."}}"#;
+    let p = json!({ "prompt": prompt, "folder": folder.path(), "agent": "copilot", "loose": true });
+    assert_eq!(d.said(p), "allowed");
+    let asked = d.person.asked.lock().unwrap();
+    assert_eq!(asked[0].1.tool, "Command");
+    assert_eq!(asked[0].1.input["command"], "ls ..; rm x");
+    assert_eq!(asked[0].1.input["asks"]["path"], "..");
+}
+
 #[test]
 fn a_loose_agent_needs_the_users_yes_once() {
     let d = daemon();

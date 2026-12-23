@@ -840,7 +840,13 @@ fn speak_acp(args: &[String], version: &str, out: bool) {
                             { "optionId": "a", "kind": "allow_always" }, { "optionId": "o", "kind": "allow_once" },
                             { "optionId": "r", "kind": "reject_once" },
                         ]);
-                        let call = json!({ "toolCallId": "c1", "rawInput": {}, "locations": [] });
+                        let mut call =
+                            json!({ "toolCallId": "c1", "rawInput": {}, "locations": [] });
+                        // (Copilot first asks for the paths in a command, as if it read them)
+                        if input["asks"].is_object() {
+                            (call["kind"], call["rawInput"]) =
+                                (json!("read"), input["asks"].clone());
+                        }
                         put(
                             json!({ "jsonrpc": "2.0", "id": "q1", "method": "session/request_permission",
                             "params": { "sessionId": "s1", "toolCall": call, "options": options } }),

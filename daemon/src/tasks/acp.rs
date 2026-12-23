@@ -779,15 +779,7 @@ impl Heard<'_> {
     fn tool(&mut self, new: &Value) -> Value {
         let id = new["toolCallId"].as_str().unwrap_or("").to_string();
         let known = self.tools.entry(id).or_default();
-        for key in ["name", "title", "kind", "rawInput", "locations"] {
-            let v = &new[key];
-            let empty = v.is_null()
-                || v.as_array().is_some_and(Vec::is_empty)
-                || v.as_object().is_some_and(Map::is_empty);
-            if !empty {
-                known.insert(key.into(), v.clone());
-            }
-        }
+        add(known, new);
         Value::Object(known.clone())
     }
 
@@ -846,7 +838,15 @@ impl Peer for Heard<'_> {
             rpc.unknown(id);
             return Ok(());
         }
-        let call = self.tool(&params["toolCall"]);
+        let ask = &params["toolCall"];
+        let item = ask["toolCallId"].as_str().unwrap_or("");
+        let first = self.tools.get(item).cloned().unwrap_or_default();
+        let mut call = first.clone();
+        add(&mut call, ask);
+        // a yes to one part of a tool is one to the tool: Copilot asks to read a path that is in a command, and then runs
+        // the command
+        let part = first.get("kind").is_some_and(|k| *k != call["kind"]);
+        let (first, call) = (Value::Object(first), Value::Object(call));
         let options = params["options"].as_array();
         let option = |kind: &str| {
             let o = options.into_iter().flatten().find(|o| o["kind"] == kind)?;
@@ -860,19 +860,34 @@ impl Peer for Heard<'_> {
         let folder = self.job.folder.as_ref().filter(|_| yes.is_some());
         let q = Question {
             id,
-            item: params["toolCall"]["toolCallId"]
-                .as_str()
-                .unwrap_or("")
-                .into(),
+            item: item.into(),
             yes: yes.unwrap_or_default(),
             no,
         };
         match folder {
             None => rpc.answer(q, false),
+            Some(_) if part => {
+                let mut all = given(&first);
+                all["asks"] = given(ask);
+                rpc.put(q, tool_name(&first), all);
+            }
             Some(f) if self.agent.reads && reads_inside(&call, f) => rpc.answer(q, true),
             Some(_) => rpc.put(q, tool_name(&call), given(&call)),
         }
         Ok(())
+    }
+}
+
+/// Adds what is new of a tool to what is known.
+fn add(known: &mut Map<String, Value>, new: &Value) {
+    for key in ["name", "title", "kind", "rawInput", "locations"] {
+        let v = &new[key];
+        let empty = v.is_null()
+            || v.as_array().is_some_and(Vec::is_empty)
+            || v.as_object().is_some_and(Map::is_empty);
+        if !empty {
+            known.insert(key.into(), v.clone());
+        }
     }
 }
 
