@@ -423,8 +423,12 @@ impl Outbox for Hub {
     }
 
     fn close(&self, conn: u64) {
+        self.close_with(conn, 1000);
+    }
+
+    fn close_with(&self, conn: u64, code: u16) {
         if let Some(c) = self.get(conn) {
-            c.close(1000);
+            c.close(code);
         }
     }
 

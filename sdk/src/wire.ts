@@ -96,6 +96,8 @@ export interface Approval extends ApprovalAsk {
   id: string;
   /** The task it belongs to, when the daemon asks for one. */
   task: string | null;
+  /** `dialog`: only the person at the computer, in the system's own dialog. The app shows no buttons then. */
+  answeredBy: "app" | "dialog";
   askedAt: number;
 }
 

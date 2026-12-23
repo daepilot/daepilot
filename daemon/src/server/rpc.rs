@@ -6,7 +6,7 @@ use super::ws::{self, End, Message};
 use super::{Counted, Server, VERSION, files, lock, spawn};
 use crate::module::{Caller, Kind, Opens, Outbox, Question, Way, Who};
 use crate::{peer, safe};
-use daepilot_protocol::{ErrorKind, Failure, Grant, PROTOCOL};
+use daepilot_protocol::{CLOSE_REMOVED, ErrorKind, Failure, Grant, PROTOCOL};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -380,9 +380,10 @@ fn hello(server: &Server, conn: &Conn, params: Value) -> Answer {
             Ok(result)
         }
         // its part lets nobody in any more, and a device takes a refusal for the end of its pairing
-        Err(_) if h.device.is_some() && server.stopping() => {
-            Err(Failure::new(ErrorKind::Draining, "the daemon is stopping"))
-        }
+        Err(_) if h.device.is_some() && server.closes_to_devices() => Err(Failure::new(
+            ErrorKind::Draining,
+            "the daemon lets no device in now",
+        )),
         Err(why) => {
             // the reason is for the user's log, not for who asks
             let line = format!("connection {}: hello refused, {why} ({client})", conn.id);
@@ -667,7 +668,10 @@ fn own(server: &Arc<Server>, method: &str, params: Value) -> Answer {
             }
             files::log(&server.home, &format!("app {app} removed"));
             for c in hub.of(&app) {
-                c.close(1000);
+                let device = c
+                    .caller()
+                    .is_some_and(|w| matches!(w.kind, Kind::Device(_)));
+                c.close(if device { CLOSE_REMOVED } else { 1000 });
             }
             for m in &server.modules {
                 m.removed(&app);

@@ -13,6 +13,10 @@ pub const PROTOCOL: u32 = 1;
 
 /// The WebSocket close code of a daemon that the user stopped: a client doesn't start it again by itself.
 pub const CLOSE_STOPPED: u16 = 4000;
+/// To a device: remote access was turned off. It stays paired.
+pub const CLOSE_REMOTE_OFF: u16 = 4001;
+/// To a device: it isn't paired any more.
+pub const CLOSE_REMOVED: u16 = 4002;
 
 /// Why a request failed. On the wire: JSON-RPC's `error` with `data.kind`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -268,7 +272,20 @@ pub struct Approval {
     pub ask: ApprovalAsk,
     /// the task it belongs to, when the daemon asks for one
     pub task: Option<String>,
+    #[serde(default)]
+    pub answered_by: AnsweredBy,
     pub asked_at: u64,
+}
+
+/// Who may answer a prompt.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AnsweredBy {
+    /// the app, with `approval.answer`
+    #[default]
+    App,
+    /// only the person at the computer, in the daemon's own dialog
+    Dialog,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

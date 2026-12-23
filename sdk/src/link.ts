@@ -6,7 +6,7 @@ const FIRST_RETRY_MS = 50;
 const SLOWEST_RETRY_MS = 5_000;
 /** How long calls wait for a daemon that doesn't come back. */
 const PATIENCE_MS = 60_000;
-/** When the user stopped it: beside the daemon a try is only a look at a file. */
+/** When the user turned it off: beside the daemon a try is only a look at a file. */
 const STOPPED_RETRY_MS = 1_000;
 /** And nobody is about to start it. */
 const STOPPED_PATIENCE_MS = 2_000;
@@ -14,8 +14,15 @@ const STOPPED_PATIENCE_MS = 2_000;
 /** What the daemon says when it ends a connection: the user stopped it, a newer one takes its place. */
 export const STOPPED = 4000;
 const RESTARTS = 1012;
-/** How often `start` tries when it came upon one that makes room. */
-const START_TRIES = 6;
+/** The device isn't paired any more. */
+const REMOVED = 4002;
+/** The user turned it off, and may turn it on again. */
+const OFF = new Map([
+  [STOPPED, "daepilot was stopped"],
+  [4001, "remote access was turned off at the computer"],
+]);
+/** How often something is asked of a daemon that makes room for a newer one. */
+const ROOM_TRIES = 6;
 
 /** What starts a daemon that the user stopped. */
 const NEW = new Set([
@@ -91,7 +98,8 @@ export class Link {
   #abort = new AbortController();
   /** What the last connection was closed with. */
   #code: number | undefined;
-  #stopped = false;
+  /** Of `OFF`, since there is no connection. */
+  #off: number | undefined;
   /** Something new was asked for since there is no connection. */
   #wanted = false;
   #hurry = false;
@@ -110,8 +118,7 @@ export class Link {
         return this.#use(await this.#open(0));
       } catch (error) {
         const makesRoom = this.#code === RESTARTS || hasKind(error, "draining");
-        if (!makesRoom || tries === START_TRIES) throw error;
-        this.#code = undefined;
+        if (!makesRoom || tries === ROOM_TRIES) throw error;
         await sleep(wait, this.#abort.signal);
       }
     }
@@ -133,8 +140,8 @@ export class Link {
   restart(): void {
     if (this.#socket || !this.#starts) return;
     this.#wanted = true;
-    if (!this.#stopped) return;
-    this.#stopped = false;
+    if (this.#off !== STOPPED) return;
+    this.#off = undefined;
     this.#hurry = true;
     this.#wake();
   }
@@ -142,11 +149,22 @@ export class Link {
   request<R = any>(method: string, params: object = {}, take: (result: any) => R = (r) => r as R): Promise<R> {
     return new Promise((resolve, reject) => {
       if (this.#ended) throw this.#ended;
-      const call = makeCall(method, params, take, resolve, reject);
-      if (this.#socket) this.#socket.send(call);
-      else this.#waiting.push(call);
+      let tries = 1;
+      const call = makeCall(method, params, take, resolve, (error) => {
+        // Nothing was done, and the daemon hangs up in a moment, unless it waits for what still runs there.
+        if (!call.sent || !hasKind(error, "draining") || tries === ROOM_TRIES) return reject(error);
+        call.sent = false;
+        setTimeout(() => this.#ask(call), FIRST_RETRY_MS * 2 ** (tries++ - 1));
+      });
+      this.#ask(call);
       if (NEW.has(method)) this.restart();
     });
+  }
+
+  #ask(call: Call): void {
+    if (this.#ended) call.fail(this.#ended);
+    else if (this.#socket) this.#socket.send(call);
+    else this.#waiting.push(call);
   }
 
   async close(): Promise<void> {
@@ -156,22 +174,24 @@ export class Link {
   }
 
   #open(downMs: number): Promise<Socket> {
+    this.#code = undefined;
     const handlers: Handlers = {
       event: (method, params) => this.onEvent(method, params),
       request: (method, params) => this.onRequest(method, params),
       closed: (code) => {
         this.#code = code;
-        if (code === STOPPED) this.#stopped = true;
+        if (OFF.has(code!)) this.#off = code;
       },
     };
-    return this.#dial(handlers, this.#abort.signal, downMs, this.#stopped, () => this.#wanted);
+    return this.#dial(handlers, this.#abort.signal, downMs, this.#off === STOPPED, () => this.#wanted);
   }
 
   #use(socket: Socket): void {
     if (this.#ended) return void socket.close();
     this.#socket = socket;
-    this.#code = undefined;
-    this.#stopped = this.#wanted = false;
+    // Else it was closed again already.
+    if (this.#code === undefined) this.#off = undefined;
+    this.#wanted = false;
     socket.use((unanswered) => this.#dropped(unanswered));
     if (this.#socket !== socket) return;
     this.onBack();
@@ -181,6 +201,7 @@ export class Link {
 
   #dropped(unanswered: Call[]): void {
     this.#socket = undefined;
+    if (this.#code === REMOVED) this.#lose(new DaepilotError("unauthorized", "this device was removed at the computer"));
     const again: Call[] = [];
     const repeatable = (method: string) => REPEATABLE.has(method) || (this.#code === RESTARTS && NOT_DONE.has(method));
     for (const call of unanswered) {
@@ -188,17 +209,18 @@ export class Link {
       else if (!call.sent || repeatable(call.method)) again.push(call);
       else call.fail(new DaepilotError("disconnected", `${call.method}: the connection was lost before the answer`));
     }
+    for (const call of again) call.sent = false;
     this.#waiting.unshift(...again);
     this.#wanted = again.some(({ method }) => NEW.has(method));
     if (this.#ended) return;
     void this.#comeBack();
-    this.onState("connecting");
+    this.onState("connecting", this.#why());
   }
 
   async #comeBack(first = FIRST_RETRY_MS): Promise<void> {
     const since = performance.now();
     this.#hurry = false;
-    const slowest = () => (this.#stopped && this.#starts ? STOPPED_RETRY_MS : SLOWEST_RETRY_MS);
+    const slowest = () => (this.#off && this.#starts ? STOPPED_RETRY_MS : SLOWEST_RETRY_MS);
     for (let wait = first; !this.#ended; wait = Math.min(wait * 2 || FIRST_RETRY_MS, slowest())) {
       try {
         if (!this.#hurry) await Promise.race([sleep(wait, this.#abort.signal), new Promise<void>((now) => (this.#wake = now))]);
@@ -208,16 +230,26 @@ export class Link {
       } catch (error) {
         if (this.#ended) return;
         let why = error instanceof DaepilotError ? error : new DaepilotError("internal", String(error));
-        if (this.#stopped && hasKind(why, "disconnected")) why = new DaepilotError("disconnected", "daepilot was stopped");
+        if (hasKind(why, "disconnected")) why = this.#why() ?? why;
         if (!hasKind(why, "disconnected", "daemon_missing", "timeout", "draining", "internal")) {
-          this.#end(why);
-          return this.onLost(why);
+          return this.#lose(why);
         }
         this.onState("connecting", why);
-        const patience = this.#stopped ? STOPPED_PATIENCE_MS : PATIENCE_MS;
+        const patience = this.#off ? STOPPED_PATIENCE_MS : PATIENCE_MS;
         if (performance.now() - since > patience) for (const call of this.#waiting.splice(0)) call.fail(why);
       }
     }
+  }
+
+  /** Why the daemon hung up, if the user turned something off. */
+  #why(): DaepilotError | undefined {
+    const text = OFF.get(this.#off!);
+    return text ? new DaepilotError("disconnected", text) : undefined;
+  }
+
+  #lose(why: DaepilotError): void {
+    this.#end(why);
+    this.onLost(why);
   }
 
   #end(why: DaepilotError): void {

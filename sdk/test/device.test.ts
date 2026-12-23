@@ -453,7 +453,50 @@ test("the user stops the daemon: the device is told, and is back when it runs ag
   assert.equal((await device.agents()).length, 1);
 });
 
-test("nobody in between can have a task run twice", async () => {
+test("remote access is turned off and on again: the device says so, and comes back", async () => {
+  const device = connected(await paired());
+  const why: string[] = [];
+  device.onState((_, error) => error && why.push(error.message));
+  await device.agents();
+  daemon.port = Number(new URL(daemon.url).port);
+  await daemon.end(4001);
+  const off = "remote access was turned off at the computer";
+  await assert.rejects(device.run("hi"), { kind: "disconnected", message: off });
+  assert.equal(device.state, "connecting");
+  assert.deepEqual([...new Set(why)], [off]);
+  await daemon.start();
+  device.resume();
+  assert.equal((await device.agents()).length, 1);
+});
+
+test("a device that is removed while it is connected", async () => {
+  const device = connected(await paired());
+  const result = (await device.run("hi")).result();
+  daemon.sealed[0]!.close(4002);
+  await assert.rejects(result, { kind: "unauthorized" });
+  assert.deepEqual(device.states, ["connected", "ended: unauthorized"]);
+  await assert.rejects(device.agents(), { kind: "unauthorized" });
+  assert.equal(hellos(), 1);
+});
+
+test("what somebody in between says ends no pairing, and has no task run twice", async () => {
+  const device = connected(await paired());
+  for (const code of [1012, 4000, 4001, 4002]) {
+    await device.agents();
+    device.states.length = daemon.seen.length = 0;
+    daemon.onRequest = (method) => {
+      if (method !== "task.run") return;
+      daemon.onRequest = () => {};
+      daemon.sealed[0]!.socket.close(code);
+    };
+    await assert.rejects(device.run("hi"), { kind: "disconnected", message: /lost before the answer/ });
+    await device.agents();
+    assert.deepEqual(device.states, ["connecting", "connected"]);
+    assert.equal(daemon.seen.filter((s) => s.method === "task.run").length, 1);
+  }
+});
+
+test("a newer daemon takes over: what the old one didn't do is asked again", async () => {
   const device = connected(await paired());
   await device.agents();
   daemon.onRequest = (method) => {
@@ -461,9 +504,7 @@ test("nobody in between can have a task run twice", async () => {
     daemon.onRequest = () => {};
     daemon.sealed[0]!.close(1012);
   };
-  await assert.rejects(device.run("hi"), { kind: "disconnected" });
-  await device.agents();
-  assert.equal(daemon.seen.filter((s) => s.method === "task.run").length, 1);
+  assert.ok(daemon.tasks.has((await device.run("hi")).id));
 });
 
 test("asked before the daemon can be reached, answered when it is", async () => {

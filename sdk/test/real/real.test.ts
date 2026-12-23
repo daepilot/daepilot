@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, test } from "node:test";
+import { promisify } from "node:util";
 import { z } from "zod";
 import { connectDevice, pair, type Device, type Pairing } from "../../src/device.ts";
 import { connect, type Daepilot, type Grant, type Process } from "../../src/index.ts";
@@ -48,6 +50,12 @@ describe("against the real daemon and relay", { skip: unready }, () => {
     for (const run of after.reverse()) await run();
     await daemon.close();
   });
+
+  /** `daepilot …`, at the same computer. */
+  async function command(...args: string[]): Promise<string> {
+    const env = { ...process.env, DAEPILOT_CONSENT: join(daemon.home, "..", "consent"), USERPROFILE: daemon.home, HOME: daemon.home };
+    return (await promisify(execFile)(program("daepilot"), args, { env, windowsHide: true })).stdout;
+  }
 
   async function startRelay(): Promise<Relay> {
     const relay = new Relay();
@@ -276,7 +284,52 @@ describe("against the real daemon and relay", { skip: unready }, () => {
     await daepilot.remote.removeDevice(pairing.device);
     await until(() => device.state === "ended");
     assert.equal(device.states.at(-1), "ended: unauthorized");
+    // Nor did it have to ask.
+    assert.deepEqual(device.states, ["connected", "ended: unauthorized"]);
     await assert.rejects(connected(pairing).tasks(), { kind: "unauthorized" });
     assert.deepEqual(await daepilot.remote.devices(), []);
+  });
+
+  test("remote access is turned off, then the app is removed: a connected device knows which it is", async () => {
+    const { daepilot, relay, device } = await phone();
+    const why: string[] = [];
+    device.onState((_, error) => error && why.push(error.message));
+    await device.tasks();
+    await daepilot.remote.disable();
+    const off = "remote access was turned off at the computer";
+    await assert.rejects(device.tasks(), { kind: "disconnected", message: off });
+    assert.deepEqual([...new Set(why)], [off]);
+    await daepilot.remote.enable({ relay: relay.url, relayToken: relay.token });
+    device.resume();
+    assert.deepEqual(await device.tasks(), []);
+    await command("apps", "remove", "real-test");
+    await until(() => device.state === "ended");
+    assert.equal(device.states.at(-1), "ended: unauthorized");
+  });
+
+  test("all of remote access is reset", async () => {
+    const { device } = await phone();
+    await device.tasks();
+    // It starts the daemon again by itself.
+    after.push(() => command("daemon", "stop"));
+    assert.match(await command("remote", "reset"), /1 device is removed/);
+    await until(() => device.state === "ended");
+    assert.equal(device.states.at(-1), "ended: unauthorized");
+  });
+
+  test("a prompt says who answers it", async () => {
+    const use = 'use Write {"file_path":"notes.txt","content":"x"}';
+    const without = await app(["run", "folder"]);
+    const by: string[] = [];
+    without.approvals.onRequested(({ answeredBy }) => by.push(answeredBy));
+    assert.equal(await (await without.run(use, { folder })).result(), "allowed");
+    await without.close();
+    const { daepilot } = await phone();
+    daepilot.approvals.onRequested(({ id, answeredBy }) => {
+      by.push(answeredBy);
+      void daepilot.approvals.answer(id, "deny");
+    });
+    assert.equal(await (await daepilot.run(use, { folder })).result(), "denied");
+    assert.deepEqual(by, ["dialog", "app"]);
   });
 });

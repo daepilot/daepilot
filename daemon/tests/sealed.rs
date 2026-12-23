@@ -8,6 +8,7 @@ use common::site::{self, BINARY, Call, PING, Phone, Site, TEXT, To, between, hon
 use common::{Client, MAX, kind, wait_for};
 use daepilot::server::line::{Line, Transport};
 use daepilot::server::{Limits, ws};
+use daepilot_protocol::{CLOSE_REMOTE_OFF, CLOSE_REMOVED};
 use serde_json::{Value, json};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -247,6 +248,8 @@ fn a_recording_is_worth_nothing() {
     from.binary = true;
     // the handshake is answered, with new keys: the rest doesn't open
     assert!(matches!(from.read(), Ok(ws::Message::Binary(b)) if b.len() == 48));
+    // but for the daemon's word that it hangs up, which only who has the keys can read
+    assert!(matches!(from.read(), Ok(ws::Message::Binary(b)) if b.len() == 1 + 2 + 16));
     assert!(!matches!(from.read(), Ok(ws::Message::Binary(_))));
     assert_eq!(s.calls.load(Ordering::SeqCst), calls);
 }
@@ -435,6 +438,71 @@ fn a_device_is_told_that_the_user_stopped_the_daemon() {
         assert_eq!(p.hello(&mut late), kind("draining"));
     });
     assert_eq!(common::goodbye(c), daepilot_protocol::CLOSE_STOPPED);
+}
+
+/// So that it can tell what comes back from what doesn't.
+#[test]
+fn a_device_is_told_why_it_is_let_go() {
+    let (s, p) = paired(Limits::default());
+    let c = p.connect().unwrap();
+    s.app().call("remote.disable", json!({})).unwrap();
+    assert_eq!(common::goodbye(c), CLOSE_REMOTE_OFF);
+
+    let on = s.enable(json!({ "lan": true }));
+    let p = p.at(on["urls"][0].as_str().unwrap());
+    let c = p.connect().unwrap();
+    // the way in is another one: it comes back
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = free.local_addr().unwrap().port();
+    drop(free);
+    s.enable(json!({ "port": port }));
+    assert_eq!(common::goodbye(c), 1000);
+
+    let p = p.at(s.status()["urls"][0].as_str().unwrap());
+    let (c, other) = (p.connect().unwrap(), Phone::pair(&s, 0));
+    let other = other.connect().unwrap();
+    let mut app = s.app();
+    app.call("device.remove", json!({ "id": p.id })).unwrap();
+    assert_eq!(common::goodbye(c), CLOSE_REMOVED);
+    // the whole app, which turns remote access off too
+    s.home
+        .cli()
+        .call("app.remove", json!({ "app": "one" }))
+        .unwrap();
+    assert_eq!(common::goodbye(other), CLOSE_REMOVED);
+}
+
+/// A relay could have a device forget its pairing, or learn that it was removed.
+#[test]
+fn why_is_only_for_the_device() {
+    let (s, p) = paired(Limits::default());
+    const CLOSE: u8 = 8;
+    let lie = between(
+        &p.url,
+        Arc::new(|to, n, b| {
+            if to == To::Device && n == 2 {
+                return vec![(CLOSE, CLOSE_REMOVED.to_be_bytes().into())];
+            }
+            vec![(BINARY, b)]
+        }),
+    );
+    let mut c = p.at(&lie).connect().unwrap();
+    assert_eq!(c.call("test.echo", json!(1)), kind("ended"));
+    assert_eq!(c.why(), None);
+
+    let c = p.connect().unwrap();
+    // (what goes over the wire, past the client's own reading)
+    let mut raw = c.socket.try_clone().unwrap();
+    s.app()
+        .call("device.remove", json!({ "id": p.id }))
+        .unwrap();
+    let mut got = vec![];
+    let _ = std::io::Read::read_to_end(&mut raw, &mut got);
+    let [.., 0x88, 2, a, b] = got[..] else {
+        panic!("no close frame: {got:?}");
+    };
+    assert_eq!(u16::from_be_bytes([a, b]), 1000);
+    drop(c);
 }
 
 // ---- a relay that isn't honest ----

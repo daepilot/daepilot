@@ -335,6 +335,8 @@ pub mod fakes {
         /// (conn, method, params, max)
         pub requests: Mutex<Vec<(u64, String, Value, Duration)>>,
         pub closed: Mutex<Vec<u64>>,
+        /// what each of `closed` was closed with
+        pub codes: Mutex<Vec<u16>>,
         pub forgotten: Mutex<Vec<String>>,
     }
 
@@ -381,7 +383,11 @@ pub mod fakes {
             Ok(json!({ "answered": conn }))
         }
         fn close(&self, conn: u64) {
+            self.close_with(conn, 1000);
+        }
+        fn close_with(&self, conn: u64, code: u16) {
             self.closed.lock().unwrap().push(conn);
+            self.codes.lock().unwrap().push(code);
         }
         fn is_open(&self, conn: u64) -> bool {
             !self.closed.lock().unwrap().contains(&conn)

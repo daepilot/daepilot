@@ -65,8 +65,12 @@ pub trait Outbox: Send + Sync {
         params: Value,
         max: Duration,
     ) -> Result<Value, Failure>;
-    /// Ends a connection (its device was removed, its extension stopped).
+    /// Ends a connection (its extension stopped).
     fn close(&self, conn: u64);
+    /// The same, saying why.
+    fn close_with(&self, conn: u64, _code: u16) {
+        self.close(conn);
+    }
     /// Whether a connection is still there. A call that waits for long asks this: `gone` comes only after it.
     fn is_open(&self, _conn: u64) -> bool {
         true
@@ -96,6 +100,8 @@ pub trait ExtensionGate: Send + Sync {
 /// Checks a device's `hello` and pairs new ones (remote/).
 pub trait DeviceGate: Send + Sync {
     fn hello(&self, device: &str, token: &str) -> Option<Who>;
+    /// Whether every device is refused now, however good its token.
+    fn off(&self) -> bool;
     /// Where devices find the daemon, for the answer to the `hello` of `conn`. What changes later is an event.
     fn urls(&self, conn: u64) -> Vec<String>;
     /// `device.pair`'s result.

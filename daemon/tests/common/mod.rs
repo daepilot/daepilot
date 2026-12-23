@@ -246,6 +246,12 @@ impl Client {
         )
     }
 
+    /// The code it ended with, if the daemon said one.
+    pub fn why(&mut self) -> Option<u16> {
+        assert!(self.ended());
+        self.from.closed
+    }
+
     /// Whether the daemon ended it.
     pub fn ended(&mut self) -> bool {
         let until = Instant::now() + MAX;
@@ -264,6 +270,9 @@ pub fn kind(k: &str) -> Result<Value, String> {
 
 /// The code the daemon ends a connection with.
 pub fn goodbye(mut c: Client) -> u16 {
+    if c.sealed.is_some() {
+        return c.why().expect("it says why");
+    }
     let mut got = vec![];
     // Windows may end it with an error after the last byte
     let _ = c.socket.read_to_end(&mut got);

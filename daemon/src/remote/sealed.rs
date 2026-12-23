@@ -18,6 +18,8 @@ const PART_MAX: usize = NOISE_MAX - 16 - 1;
 const PART: u8 = 0;
 const LAST: u8 = 1;
 const ALIVE: u8 = 2;
+/// The daemon hangs up, and why: a close code. The one of the WebSocket around it can be anybody's.
+const END: u8 = 3;
 
 pub struct Sealed {
     line: Arc<Line>,
@@ -152,6 +154,7 @@ impl Sealed {
                 if from.begun { ws::more(f) } else { f }
             }
             ALIVE if data.is_empty() => ws::frame(ws::PONG, &[], mask),
+            END if data.len() == 2 && !self.of_client => ws::frame(ws::CLOSE, data, mask),
             _ => return Err(bad("another first byte")),
         };
         from.at = 0;
@@ -184,9 +187,14 @@ impl Transport for Sealed {
                 self.send(LAST, left, &mut sent)
             }
             ws::PING => self.send(ALIVE, &[], &mut sent),
-            ws::CLOSE => self
-                .line
-                .write(&ws::frame(ws::CLOSE, &data, mask(self.calls))),
+            ws::CLOSE => {
+                if self.of_client && data.len() >= 2 {
+                    self.send(END, &data[..2], &mut sent)?;
+                }
+                let plain = 1000u16.to_be_bytes();
+                self.line
+                    .write(&ws::frame(ws::CLOSE, &plain, mask(self.calls)))
+            }
             // an answer to a ping, which there is none of in here
             _ => Ok(()),
         }

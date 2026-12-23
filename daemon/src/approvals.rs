@@ -9,7 +9,7 @@
 
 use crate::module::*;
 use crate::safe;
-use daepilot_protocol::{Approval, ApprovalAsk, Choice, ErrorKind, Failure, Grant};
+use daepilot_protocol::{AnsweredBy, Approval, ApprovalAsk, Choice, ErrorKind, Failure, Grant};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -35,8 +35,6 @@ struct Entry {
     approval: Approval,
     /// of what the app put in it
     bytes: usize,
-    /// asked in a system dialog: no app answers it
-    person: bool,
     /// since when its app has no connection
     alone: Option<Instant>,
     answer: Option<(Choice, Instant)>,
@@ -117,12 +115,13 @@ impl Approvals {
         task: Option<&str>,
         ask: ApprovalAsk,
         bytes: usize,
-        person: bool,
+        answered_by: AnsweredBy,
     ) -> Option<Approval> {
         let approval = Approval {
             id: safe::id(),
             ask,
             task: task.map(String::from),
+            answered_by,
             asked_at: safe::now_ms(),
         };
         let sweep = {
@@ -138,7 +137,6 @@ impl Approvals {
                     app: app.into(),
                     approval: approval.clone(),
                     bytes,
-                    person,
                     alone: None,
                     answer: None,
                 },
@@ -169,7 +167,7 @@ impl Approvals {
         {
             let mut st = self.lock();
             let e = st.find(app, id)?;
-            if by_app && e.person {
+            if by_app && e.approval.answered_by == AnsweredBy::Dialog {
                 return Err(Failure::new(
                     ErrorKind::Forbidden,
                     "only the person at the computer answers this",
@@ -265,10 +263,9 @@ impl Approvals {
             prompts.retain(|_, e| match e.answer {
                 Some((_, at)) => at.elapsed() < KEPT,
                 None => {
-                    if conns
-                        .values()
-                        .any(|(app, may)| *app == e.app && (*may || e.person))
-                    {
+                    if conns.values().any(|(app, may)| {
+                        *app == e.app && (*may || e.approval.answered_by == AnsweredBy::Dialog)
+                    }) {
                         e.alone = None;
                     } else if e.alone.get_or_insert_with(Instant::now).elapsed() >= self.gone {
                         over.push((e.app.clone(), e.approval.id.clone()));
@@ -359,7 +356,11 @@ impl Approver for Approvals {
             return Choice::Allow;
         }
         let (text, detail) = question(&ask, self.ctx.consent.korean());
-        let Some(Approval { id, .. }) = self.put(app, Some(task), ask, 0, !own) else {
+        let by = match own {
+            true => AnsweredBy::App,
+            false => AnsweredBy::Dialog,
+        };
+        let Some(Approval { id, .. }) = self.put(app, Some(task), ask, 0, by) else {
             return Choice::Withdrawn;
         };
         let end = |choice| {
@@ -418,7 +419,7 @@ impl Module for Approvals {
                 let bytes = params.to_string().len();
                 let ask: ApprovalAsk = serde_json::from_value(params).map_err(Failure::invalid)?;
                 self.room(&who.app, bytes)?;
-                let approval = self.put(&who.app, None, ask, bytes, false);
+                let approval = self.put(&who.app, None, ask, bytes, AnsweredBy::App);
                 let approval = approval
                     .ok_or_else(|| Failure::new(ErrorKind::Draining, "the daemon is stopping"))?;
                 Ok(json!({ "approval": approval }))
@@ -583,6 +584,7 @@ mod tests {
             (&asked["tool"], &asked["context"]["mine"], &asked["task"]),
             (&json!("Bash"), &json!(1), &Value::Null)
         );
+        assert_eq!(asked["answeredBy"], "app");
         let id = asked["id"].as_str().unwrap();
         assert_eq!(a.busy(), 1);
         assert_eq!(
@@ -747,6 +749,8 @@ mod tests {
         let a = made(&w, GONE);
         let t = asking(&a, "b", "t1", bash(true), &yes());
         let id = up(&a, "b");
+        let shown = &w.out.seen("approval.requested")[0]["approval"];
+        assert_eq!(shown["answeredBy"], "dialog");
         // not even with a caller the server should have stopped, or once it was given `process`
         assert_eq!(
             answer(&a, &caller(2, "b", P), &id, "allow"),
