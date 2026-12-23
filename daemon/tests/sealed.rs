@@ -363,6 +363,21 @@ fn strangers_nearby_do_not_keep_out_the_tailnet() {
     assert!(p.connect().is_some());
 }
 
+/// A connection that hasn't said hello when its way in is taken away.
+#[test]
+fn a_way_taken_away_is_gone_for_who_is_halfway_too() {
+    let (s, p) = paired(Limits::default());
+    let mut sealed = Client::sealed(&p.url, &p.key).unwrap();
+    let (at, path) = common::split(&p.url);
+    let open = daepilot::remote::Url::parse(&at).unwrap();
+    let open = open.dial(&path, MAX).unwrap();
+    // the same address, another way: only the other one is left
+    *s.tailnet.lock().unwrap() = vec!["::1".parse().unwrap()];
+    s.enable(json!({ "lan": false }));
+    assert_eq!(p.hello(&mut sealed), kind("ended"));
+    assert!(Client::over(open, &p.key).is_err());
+}
+
 #[test]
 fn a_restart_changes_nothing_for_a_device() {
     let (mut s, p) = paired(Limits::default());

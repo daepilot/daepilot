@@ -279,7 +279,7 @@ impl Remote {
                         }
                     }
                     if let Some(id) = v["open"].as_str().filter(|id| valid_id(id)) {
-                        self.fetch(&relay.url, id, &key, dials);
+                        self.fetch(turn, &relay.url, id, &key, dials);
                     }
                     line.until(Some(Instant::now() + SILENT));
                 }
@@ -301,13 +301,16 @@ impl Remote {
     }
 
     /// Hands the server a device's connection. It is opened on a thread of its own, if the server takes it.
-    fn fetch(&self, url: &Url, id: &str, key: &Arc<Key>, dials: &Arc<AtomicUsize>) {
+    fn fetch(&self, turn: u64, url: &Url, id: &str, key: &Arc<Key>, dials: &Arc<AtomicUsize>) {
         let Some(dial) = Dial::new(dials) else { return };
+        let Some(over) = self.with_turn(turn, |st| st.over.clone()) else {
+            return;
+        };
         let (url, path, key) = (url.clone(), format!("/v1/accept/{id}"), key.clone());
         (self.accept)(
             Way::Relay,
             Box::new(move |max| {
-                let line = url.dial(&path, max)?;
+                let line = url.dial(&path, max)?.with(over);
                 let sealed = Sealed::answer(line, &key, true)?;
                 drop(dial);
                 Ok(Box::new(sealed))
