@@ -350,8 +350,12 @@ struct Hello {
 
 fn hello(server: &Server, conn: &Conn, params: Value) -> Answer {
     let h: Hello = read(params)?;
-    if h.protocol != PROTOCOL {
-        let why = format!("this daemon speaks protocol {PROTOCOL}, not {}", h.protocol);
+    // all it ever spoke: every app shares this daemon, and only some are new
+    if !(1..=PROTOCOL).contains(&h.protocol) {
+        let why = format!(
+            "this daemon speaks protocol 1 to {PROTOCOL}, not {}",
+            h.protocol
+        );
         return Err(Failure::new(ErrorKind::Unsupported, why));
     }
     // as it's logged: a hidden character is longer there
@@ -370,7 +374,7 @@ fn hello(server: &Server, conn: &Conn, params: Value) -> Answer {
                 &server.home,
                 &format!("connection {}: {:?} {} ({client})", conn.id, w.kind, w.app),
             );
-            let mut result = json!({ "protocol": PROTOCOL, "version": VERSION, "app": w.app, "grants": w.grants });
+            let mut result = json!({ "protocol": h.protocol, "version": VERSION, "app": w.app, "grants": w.grants });
             if let (Kind::Device(_), Some(g)) = (&w.kind, &server.devices) {
                 result["urls"] = json!(g.urls(conn.id));
             }

@@ -4,6 +4,7 @@ mod common;
 
 use common::{Client, Home, MAX, kind, wait_for};
 use daepilot::server::{files, ws};
+use daepilot_protocol::PROTOCOL;
 use serde_json::{Value, json};
 use std::io::Write;
 use std::path::PathBuf;
@@ -124,7 +125,14 @@ fn hello_with_something_wrong() {
     assert_eq!(
         c.call(
             "hello",
-            json!({ "protocol": 2, "app": "one", "token": token })
+            json!({ "protocol": 0, "app": "one", "token": token })
+        ),
+        kind("unsupported")
+    );
+    assert_eq!(
+        c.call(
+            "hello",
+            json!({ "protocol": PROTOCOL + 1, "app": "one", "token": token })
         ),
         kind("unsupported")
     );

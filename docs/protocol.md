@@ -4,6 +4,8 @@ For people who write a client. To use daepilot from TypeScript, see [guide.md](g
 
 Version 1. The types are in `protocol/src/lib.rs`; this file says what they mean. When the two disagree, fix one of them in the same change.
 
+All apps share one daemon, and it is as new as the newest of them. So a daemon speaks every version there ever was: the client says in `hello` which one it speaks, and the daemon answers in that. `unsupported` is only for a version it doesn't know; then the client may say `hello` again with an older one, because a busy daemon can't be replaced at once. A new method, field, event, `kind` or grant is not a new version: who doesn't know it passes over it.
+
 ## Transport
 
 - One WebSocket per client, `ws://127.0.0.1:<port>/v1`. Text frames, one JSON-RPC 2.0 message each. No batches.

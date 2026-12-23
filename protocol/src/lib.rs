@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-/// Bumped when a message changes shape.
+/// Bumped when a message changes shape. The daemon goes on speaking all before it.
 pub const PROTOCOL: u32 = 1;
 
 /// The WebSocket close code of a daemon that the user stopped: a client doesn't start it again by itself.
