@@ -121,7 +121,7 @@ if (chosen) {
 
 - `answers` is for tasks without a folder, `folder` for those with one. An agent may do the one and not the other.
 - `hold` says how far the agent can be held to what this guide promises. `strict`: to all of it. `loose`: not to all, and `why` says what it may do. `no`: it can't do such a task.
-- A `loose` agent runs only with `loose: true`, and after the user agreed in a dialog of the system. They are asked once for your app and that agent. For a `strict` one `loose: true` changes nothing.
+- A `loose` agent runs only with `loose: true`, and after the user agreed in a dialog of the system. They are asked once for your app and that agent, at the computer, also when a phone gives the task: `run` waits for the answer. For a `strict` one `loose: true` changes nothing.
 - `loggedIn` is `null` when that can't be told without running the agent.
 - `model` is passed on as it is. Its names are the agent's own.
 
@@ -377,6 +377,7 @@ task.onText((text) => show(text));
 - `onPairing` is important: when the computer's addresses change, only the new pairing finds it.
 - `device` has what the app at the computer has, except `extensions` and `remote`. Without the `process` grant it sees approvals but can't answer them.
 - State `ended` with `unauthorized`: the user removed the device. Pair again.
+- A state `connecting` that stays: the computer is off or asleep, or remote access was turned off there, or reset, or your app was removed and no other one uses it. The phone can't tell which, so offer to pair again.
 - Removing a device ends its access. It doesn't undo what it did: with the `process` grant it could start any program. After a lost phone, `daepilot remote reset` on the computer removes all devices and makes a new key.
 - Call `device.resume()` when the app comes back to the foreground.
 - React Native: import `react-native-get-random-values` before the SDK. We ran the SDK in React Native's JavaScript engine, not yet in an app on a phone.
