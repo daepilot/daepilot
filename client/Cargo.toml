@@ -1,0 +1,19 @@
+[package]
+name = "daepilot-client"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[features]
+# a daemon for tests: a small fake in this process, or the real one when DAEPILOT_BIN is set
+testing = ["dep:portable-pty"]
+
+[dependencies]
+daepilot-protocol.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+base64.workspace = true
+portable-pty = { version = "0.9", optional = true }
+
+[dev-dependencies]
+daepilot-client = { path = ".", features = ["testing"] }

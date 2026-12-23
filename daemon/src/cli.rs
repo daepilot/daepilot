@@ -1,0 +1,315 @@
+//! The `daepilot` command.
+
+mod link;
+mod start;
+
+use crate::consent::{Dialogs, FromFile};
+use crate::module::Consent;
+use crate::safe;
+use crate::server::{self, Limits, Options, Refused, VERSION, files};
+use link::Link;
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const HELP: &str = "daepilot: apps run on the agent their user already has
+
+Usage: daepilot <command>
+
+  daemon start              start the daemon, unless it runs
+  daemon stop [--when-idle] stop it, now or once nothing is running
+  daemon status             whether it runs
+  daemon run                run it here, in this terminal
+  apps                      the apps you allowed
+  apps remove <id>          take back what you allowed an app
+  --version, --help
+
+Its files are in ~/.daepilot, or in the folder DAEPILOT_HOME names.";
+
+/// The exit code of a daemon that found another one.
+const ALREADY_RUNNING: u8 = 3;
+
+#[derive(Debug, PartialEq)]
+enum Command {
+    Help,
+    Version,
+    Run { consent: Option<PathBuf> },
+    Start,
+    Stop { when_idle: bool },
+    Status,
+    Apps,
+    Remove(String),
+}
+
+fn parse(args: &[String]) -> Result<Command, String> {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    Ok(match args.as_slice() {
+        [] | ["--help" | "-h" | "help"] => Command::Help,
+        ["--version" | "-V"] => Command::Version,
+        ["daemon", "run"] => Command::Run { consent: None },
+        // for automated runs, so not in the help
+        ["daemon", "run", "--consent", file] => Command::Run {
+            consent: Some(file.into()),
+        },
+        ["daemon", "start"] => Command::Start,
+        ["daemon", "stop"] => Command::Stop { when_idle: false },
+        ["daemon", "stop", "--when-idle"] => Command::Stop { when_idle: true },
+        ["daemon", "status"] => Command::Status,
+        ["apps"] => Command::Apps,
+        ["apps", "remove", id] => Command::Remove(id.to_string()),
+        other => return Err(format!("unknown command: {}\n\n{HELP}", other.join(" "))),
+    })
+}
+
+/// Runs a command, prints what it says and returns its exit code.
+pub fn run(args: &[String]) -> u8 {
+    let result = parse(args).map_err(|e| (2, e)).and_then(|c| match c {
+        Command::Help => Ok(HELP.into()),
+        Command::Version => Ok(format!("daepilot {VERSION}")),
+        c => home()
+            .and_then(|(home, named)| on_home(c, &home, named))
+            .map_err(|e| (1, e)),
+    });
+    match result {
+        Ok(text) => {
+            println!("{text}");
+            0
+        }
+        Err((code, text)) if text == RUNNING => {
+            eprintln!("{text}");
+            if code == 1 { ALREADY_RUNNING } else { code }
+        }
+        Err((code, text)) => {
+            eprintln!("{text}");
+            code
+        }
+    }
+}
+
+const RUNNING: &str = "a daemon already runs here";
+const NOT_RUNNING: &str = "the daemon isn't running";
+
+/// The daemon's folder, and whether `DAEPILOT_HOME` names it.
+fn home() -> Result<(PathBuf, bool), String> {
+    if let Some(h) = std::env::var_os("DAEPILOT_HOME").filter(|h| !h.is_empty()) {
+        let h = PathBuf::from(h);
+        // the daemon has another working folder than who starts it
+        return if h.is_absolute() {
+            Ok((h, true))
+        } else {
+            Err("DAEPILOT_HOME must be a full path".into())
+        };
+    }
+    Ok((usual_home().ok_or("no home folder")?, false))
+}
+
+fn usual_home() -> Option<PathBuf> {
+    std::env::home_dir().map(|h| h.join(".daepilot"))
+}
+
+fn on_home(c: Command, home: &Path, named: bool) -> Result<String, String> {
+    match c {
+        Command::Run { consent } => serve(home, named, consent),
+        Command::Start => {
+            let info = start::start(home)?;
+            Ok(format!(
+                "the daemon runs: pid {}, port {}",
+                info.pid, info.port
+            ))
+        }
+        Command::Stop { when_idle } => stop(home, when_idle),
+        Command::Status => {
+            let s = Link::open(home)?.call("daemon.status", json!({}))?;
+            let draining = if s["draining"] == true {
+                ", stops when idle"
+            } else {
+                ""
+            };
+            Ok(format!(
+                "the daemon runs: version {}, pid {}, {} connected, {} busy{draining}",
+                s["version"].as_str().unwrap_or("?"),
+                s["pid"],
+                // not this command itself
+                s["connections"].as_u64().unwrap_or(1).saturating_sub(1),
+                s["busy"]
+            ))
+        }
+        Command::Apps => Ok(apps(&Link::open(home)?.call("app.list", json!({}))?)),
+        Command::Remove(id) => {
+            Link::open(home)?.call("app.remove", json!({ "app": id }))?;
+            Ok(format!("{id} is removed"))
+        }
+        Command::Help | Command::Version => Ok(String::new()),
+    }
+}
+
+fn apps(list: &Value) -> String {
+    let line = |a: &Value| {
+        let grants: Vec<&str> = a["grants"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        let text = |k: &str| a[k].as_str().unwrap_or("").to_string();
+        let connected = if a["connected"] == true {
+            ", connected"
+        } else {
+            ""
+        };
+        format!(
+            "{}  {} ({}{connected})\n    {}",
+            text("app"),
+            text("name"),
+            grants.join(", "),
+            safe::visible(&text("exe"))
+        )
+    };
+    let lines: Vec<String> = list["apps"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(line)
+        .collect();
+    if lines.is_empty() {
+        "no apps".into()
+    } else {
+        lines.join("\n")
+    }
+}
+
+fn serve(home: &Path, named: bool, file: Option<PathBuf>) -> Result<String, String> {
+    let consent: Arc<dyn Consent> = match file {
+        None => Arc::new(Dialogs::default()),
+        Some(file) => {
+            // the user's own daemon always asks
+            let same = |a: &Path, b: &Path| {
+                a == b
+                    || std::fs::canonicalize(a)
+                        .is_ok_and(|a| std::fs::canonicalize(b).is_ok_and(|b| a == b))
+            };
+            if !named || usual_home().is_none_or(|u| same(&u, home)) {
+                return Err("--consent needs a DAEPILOT_HOME of its own".into());
+            }
+            safe::create_dir(home).map_err(|e| e.to_string())?;
+            let warning = format!(
+                "CONSENT COMES FROM A FILE, NOBODY IS ASKED: {}",
+                file.display()
+            );
+            eprintln!("{warning}");
+            files::log(home, &warning);
+            Arc::new(FromFile {
+                file,
+                home: home.into(),
+            })
+        }
+    };
+    start::take_ctrl_c();
+    let options = Options {
+        consent,
+        modules: Box::new(crate::wiring::modules),
+        limits: Limits::default(),
+    };
+    match server::serve(home, options) {
+        Ok(daemon) => {
+            daemon.wait();
+            Ok("stopped".into())
+        }
+        Err(Refused::Running) => Err(RUNNING.into()),
+        Err(Refused::Failed(e)) => {
+            files::log(home, &format!("can't start: {e}"));
+            Err(e)
+        }
+    }
+}
+
+fn stop(home: &Path, when_idle: bool) -> Result<String, String> {
+    if !files::lock_held(home) {
+        return Err(NOT_RUNNING.into());
+    }
+    let mut link = Link::open(home)?;
+    let busy = link.call("daemon.status", json!({}))?["busy"]
+        .as_u64()
+        .unwrap_or(0);
+    link.call("daemon.stop", json!({ "whenIdle": when_idle }))?;
+    if when_idle && busy > 0 {
+        return Ok(format!("{busy} still running: the daemon stops after that"));
+    }
+    let until = Instant::now() + Duration::from_secs(20);
+    while files::lock_held(home) {
+        if Instant::now() > until {
+            return Err("the daemon was asked to stop but still runs".into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Ok("the daemon stopped".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(line: &str) -> Result<Command, String> {
+        parse(
+            &line
+                .split_whitespace()
+                .map(String::from)
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    #[test]
+    fn commands() {
+        assert_eq!(p(""), Ok(Command::Help));
+        assert_eq!(p("-V"), Ok(Command::Version));
+        assert_eq!(
+            p("daemon stop --when-idle"),
+            Ok(Command::Stop { when_idle: true })
+        );
+        assert_eq!(
+            p("daemon run --consent f"),
+            Ok(Command::Run {
+                consent: Some("f".into())
+            })
+        );
+        assert_eq!(p("apps remove a.b"), Ok(Command::Remove("a.b".into())));
+        for bad in [
+            "fly",
+            "daemon",
+            "daemon stop now",
+            "apps remove",
+            "daemon start --consent f",
+        ] {
+            assert!(
+                p(bad)
+                    .unwrap_err()
+                    .starts_with(&format!("unknown command: {bad}")),
+                "{bad}"
+            );
+        }
+        assert!(!HELP.contains("--consent"));
+    }
+
+    #[test]
+    fn a_path_is_listed_as_it_is() {
+        let list = json!({ "apps": [{ "app": "a", "name": "A", "exe": "/x\u{1b}[2J\u{202e}y", "grants": [] }] });
+        assert!(apps(&list).ends_with(r"/x\u{1b}[2J\u{202e}y"));
+    }
+
+    #[test]
+    fn a_file_never_answers_for_the_usual_home() {
+        let home = crate::server::tests::Home::new();
+        let file = Some(PathBuf::from("x"));
+        assert!(
+            serve(&home.0, false, file.clone())
+                .unwrap_err()
+                .contains("--consent")
+        );
+        assert!(
+            serve(&usual_home().unwrap(), true, file)
+                .unwrap_err()
+                .contains("--consent")
+        );
+    }
+}

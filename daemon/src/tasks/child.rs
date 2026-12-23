@@ -1,0 +1,367 @@
+//! An agent's process: JSON lines out of it, JSON lines into it, and everything it starts ended with it.
+
+use serde_json::Value;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::Path;
+use std::process::{ChildStdin, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// How much of what it writes to stderr is kept, from the end.
+const STDERR_MAX: usize = 4000;
+
+/// A process and all it starts, killable as one, also after the process itself is gone. Windows: a job object, so they
+/// also end with the daemon. Unix: a process group.
+pub struct Tree(isize);
+
+#[cfg(windows)]
+impl Tree {
+    fn adopt(child: &std::process::Child) -> std::io::Result<Tree> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::JobObjects::*;
+        // SAFETY: a job of our own and the child's live handle; `Tree` closes the job on every path
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return Err(std::io::Error::last_os_error());
+            }
+            let tree = Tree(job as isize);
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let size = size_of_val(&info) as u32;
+            if SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                (&raw const info).cast(),
+                size,
+            ) == 0
+                || AssignProcessToJobObject(job, child.as_raw_handle().cast()) == 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(tree)
+        }
+    }
+
+    pub fn kill(&self) {
+        // SAFETY: the handle stays open until drop
+        unsafe { windows_sys::Win32::System::JobObjects::TerminateJobObject(self.0 as _, 1) };
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Tree {
+    fn drop(&mut self) {
+        // SAFETY: closed once
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0 as _) };
+    }
+}
+
+#[cfg(unix)]
+impl Tree {
+    fn adopt(child: &std::process::Child) -> std::io::Result<Tree> {
+        Ok(Tree(child.id() as isize))
+    }
+
+    pub fn kill(&self) {
+        // SAFETY: a plain call; the group is the child's own (`process_group(0)`)
+        unsafe { libc::killpg(self.0 as libc::pid_t, libc::SIGKILL) };
+    }
+}
+
+/// The variables an agent session leaves in what it starts. The daemon may have been started from one: its agents must
+/// not take themselves for a part of it. What the user configures stays.
+fn leaked(names: impl Iterator<Item = String>) -> Vec<String> {
+    const MARKS: [&str; 12] = [
+        "CLAUDECODE",
+        "CLAUDE_CODE_SESSION_ID",
+        "CLAUDE_CODE_ENTRYPOINT",
+        "CLAUDE_PID",
+        "AI_AGENT",
+        "CODEX_THREAD_ID",
+        "CODEX_CI",
+        "CODEX_SANDBOX",
+        "CODEX_SANDBOX_NETWORK_DISABLED",
+        "CODEX_INTERNAL_ORIGINATOR_OVERRIDE",
+        "PI_CODING_AGENT",
+        "DAEPILOT_TOKEN",
+    ];
+    const KEEP: [&str; 5] = [
+        "CLAUDE_CONFIG_DIR",
+        "CLAUDE_CODE_GIT_BASH_PATH",
+        "CLAUDE_CODE_USE_BEDROCK",
+        "CLAUDE_CODE_USE_VERTEX",
+        "CLAUDE_CODE_USE_FOUNDRY",
+    ];
+    let names: Vec<String> = names.collect();
+    let inside = names
+        .iter()
+        .any(|n| MARKS[..3].contains(&n.to_uppercase().as_str()));
+    names
+        .into_iter()
+        .filter(|name| {
+            let n = name.to_uppercase();
+            let session = n.starts_with("CLAUDE_") || n.starts_with("MCP_") || n == "NO_COLOR";
+            MARKS.contains(&n.as_str()) || (inside && session && !KEEP.contains(&n.as_str()))
+        })
+        .collect()
+}
+
+/// `command` in `folder`, its input and output piped, no window, in a tree of its own.
+fn start(command: &[String], args: &[String], folder: &Path) -> Command {
+    let mut c = Command::new(&command[0]);
+    c.args(&command[1..]).args(args).current_dir(folder);
+    c.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for name in leaked(std::env::vars_os().filter_map(|(k, _)| k.into_string().ok())) {
+        c.env_remove(name);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        c.process_group(0);
+        // an npm program starts with `env node`, and node is often only beside it (an app's PATH is short)
+        if let Some(dir) = Path::new(&command[0]).parent() {
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let dirs = std::env::split_paths(&path).chain([dir.to_path_buf()]);
+            if let Ok(path) = std::env::join_paths(dirs) {
+                c.env("PATH", path);
+            }
+        }
+    }
+    c
+}
+
+/// Where lines go into it. Its end is the end of its input.
+pub struct Input(Mutex<Option<ChildStdin>>);
+
+impl Input {
+    /// False: it's gone.
+    pub fn line(&self, v: &Value) -> bool {
+        self.write(format!("{v}\n").as_bytes())
+    }
+
+    pub fn write(&self, bytes: &[u8]) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .as_mut()
+            .is_some_and(|i| i.write_all(bytes).and_then(|()| i.flush()).is_ok())
+    }
+
+    pub fn close(&self) {
+        self.0.lock().unwrap().take();
+    }
+}
+
+pub enum Next {
+    Line(Value),
+    /// nothing came in time
+    Quiet,
+    /// nothing will come any more
+    End,
+}
+
+pub struct Child {
+    pub tree: Arc<Tree>,
+    pub input: Arc<Input>,
+    lines: Receiver<Value>,
+    stderr: Receiver<String>,
+    process: std::process::Child,
+}
+
+impl Child {
+    pub fn start(
+        command: &[String],
+        args: &[String],
+        folder: &Path,
+        env: &[(&str, &str)],
+    ) -> std::io::Result<Child> {
+        let mut c = start(command, args, folder);
+        c.envs(env.iter().copied());
+        let mut process = c.spawn()?;
+        let tree = match Tree::adopt(&process) {
+            Ok(t) => Arc::new(t),
+            Err(e) => {
+                let _ = process.kill();
+                let _ = process.wait();
+                return Err(e);
+            }
+        };
+        let (out, err) = (
+            process.stdout.take().unwrap(),
+            process.stderr.take().unwrap(),
+        );
+        let input = Arc::new(Input(Mutex::new(process.stdin.take())));
+        let (tx, lines) = mpsc::channel();
+        thread::spawn(move || {
+            let mut out = BufReader::new(out);
+            let mut line = vec![];
+            while out.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+                // what isn't JSON is some program's chatter
+                if let Ok(v) = serde_json::from_slice(&line)
+                    && tx.send(v).is_err()
+                {
+                    break;
+                }
+                line.clear();
+            }
+        });
+        let (tx, stderr) = mpsc::channel();
+        thread::spawn(move || {
+            let mut err = err;
+            let (mut tail, mut buf) = (vec![], [0; 4096]);
+            while let Ok(n @ 1..) = err.read(&mut buf) {
+                tail.extend_from_slice(&buf[..n]);
+                tail.drain(..tail.len().saturating_sub(STDERR_MAX));
+            }
+            let _ = tx.send(String::from_utf8_lossy(&tail).trim().to_string());
+        });
+        Ok(Child {
+            tree,
+            input,
+            lines,
+            stderr,
+            process,
+        })
+    }
+
+    pub fn next(&self, max: Duration) -> Next {
+        match self.lines.recv_timeout(max) {
+            Ok(v) => Next::Line(v),
+            Err(RecvTimeoutError::Timeout) => Next::Quiet,
+            Err(RecvTimeoutError::Disconnected) => Next::End,
+        }
+    }
+
+    /// Ends its input, gives it `max` to leave by itself (it may be saving the conversation), then ends the tree.
+    pub fn leave(&mut self, max: Duration) -> Option<ExitStatus> {
+        self.input.close();
+        let until = Instant::now() + max;
+        while Instant::now() < until && matches!(self.process.try_wait(), Ok(None)) {
+            thread::sleep(Duration::from_millis(20));
+        }
+        self.tree.kill();
+        self.process.wait().ok()
+    }
+
+    /// Why it ended without an answer: the end of its stderr, else its exit code.
+    pub fn complaint(&mut self) -> String {
+        let code = self.leave(Duration::from_secs(3)).and_then(|s| s.code());
+        match self.stderr.recv_timeout(Duration::from_secs(2)) {
+            Ok(s) if !s.is_empty() => s,
+            _ => match code {
+                Some(c) => format!("the agent ended without an answer (exit code {c})"),
+                None => "the agent was ended".into(),
+            },
+        }
+    }
+}
+
+impl Drop for Child {
+    fn drop(&mut self) {
+        self.tree.kill();
+        let _ = self.process.wait();
+    }
+}
+
+/// Runs something short to its end: its exit code and output. None: it didn't start, or took longer than `max`.
+pub fn ask(command: &[String], args: &[&str], max: Duration) -> Option<(Option<i32>, String)> {
+    let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+    let mut child = start(command, &args, &std::env::temp_dir())
+        .stdin(Stdio::null())
+        .spawn()
+        .ok()?;
+    let tree = Tree::adopt(&child).ok();
+    let (out, err) = (reads(child.stdout.take()?), reads(child.stderr.take()?));
+    let said = out.recv_timeout(max).ok();
+    if said.is_none() {
+        let _ = child.kill();
+        if let Some(t) = &tree {
+            t.kill();
+        }
+    }
+    let code = child.wait().ok()?.code();
+    // (pi tells its version on stderr)
+    let said = said?;
+    let other = || err.recv_timeout(Duration::from_secs(1)).unwrap_or_default();
+    Some((
+        code,
+        if said.trim().is_empty() {
+            other()
+        } else {
+            said
+        },
+    ))
+}
+
+/// All of a stream, once it ends.
+fn reads(mut from: impl Read + Send + 'static) -> mpsc::Receiver<String> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut s = vec![];
+        let _ = from.read_to_end(&mut s);
+        let _ = tx.send(String::from_utf8_lossy(&s).into_owned());
+    });
+    rx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(v: &[&str]) -> impl Iterator<Item = String> {
+        v.iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<_>>()
+            .into_iter()
+    }
+
+    #[test]
+    fn a_surrounding_session_does_not_leak() {
+        let vars = [
+            "Path",
+            "CLAUDECODE",
+            "CLAUDE_CODE_SIMPLE",
+            "CLAUDE_EFFORT",
+            "CLAUDE_AGENT_SDK_VERSION",
+            "MCP_CONNECTION_NONBLOCKING",
+            "NO_COLOR",
+            "CLAUDE_CONFIG_DIR",
+            "CLAUDE_CODE_USE_VERTEX",
+            "CODEX_THREAD_ID",
+            "CODEX_HOME",
+            "ANTHROPIC_API_KEY",
+        ];
+        let gone = leaked(names(&vars));
+        assert_eq!(
+            gone,
+            [
+                "CLAUDECODE",
+                "CLAUDE_CODE_SIMPLE",
+                "CLAUDE_EFFORT",
+                "CLAUDE_AGENT_SDK_VERSION",
+                "MCP_CONNECTION_NONBLOCKING",
+                "NO_COLOR",
+                "CODEX_THREAD_ID"
+            ]
+        );
+        // outside a session the same names are the user's own settings
+        assert!(
+            leaked(names(&[
+                "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
+                "NO_COLOR",
+                "MCP_TIMEOUT"
+            ]))
+            .is_empty()
+        );
+    }
+}

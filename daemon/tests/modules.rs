@@ -1,0 +1,655 @@
+//! The server in this process, with parts made for the test.
+
+mod common;
+
+use common::{Client, Home, MAX, kind, wait_for};
+use daepilot::module::*;
+use daepilot::server::{Daemon, Limits, Modules, Options, serve};
+use daepilot_protocol::{ErrorKind, Failure, Grant};
+use serde_json::{Value, json};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Says yes to everything, or waits until nobody waits for it.
+#[derive(Default)]
+struct Yes {
+    asked: Mutex<Vec<String>>,
+    silent: AtomicBool,
+}
+
+impl Consent for Yes {
+    fn ask(&self, q: &Question, still: &dyn Fn() -> bool) -> bool {
+        self.asked
+            .lock()
+            .unwrap()
+            .push(format!("{}: {}", q.app, q.text));
+        while self.silent.load(Ordering::SeqCst) {
+            if !still() {
+                self.asked.lock().unwrap().push("left".into());
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        true
+    }
+}
+
+struct Fake {
+    ctx: Ctx,
+    busy: AtomicUsize,
+    seen: Mutex<Vec<String>>,
+    go: AtomicBool,
+}
+
+impl Fake {
+    fn saw(&self, what: String) {
+        self.seen.lock().unwrap().push(what);
+    }
+    fn has_seen(&self, what: &str) -> bool {
+        self.seen.lock().unwrap().iter().any(|s| s == what)
+    }
+}
+
+impl Module for Fake {
+    fn methods(&self) -> &'static [Method] {
+        &[
+            ("process.start", Some(Grant::Process)),
+            ("fake.echo", None),
+            ("fake.wait", None),
+            ("fake.events", None),
+            ("fake.back", None),
+            ("fake.panic", None),
+            ("fake.large", None),
+            ("fake.flood", None),
+            ("fake.replay", None),
+        ]
+    }
+    fn slow(&self, method: &str) -> bool {
+        matches!(method, "fake.wait" | "fake.back" | "fake.flood")
+    }
+    fn call(&self, who: &Caller, method: &str, params: Value) -> Result<Value, Failure> {
+        let out = &self.ctx.out;
+        match method {
+            "process.start" => {
+                self.busy.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({}))
+            }
+            "fake.echo" | "fake.replay" => Ok(params),
+            "fake.wait" => {
+                wait_for("go", || self.go.load(Ordering::SeqCst));
+                Ok(json!("waited"))
+            }
+            "fake.events" => {
+                assert!(out.to_conn(who.conn, "one", json!(1)));
+                let n = out.to_app(&who.app, Some(Grant::Process), "two", json!(2));
+                Ok(json!(n))
+            }
+            "fake.back" => out.request(who.conn, "ask", params, Duration::from_millis(300)),
+            "fake.panic" => panic!("as expected in this test"),
+            "fake.large" => Ok(json!("x".repeat(17 * 1024 * 1024))),
+            "fake.flood" => {
+                let text = "x".repeat(10_000);
+                let sent = (0..100_000).take_while(|_| out.to_conn(who.conn, "flood", json!(text)));
+                Ok(json!(sent.count()))
+            }
+            _ => Err(Failure::internal(method)),
+        }
+    }
+    fn answered(&self, who: &Caller, method: &str, result: &Value) {
+        self.saw(format!("answered {method}"));
+        if method == "fake.replay" {
+            // 22 MB, as the output of a process that is opened again
+            let text = "x".repeat(88 * 1024);
+            for n in 0..result["frames"].as_u64().unwrap() {
+                assert!(
+                    self.ctx
+                        .out
+                        .to_conn(who.conn, "output", json!({ "n": n, "text": text }))
+                );
+            }
+        }
+    }
+    fn came(&self, who: &Caller) {
+        self.saw(format!("came {} {:?}", who.app, who.kind));
+        self.ctx.out.to_conn(who.conn, "welcome", json!({}));
+    }
+    fn gone(&self, who: &Caller) {
+        self.saw(format!(
+            "gone {} {}",
+            who.app,
+            self.ctx.out.connections(&who.app)
+        ));
+    }
+    fn removed(&self, app: &str) {
+        self.saw(format!("removed {app}"));
+    }
+    fn busy(&self) -> usize {
+        self.busy.load(Ordering::SeqCst)
+    }
+    fn stop(&self) {
+        self.saw("stop".into());
+    }
+}
+
+/// A device "phone" of the app "one", an extension "x"; the token is always "good".
+struct Gates;
+
+impl DeviceGate for Gates {
+    fn hello(&self, device: &str, token: &str) -> Option<Who> {
+        let grants = vec![Grant::Run, Grant::Process, Grant::Remote];
+        (device == "phone" && token == "good").then(|| Who {
+            app: "one".into(),
+            kind: Kind::Device(device.into()),
+            grants,
+        })
+    }
+    fn pair(&self, code: &str, name: &str) -> Result<Value, Failure> {
+        if code != "good" {
+            return Err(Failure::new(ErrorKind::NotFound, "the code is unknown"));
+        }
+        Ok(json!({ "device": "phone", "token": "good", "name": name }))
+    }
+}
+
+impl ExtensionGate for Gates {
+    fn hello(&self, name: &str, token: &str) -> Option<Who> {
+        let who = || Who {
+            app: format!("ext:{name}"),
+            kind: Kind::Extension(name.into()),
+            grants: vec![Grant::Run],
+        };
+        (token == "good").then(who)
+    }
+}
+
+struct Test {
+    daemon: Option<Daemon>,
+    fake: Arc<Fake>,
+    consent: Arc<Yes>,
+    /// connections to it come from the network, as far as the server knows
+    network: u16,
+    url: String,
+    home: Home,
+}
+
+fn start(limits: Limits) -> Test {
+    let home = Home::new();
+    let consent = Arc::new(Yes::default());
+    let network = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = network.local_addr().unwrap().port();
+    let made = Arc::new(Mutex::new(None));
+    let url = Arc::new(Mutex::new(String::new()));
+    let (m, u) = (made.clone(), url.clone());
+    let modules = Box::new(move |ctx: Ctx, accept: Accept| {
+        let fake = Arc::new(Fake {
+            ctx,
+            busy: AtomicUsize::new(0),
+            seen: Mutex::default(),
+            go: AtomicBool::new(false),
+        });
+        *m.lock().unwrap() = Some(fake.clone());
+        std::thread::spawn(move || {
+            for s in network.incoming().flatten() {
+                accept(s);
+            }
+        });
+        Modules {
+            all: vec![fake],
+            extensions: Some(Arc::new(Gates)),
+            devices: Some(Arc::new(Gates)),
+            started: vec![Box::new(move |url| *u.lock().unwrap() = url.into())],
+        }
+    });
+    let daemon = serve(
+        &home.0,
+        Options {
+            consent: consent.clone(),
+            modules,
+            limits,
+        },
+    )
+    .unwrap();
+    let fake = made.lock().unwrap().take().unwrap();
+    let url = url.lock().unwrap().clone();
+    Test {
+        daemon: Some(daemon),
+        fake,
+        consent,
+        network: port,
+        url,
+        home,
+    }
+}
+
+impl Drop for Test {
+    fn drop(&mut self) {
+        // before its home goes
+        self.daemon.take();
+    }
+}
+
+#[test]
+fn an_answer_comes_before_the_events_of_its_call() {
+    let t = start(Limits::default());
+    assert_eq!(t.url, format!("ws://127.0.0.1:{}/v1", t.home.port()));
+    let mut c = t.home.app("one", json!(["process"]));
+    let mut other = t.home.app("two", json!(["process"]));
+    let id = c.send("fake.events", json!({}));
+    assert_eq!(c.read().unwrap()["method"], "welcome");
+    let answer = c.read().unwrap();
+    assert_eq!((&answer["id"], &answer["result"]), (&json!(id), &json!(1)));
+    assert_eq!(c.read().unwrap()["method"], "one");
+    assert_eq!(c.read().unwrap()["method"], "two");
+    // the other app got nothing of it
+    assert_eq!(other.call("fake.echo", json!(7)), Ok(json!(7)));
+    assert_eq!(other.events.len(), 1);
+    assert_eq!(other.event()["method"], "welcome");
+}
+
+#[test]
+fn what_follows_an_answer_comes_after_it_and_before_the_next() {
+    let t = start(Limits::default());
+    let mut c = t.home.app("one", json!([]));
+    let first = c.send("fake.replay", json!({ "frames": 256 }));
+    let second = c.send("fake.echo", json!(1));
+    assert_eq!(c.read().unwrap()["method"], "welcome");
+    assert_eq!(c.read().unwrap()["id"], first);
+    for n in 0..256 {
+        assert_eq!(c.read().unwrap()["params"]["n"], n);
+    }
+    assert_eq!(c.read().unwrap()["id"], second);
+    // a notification has it too, a failure doesn't
+    c.send_text(r#"{"jsonrpc":"2.0","method":"fake.replay","params":{"frames":1}}"#);
+    assert_eq!(c.read().unwrap()["method"], "output");
+    assert_eq!(c.call("fake.panic", json!({})), kind("internal"));
+    assert!(!t.fake.has_seen("answered fake.panic"));
+}
+
+#[test]
+fn gone_comes_after_the_last_slow_call() {
+    let t = start(Limits::default());
+    let mut c = t.home.app("one", json!([]));
+    c.send("fake.wait", json!({}));
+    c.call("fake.echo", json!(1)).unwrap();
+    drop(c);
+    let left = || t.home.cli().call("daemon.status", json!({})).unwrap()["connections"] == 1;
+    wait_for("the connection to end", left);
+    assert!(!t.fake.has_seen("gone one 0"));
+    t.fake.go.store(true, Ordering::SeqCst);
+    wait_for("gone", || t.fake.has_seen("gone one 0"));
+    let seen = t.fake.seen.lock().unwrap().clone();
+    let at = |what: &str| seen.iter().position(|s| s == what).unwrap();
+    assert!(at("answered fake.wait") < at("gone one 0"));
+}
+
+/// Node can't end a socket by itself: it waits for both.
+#[test]
+fn a_close_is_answered_and_the_socket_closed() {
+    use std::io::{Read, Write};
+    let t = start(Limits::default());
+    let mut c = t.home.app("one", json!([]));
+    c.call("fake.echo", json!(1)).unwrap();
+    // still working for it
+    c.send("fake.wait", json!({}));
+    let begun = Instant::now();
+    c.socket
+        .write_all(&[0x88, 0x82, 0, 0, 0, 0, 0x03, 0xE8])
+        .unwrap();
+    let mut rest = vec![];
+    c.socket.read_to_end(&mut rest).unwrap();
+    assert_eq!(rest, [0x88, 2, 0x03, 0xE8]);
+    assert!(begun.elapsed() < Duration::from_secs(2));
+    t.fake.go.store(true, Ordering::SeqCst);
+}
+
+#[test]
+fn a_slow_call_does_not_hold_up_the_next_ones() {
+    let t = start(Limits::default());
+    let mut c = t.home.app("one", json!([]));
+    let slow = c.send("fake.wait", json!({}));
+    for n in 0..20 {
+        assert_eq!(c.call("fake.echo", json!(n)), Ok(json!(n)));
+    }
+    t.fake.go.store(true, Ordering::SeqCst);
+    assert_eq!(c.answer(slow), Ok(json!("waited")));
+}
+
+#[test]
+fn grants_are_checked() {
+    let t = start(Limits::default());
+    let mut c = t.home.app("one", json!(["run"]));
+    assert_eq!(c.call("process.start", json!({})), kind("forbidden"));
+    assert_eq!(t.fake.busy(), 0);
+    // the daemon's own token starts nothing: any program of the user can read it
+    assert_eq!(
+        t.home.cli().call("process.start", json!({})),
+        kind("forbidden")
+    );
+    assert_eq!(t.fake.busy(), 0);
+    assert_eq!(
+        *t.consent.asked.lock().unwrap(),
+        ["one: Allow it to give tasks to your coding agent?"]
+    );
+}
+
+#[test]
+fn nobody_keeps_what_was_taken_away() {
+    let t = start(Limits::default());
+    let hello = json!({ "protocol": 1, "device": "phone", "token": "good" });
+    let mut other = t.home.app("two", json!([]));
+    for remove in [false, true] {
+        let mut app = t.home.app("one", json!(["run", "process"]));
+        let mut phone = Client::to(t.network, "").unwrap();
+        phone.call("hello", hello.clone()).unwrap();
+        if remove {
+            t.home
+                .cli()
+                .call("app.remove", json!({ "app": "one" }))
+                .unwrap();
+        } else {
+            // the connection that registers stays
+            let mut c = t.home.connect();
+            let r = c
+                .call("app.register", t.home.register_params("one", json!([])))
+                .unwrap();
+            assert!(c.hello("one", r["token"].as_str().unwrap()).is_ok());
+        }
+        assert!(app.ended() && phone.ended());
+    }
+    assert!(other.call("fake.echo", json!(1)).is_ok());
+}
+
+#[test]
+fn forget_reaches_every_module() {
+    let t = start(Limits::default());
+    let mut x = t.home.connect();
+    x.call(
+        "hello",
+        json!({ "protocol": 1, "extension": "x", "token": "good" }),
+    )
+    .unwrap();
+    t.fake.ctx.out.forget("ext:x");
+    assert!(t.fake.has_seen("removed ext:x"));
+    assert!(x.ended());
+}
+
+#[test]
+fn the_daemon_asks_a_connection() {
+    let t = start(Limits::default());
+    let mut c = t.home.app("one", json!([]));
+    for (reply, want) in [
+        (json!({ "result": 5 }), Ok(json!(5))),
+        (
+            json!({ "error": { "code": -32000, "message": "no", "data": { "kind": "cancelled" } } }),
+            kind("cancelled"),
+        ),
+    ] {
+        let id = c.send("fake.back", json!("q"));
+        let ask = loop {
+            let e = c.event();
+            if e["method"] == "ask" {
+                break e;
+            }
+        };
+        assert_eq!(ask["params"], "q");
+        let mut m = reply;
+        m["id"] = ask["id"].clone();
+        c.send_text(&m.to_string());
+        assert_eq!(c.answer(id), want);
+    }
+    assert_eq!(c.call("fake.back", json!({})), kind("timeout"));
+}
+
+#[test]
+fn what_goes_wrong_inside_stays_one_error() {
+    let t = start(Limits::default());
+    let mut c = t.home.app("one", json!([]));
+    assert_eq!(c.call("fake.panic", json!({})), kind("internal"));
+    assert_eq!(c.call("fake.large", json!({})), kind("internal"));
+    assert_eq!(
+        c.call("fake.echo", json!("x".repeat(1 << 20)))
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .len(),
+        1 << 20
+    );
+}
+
+#[test]
+fn modules_see_who_comes_and_goes() {
+    let t = start(Limits::default());
+    let mut c = t.home.app("one", json!([]));
+    c.call("fake.echo", json!({})).unwrap();
+    assert!(t.fake.has_seen("came one App"));
+    drop(c);
+    wait_for("gone", || t.fake.has_seen("gone one 0"));
+    t.home
+        .cli()
+        .call("app.remove", json!({ "app": "one" }))
+        .unwrap();
+    assert!(t.fake.has_seen("removed one"));
+}
+
+#[test]
+fn stop_when_idle_waits_for_work_and_takes_no_new() {
+    let mut t = start(Limits::default());
+    let mut c = t.home.app("one", json!(["process"]));
+    c.call("process.start", json!({})).unwrap();
+    let mut cli = t.home.cli();
+    assert_eq!(
+        cli.call("daemon.stop", json!({ "whenIdle": true })),
+        Ok(json!({}))
+    );
+    assert_eq!(c.call("process.start", json!({})), kind("draining"));
+    assert_eq!(
+        t.home
+            .connect()
+            .call("app.register", t.home.register_params("two", json!([]))),
+        kind("draining")
+    );
+    let s = c.call("daemon.status", json!({})).unwrap();
+    assert_eq!((&s["draining"], &s["busy"]), (&json!(true), &json!(1)));
+    t.fake.busy.store(0, Ordering::SeqCst);
+    t.daemon.take().unwrap().wait();
+    assert!(t.fake.has_seen("stop"));
+    assert!(c.ended());
+}
+
+#[test]
+fn an_extension_and_a_device() {
+    let t = start(Limits::default());
+    let mut x = t.home.connect();
+    assert_eq!(
+        x.call(
+            "hello",
+            json!({ "protocol": 1, "extension": "x", "token": "bad" })
+        ),
+        kind("unauthorized")
+    );
+    let h = x
+        .call(
+            "hello",
+            json!({ "protocol": 1, "extension": "x", "token": "good" }),
+        )
+        .unwrap();
+    assert_eq!(
+        (&h["app"], &h["grants"]),
+        (&json!("ext:x"), &json!(["run"]))
+    );
+
+    let device = json!({ "protocol": 1, "device": "phone", "token": "good" });
+    let mut c = Client::to(t.network, "").unwrap();
+    // its app isn't there
+    assert_eq!(c.call("hello", device.clone()), kind("unauthorized"));
+    let token = t.home.register("one", json!(["process", "remote"]));
+    // over the network: no proof, no app, no command line, no registering, even with the right tokens
+    let nonce = json!({ "nonce": daepilot::safe::token() });
+    assert_eq!(c.call("daemon.prove", nonce), kind("unauthorized"));
+    assert_eq!(c.hello("one", &token), kind("unauthorized"));
+    assert_eq!(
+        c.call(
+            "hello",
+            json!({ "protocol": 1, "daemonToken": t.home.token() })
+        ),
+        kind("unauthorized")
+    );
+    assert_eq!(
+        c.call("app.register", t.home.register_params("two", json!([]))),
+        kind("unauthorized")
+    );
+    assert_eq!(
+        c.call("device.pair", json!({ "code": "bad", "name": "p" })),
+        kind("unauthorized")
+    );
+    assert_eq!(
+        c.call("device.pair", json!({ "code": "good", "name": "a\nb" })),
+        kind("invalid")
+    );
+    assert!(
+        c.call("device.pair", json!({ "code": "good", "name": "p" }))
+            .is_ok()
+    );
+    // no more than its app has, and never `remote`
+    assert_eq!(
+        c.call("hello", device).unwrap()["grants"],
+        json!(["process"])
+    );
+    assert!(c.call("fake.echo", json!("x".repeat(100_000))).is_ok());
+}
+
+#[test]
+fn a_stranger_sends_little() {
+    use std::io::Write;
+    let t = start(Limits::default());
+    // from this computer it may be another user's
+    for (port, max) in [(t.network, 32), (t.home.port(), 256)] {
+        let mut c = Client::to(port, "").unwrap();
+        let begun = Instant::now();
+        c.send(
+            "device.pair",
+            json!({ "code": "x".repeat(100_000), "name": "p" }),
+        );
+        assert!(c.ended() && begun.elapsed() < Duration::from_secs(5));
+        // nor does much wait for one that asks and never reads
+        let c = Client::to(port, "").unwrap();
+        c.socket.set_write_timeout(Some(MAX)).unwrap();
+        let ping = [&[0x89, 0xFD, 0, 0, 0, 0][..], &[0; 125]].concat();
+        let pings = ping.repeat(1000);
+        assert!((0..200).any(|_| (&c.socket).write_all(&pings).is_err()));
+        // too many of them: the next one isn't let in, until one leaves
+        wait_for("those to go", || {
+            let mut all: Vec<_> = (0..max).map(|_| Client::to(port, "")).collect();
+            all.iter().all(Result::is_ok) && Client::to(port, "").is_err() && {
+                all.pop();
+                wait_for("a free place", || Client::to(port, "").is_ok());
+                true
+            }
+        });
+    }
+}
+
+#[test]
+fn a_connection_that_says_nothing_ends_but_not_while_the_user_is_asked() {
+    let t = start(Limits {
+        hello: Duration::from_millis(400),
+        ..Limits::default()
+    });
+    t.consent.silent.store(true, Ordering::SeqCst);
+    let mut asking = t.home.connect();
+    let id = asking.send("app.register", t.home.register_params("one", json!([])));
+    wait_for("the question", || {
+        !t.consent.asked.lock().unwrap().is_empty()
+    });
+    let begun = Instant::now();
+    let mut quiet = t.home.connect();
+    assert!(quiet.ended());
+    assert!(begun.elapsed() >= Duration::from_millis(400));
+    // the one that is asking twice at once
+    assert_eq!(
+        asking.call("app.register", t.home.register_params("one", json!([]))),
+        kind("exists")
+    );
+    t.consent.silent.store(false, Ordering::SeqCst);
+    assert!(asking.answer(id).is_ok());
+}
+
+#[test]
+fn a_question_goes_when_its_app_does() {
+    let t = start(Limits::default());
+    t.consent.silent.store(true, Ordering::SeqCst);
+    let mut c = t.home.connect();
+    c.send("app.register", t.home.register_params("one", json!([])));
+    wait_for("the question", || {
+        !t.consent.asked.lock().unwrap().is_empty()
+    });
+    drop(c);
+    wait_for("the question to go", || {
+        t.consent.asked.lock().unwrap().contains(&"left".into())
+    });
+}
+
+#[test]
+fn who_does_not_read_is_dropped() {
+    let t = start(Limits {
+        queue: 1024 * 1024,
+        ..Limits::default()
+    });
+    let mut deaf = t.home.app("deaf", json!([]));
+    let mut other = t.home.app("other", json!([]));
+    deaf.send("fake.flood", json!({}));
+    wait_for("the drop", || {
+        assert!(other.call("fake.echo", json!(1)).is_ok());
+        t.fake.has_seen("gone deaf 0")
+    });
+}
+
+#[test]
+fn pings_and_a_silent_network() {
+    let limits = Limits {
+        ping: Duration::from_millis(100),
+        silent: Duration::from_millis(600),
+        ..Limits::default()
+    };
+    let t = start(limits);
+    t.home.register("one", json!([]));
+    let hello = json!({ "protocol": 1, "device": "phone", "token": "good" });
+    let mut c = Client::to(t.network, "").unwrap();
+    c.call("hello", hello.clone()).unwrap();
+    // reading answers the pings
+    let begun = Instant::now();
+    let mut other = Client::to(t.network, "").unwrap();
+    other.call("hello", hello).unwrap();
+    std::thread::scope(|s| {
+        s.spawn(|| assert!(c.ended()));
+        // the other one never reads, so it answers none
+        wait_for("the silent one to go", || t.fake.has_seen("gone one 1"));
+        assert!(begun.elapsed() >= Duration::from_millis(600));
+        assert!(!t.fake.has_seen("gone one 0"));
+        t.home
+            .cli()
+            .call("app.remove", json!({ "app": "one" }))
+            .unwrap();
+    });
+}
+
+#[test]
+fn a_broken_handshake_leaves_the_daemon_alone() {
+    use std::io::{Read, Write};
+    let t = start(Limits {
+        write: Duration::from_millis(300),
+        ..Limits::default()
+    });
+    let mut s = TcpStream::connect(("127.0.0.1", t.home.port())).unwrap();
+    s.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
+    let mut got = String::new();
+    s.read_to_string(&mut got).unwrap();
+    assert!(got.starts_with("HTTP/1.1 404"), "{got}");
+    // half of one
+    let mut s = TcpStream::connect(("127.0.0.1", t.home.port())).unwrap();
+    s.write_all(b"GET /v1").unwrap();
+    let _ = s.read(&mut [0; 1]);
+    assert!(t.home.cli().call("daemon.status", json!({})).is_ok());
+}

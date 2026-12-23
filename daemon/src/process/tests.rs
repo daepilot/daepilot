@@ -1,0 +1,1020 @@
+//! Real processes, a fake server. The processes are this test binary again (`child`), told by `CHILD` what to do.
+
+use super::*;
+use crate::module::{Consent, Kind, Outbox, Question};
+use std::io::{Read as _, Write as _};
+use std::sync::Condvar;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::Instant;
+
+const CHILD: &str = "DAEPILOT_TEST_CHILD";
+/// a variable the daemon has
+const OWN: &str = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+const LINES: usize = 1_200_000; // 9 bytes each: more than a pipe keeps
+
+/// a little more than is read while a connection has no room: the last of it stays in the pipe
+const HELD: usize = 30_000;
+
+fn sleeper() -> std::process::Command {
+    let mut c = std::process::Command::new(std::env::current_exe().unwrap());
+    c.args(["--exact", "process::tests::child", "--nocapture"])
+        .env(CHILD, "sleep");
+    c.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    c
+}
+
+/// Not a test: what the started processes run.
+#[test]
+fn child() {
+    let Ok(what) = std::env::var(CHILD) else {
+        return;
+    };
+    let mut out = std::io::stdout();
+    let mut say = |s: &str| {
+        out.write_all(s.as_bytes()).unwrap();
+        out.flush().unwrap();
+    };
+    let sleep = || thread::sleep(Duration::from_secs(50));
+    say("BEGIN\n");
+    match what.as_str() {
+        "count" => {
+            let all = counted(LINES);
+            all.chunks(50_000)
+                .for_each(|c| std::io::stdout().write_all(c).unwrap());
+            std::io::stdout().flush().unwrap();
+            std::process::exit(7);
+        }
+        "count and wait" => {
+            counted(LINES)
+                .chunks(50_000)
+                .for_each(|c| std::io::stdout().write_all(c).unwrap());
+            sleep();
+        }
+        "count what waits" => {
+            std::io::stdout().write_all(&counted(HELD)).unwrap();
+        }
+        "count a little" => {
+            for i in 0..3000 {
+                say(&format!("{i:08}\n"));
+            }
+            eprintln!("to stderr");
+            say("the end\n");
+            std::process::exit(3);
+        }
+        "echo" => {
+            for line in std::io::stdin().lines() {
+                say(&format!("got {}\n", line.unwrap()));
+            }
+            say("input ended\n");
+        }
+        "count input" => {
+            let mut all = vec![];
+            std::io::stdin().read_to_end(&mut all).unwrap();
+            say(&format!(
+                "read {}, in order: {}\n",
+                all.len(),
+                all == counted(all.len() / 9)
+            ));
+        }
+        "env" => {
+            for k in ["A_SET", "A_GONE", "A_BASE", OWN] {
+                say(&format!("{k}={}\n", std::env::var(k).unwrap_or("-".into())));
+            }
+            say(&format!(
+                "folder={}\n",
+                std::env::current_dir().unwrap().display()
+            ));
+        }
+        "family" => {
+            let mut c = sleeper().spawn().unwrap();
+            say(&format!("grandchild {}.\n", c.id()));
+            c.wait().unwrap();
+        }
+        "orphan" => {
+            #[expect(clippy::zombie_processes, reason = "it has to outlive this process")]
+            let c = sleeper().spawn().unwrap();
+            say(&format!("grandchild {}.\n", c.id()));
+        }
+        "sleep" => sleep(),
+        other => panic!("{other}"),
+    }
+    std::process::exit(0);
+}
+
+fn counted(lines: usize) -> Vec<u8> {
+    (0..lines)
+        .flat_map(|i| format!("{i:08}\n").into_bytes())
+        .collect()
+}
+
+/// What each connection was sent, in order, answers included.
+#[derive(Default)]
+struct Sent {
+    log: Mutex<Vec<(u64, String, Value)>>,
+    changed: Condvar,
+    /// a connection that is gone without the module having been told
+    dead: AtomicU64,
+    /// how long a send takes
+    slow: Duration,
+    /// what is on its way to every connection
+    waiting: AtomicUsize,
+}
+
+impl Sent {
+    fn push(&self, conn: u64, event: &str, params: Value) {
+        self.log.lock().unwrap().push((conn, event.into(), params));
+        self.changed.notify_all();
+    }
+}
+
+impl Outbox for Sent {
+    fn to_conn(&self, conn: u64, event: &str, params: Value) -> bool {
+        thread::sleep(self.slow);
+        if self.dead.load(Ordering::SeqCst) == conn {
+            return false;
+        }
+        self.push(conn, event, params);
+        true
+    }
+    fn waiting(&self, _: u64) -> usize {
+        self.waiting.load(Ordering::SeqCst)
+    }
+    fn to_app(&self, _: &str, _: Option<Grant>, _: &str, _: Value) -> usize {
+        unreachable!("output goes to attached connections only")
+    }
+    fn request(&self, _: u64, _: &str, _: Value, _: Duration) -> Result<Value, Failure> {
+        unreachable!()
+    }
+    fn close(&self, _: u64) {}
+    fn connections(&self, _: &str) -> usize {
+        0
+    }
+    fn app(&self, _: &str) -> Option<(String, Vec<Grant>)> {
+        None
+    }
+}
+
+struct Nobody;
+impl Consent for Nobody {
+    fn ask(&self, _: &Question, _: &dyn Fn() -> bool) -> bool {
+        unreachable!()
+    }
+}
+
+struct Daemon {
+    all: Arc<Processes>,
+    sent: Arc<Sent>,
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        self.all.stop();
+    }
+}
+
+const LONG: Times = Times {
+    lease: Duration::from_secs(60),
+    ended: Duration::from_secs(60),
+};
+
+fn who(conn: u64, app: &str) -> Caller {
+    Caller {
+        conn,
+        app: app.into(),
+        kind: Kind::App,
+        grants: vec![Grant::Process],
+    }
+}
+
+/// Until `f` gives something.
+fn wait_for<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
+    let until = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(t) = f() {
+            return t;
+        }
+        assert!(Instant::now() < until, "waited too long for {what}");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+impl Daemon {
+    fn new(times: Times) -> Daemon {
+        Daemon::with(times, Sent::default())
+    }
+
+    fn with(times: Times, sent: Sent) -> Daemon {
+        let sent = Arc::new(sent);
+        let ctx = Ctx {
+            home: std::env::temp_dir(),
+            out: sent.clone(),
+            consent: Arc::new(Nobody),
+        };
+        Daemon {
+            all: Processes::with(ctx, times),
+            sent,
+        }
+    }
+
+    /// As the server does it: the call, its answer, then `answered`.
+    fn ask(&self, who: &Caller, method: &str, params: Value) -> Result<Value, Failure> {
+        let result = self.all.call(who, method, params)?;
+        self.sent.push(
+            who.conn,
+            "answer",
+            json!({ "method": method, "result": result }),
+        );
+        self.all.answered(who, method, &result);
+        Ok(result)
+    }
+
+    fn app(&self, conn: u64, method: &str, params: Value) -> Value {
+        self.ask(&who(conn, "app"), method, params).unwrap()
+    }
+
+    fn kind(&self, conn: u64, method: &str, params: Value) -> ErrorKind {
+        self.ask(&who(conn, "app"), method, params)
+            .unwrap_err()
+            .kind
+    }
+
+    /// Starts `child` doing `what`, as process `name` of "app".
+    fn start(&self, conn: u64, name: &str, what: &str, more: Value) -> Value {
+        let exe = std::env::current_exe().unwrap();
+        let mut req = json!({ "name": name, "command": [exe, "--exact", "process::tests::child", "--nocapture"], "env": { CHILD: what } });
+        for (k, v) in more.as_object().unwrap() {
+            if k == "env" {
+                req["env"]
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(v.as_object().unwrap().clone());
+            } else {
+                req[k] = v.clone();
+            }
+        }
+        self.app(conn, "process.start", req)["process"].clone()
+    }
+
+    fn get(&self, name: &str) -> Value {
+        self.app(99, "process.get", json!({ "name": name }))["process"].clone()
+    }
+
+    /// What `conn` was sent since its last `open` or `start`: each stream's first offset and bytes, and its exit.
+    /// Checks that nothing is missing, twice, too long or after the exit.
+    fn got(&self, conn: u64) -> Run {
+        let log = self.sent.log.lock().unwrap();
+        let mut runs = runs(&log, conn);
+        runs.pop().unwrap_or_default()
+    }
+
+    fn text(&self, conn: u64) -> String {
+        String::from_utf8_lossy(&self.got(conn).0[0].1).into_owned()
+    }
+
+    fn wait_text(&self, conn: u64, text: &str) -> String {
+        wait_for(text, || Some(self.text(conn)).filter(|t| t.contains(text)))
+    }
+
+    fn wait_exit(&self, conn: u64) -> Value {
+        wait_for("the exit", || {
+            let log = self.sent.log.lock().unwrap();
+            let attaches =
+                |p: &Value| p["result"]["process"].is_object() && p["method"] != "process.get";
+            let last = log.iter().rfind(|(c, event, p)| {
+                *c == conn && (event == "process.exit" || event == "answer" && attaches(p))
+            })?;
+            (last.1 == "process.exit").then(|| last.2["code"].clone())
+        })
+    }
+
+    fn grandchild(&self, conn: u64) -> u32 {
+        wait_for("the grandchild", || {
+            let text = self.text(conn);
+            let (pid, _) = text.split_once("grandchild ")?.1.split_once('.')?;
+            pid.parse().ok()
+        })
+    }
+}
+
+type Run = ([(Option<u64>, Vec<u8>); 2], Option<Value>);
+
+fn runs(log: &[(u64, String, Value)], conn: u64) -> Vec<Run> {
+    let mut runs: Vec<Run> = vec![];
+    let mut id = Value::Null;
+    for (_, event, p) in log.iter().filter(|(c, ..)| *c == conn) {
+        if event == "answer" {
+            if ["process.open", "process.start"].contains(&p["method"].as_str().unwrap()) {
+                id = p["result"]["process"]["id"].clone();
+                runs.push(Run::default());
+            }
+            continue;
+        }
+        let (streams, exit) = runs.last_mut().expect("an event before the answer");
+        assert_eq!(p["id"], id);
+        assert!(exit.is_none(), "{event} after the exit");
+        if event == "process.exit" {
+            *exit = Some(p["code"].clone());
+            continue;
+        }
+        let (first, have) = &mut streams[p["stream"].as_u64().unwrap() as usize];
+        let data = B64.decode(p["b64"].as_str().unwrap()).unwrap();
+        let at = p["at"].as_u64().unwrap();
+        assert_eq!(
+            at,
+            *first.get_or_insert(at) + have.len() as u64,
+            "a gap or an overlap"
+        );
+        assert!(!data.is_empty() && data.len() <= proc::PIECE);
+        have.extend(data);
+    }
+    runs
+}
+
+/// What "count" prints after the test harness's own lines.
+fn check_count(out: &[u8]) {
+    let begin = out.windows(6).position(|w| w == b"BEGIN\n").unwrap() + 6;
+    assert!(
+        out[begin..] == counted(LINES),
+        "{} bytes",
+        out.len() - begin
+    );
+}
+
+fn alive(pid: u32) -> bool {
+    #[cfg(windows)]
+    // SAFETY: the handle is closed here
+    unsafe {
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+        };
+        let h = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if h.is_null() {
+            return false;
+        }
+        let alive = WaitForSingleObject(h, 0) == WAIT_TIMEOUT;
+        CloseHandle(h);
+        alive
+    }
+    #[cfg(unix)]
+    // SAFETY: signal 0 only asks
+    unsafe {
+        libc::kill(pid as i32, 0) == 0
+    }
+}
+
+/// A killed process stops running at once; the system may take a moment more to say so.
+fn ended(pid: u32) {
+    wait_for("a killed process to go", || (!alive(pid)).then_some(()));
+}
+
+#[test]
+fn heavy_output_arrives_whole_even_when_sending_is_slow() {
+    for slow in [Duration::ZERO, Duration::from_millis(1)] {
+        let d = Daemon::with(
+            LONG,
+            Sent {
+                slow,
+                ..Sent::default()
+            },
+        );
+        let p = d.start(1, "a", "count", json!({}));
+        assert_eq!((&p["running"], &p["attached"]), (&json!(true), &json!(1)));
+        assert_eq!(d.wait_exit(1), 7);
+        let ([out, err], _) = d.got(1);
+        assert_eq!(out.0, Some(0));
+        check_count(&out.1);
+        assert!(err.1.is_empty());
+        let p = d.get("a");
+        let end = out.1.len() as u64;
+        assert_eq!(
+            p["kept"],
+            json!([[end - proc::KEEP_PIPE as u64, end], [0, 0]])
+        );
+        assert_eq!(
+            (&p["running"], &p["exitCode"], &p["treeGone"]),
+            (&json!(false), &json!(7), &json!(true))
+        );
+    }
+}
+
+#[test]
+fn opening_again_in_the_middle_of_heavy_output_has_no_gap_and_no_overlap() {
+    let d = Daemon::new(LONG);
+    d.start(1, "a", "count", json!({}));
+    // where a client that lost its connection would go on: a little before what it has
+    let mut asked = vec![];
+    while d.get("a")["running"] == true {
+        let from = d.get("a")["kept"][0][1]
+            .as_u64()
+            .unwrap()
+            .saturating_sub(100_000 * (asked.len() as u64 % 5));
+        d.app(2, "process.open", json!({ "name": "a", "from": [from] }));
+        asked.push(from);
+        if asked.len() % 3 == 0 {
+            wait_for("some of it", || {
+                let log = d.sent.log.lock().unwrap();
+                let (_, event, _) = log.iter().rfind(|(c, ..)| *c == 2)?;
+                (event != "answer").then_some(())
+            });
+        }
+    }
+    assert!(asked.len() > 5, "opened only {} times", asked.len());
+    let late = d.get("a")["kept"][0][0].as_u64().unwrap() + 1000;
+    d.app(3, "process.open", json!({ "name": "a", "from": [late] }));
+    for conn in [1, 2, 3] {
+        assert_eq!(d.wait_exit(conn), 7);
+    }
+    let whole = d.got(1).0[0].1.clone();
+    check_count(&whole);
+    let log = d.sent.log.lock().unwrap();
+    let opened = runs(&log, 2);
+    assert_eq!(opened.len(), asked.len());
+    let mut with_data = 0;
+    for (i, (([(at, data), _], _), from)) in opened.iter().zip(&asked).enumerate() {
+        with_data += usize::from(at.is_some());
+        if let Some(at) = at {
+            assert_eq!(at, from);
+            assert!(whole[*at as usize..].starts_with(data));
+        }
+        if i + 1 == asked.len() {
+            assert_eq!(from + data.len() as u64, whole.len() as u64);
+        }
+    }
+    assert!(with_data > 2, "{with_data} of {}", asked.len());
+    let ([(at, data), _], _) = runs(&log, 3).pop().unwrap();
+    assert_eq!(at, Some(late));
+    assert!(whole[late as usize..] == data);
+}
+
+#[test]
+fn every_attached_connection_gets_it_and_a_detached_one_no_more() {
+    let d = Daemon::new(LONG);
+    let p = d.start(1, "a", "echo", json!({}));
+    d.wait_text(1, "BEGIN");
+    let opened = d.app(2, "process.open", json!({ "name": "a" }));
+    assert_eq!(
+        (&opened["process"]["id"], &opened["process"]["attached"]),
+        (&p["id"], &json!(2))
+    );
+    d.app(
+        2,
+        "process.write",
+        json!({ "name": "a", "b64": B64.encode("one\n") }),
+    );
+    d.wait_text(1, "got one\n");
+    d.wait_text(2, "got one\n");
+    assert_eq!(d.got(1).0, d.got(2).0);
+    d.app(1, "process.detach", json!({ "name": "a" }));
+    d.app(
+        1,
+        "process.write",
+        json!({ "name": "a", "b64": B64.encode("two\n") }),
+    );
+    d.app(1, "process.closeInput", json!({ "name": "a" }));
+    assert_eq!(d.wait_exit(2), 0);
+    assert!(d.text(2).ends_with("got two\ninput ended\n"));
+    assert!(d.text(1).ends_with("got one\n") && d.got(1).1.is_none());
+    assert_eq!(
+        d.kind(1, "process.write", json!({ "name": "a", "b64": "" })),
+        ErrorKind::Invalid
+    );
+}
+
+#[test]
+fn a_process_nobody_is_attached_to_ends_unless_it_is_kept() {
+    let d = Daemon::new(Times {
+        lease: Duration::from_millis(400),
+        ..LONG
+    });
+    for (name, keep) in [
+        ("left", false),
+        ("kept", true),
+        ("taken", false),
+        ("cut", false),
+    ] {
+        d.start(1, name, "sleep", json!({ "keep": keep }));
+        d.start(2, &format!("{name} 2"), "sleep", json!({ "keep": keep }));
+    }
+    let began = Instant::now();
+    d.all.gone(&who(1, "app"));
+    d.app(3, "process.open", json!({ "name": "taken" }));
+    let running = |name: &str| d.get(name)["running"] == true;
+    wait_for("the ones left to end", || {
+        (!running("left") && !running("cut")).then_some(())
+    });
+    assert!(began.elapsed() >= Duration::from_millis(400));
+    assert!(running("kept") && running("taken"));
+    // the other connection's are untouched
+    assert!(
+        ["left 2", "kept 2", "taken 2", "cut 2"]
+            .into_iter()
+            .all(running)
+    );
+    assert_eq!(d.all.busy(), 6);
+}
+
+#[test]
+fn a_connection_that_turns_out_dead_no_longer_counts() {
+    let d = Daemon::new(Times {
+        lease: Duration::from_millis(100),
+        ..LONG
+    });
+    d.sent.dead.store(1, Ordering::SeqCst);
+    d.start(1, "a", "sleep", json!({}));
+    wait_for("the end", || (d.get("a")["running"] == false).then_some(()));
+    assert_eq!(d.get("a")["attached"], 0);
+}
+
+#[test]
+fn kill_takes_everything_it_started() {
+    let d = Daemon::new(LONG);
+    for (name, more) in [
+        ("pipes", json!({})),
+        (
+            "terminal",
+            json!({ "terminal": { "cols": 80, "rows": 24 } }),
+        ),
+    ] {
+        d.start(1, name, "family", more);
+        let pid = d.grandchild(1);
+        assert!(alive(pid));
+        d.app(1, "process.kill", json!({ "name": name }));
+        ended(pid);
+        let p = d.get(name);
+        assert_eq!(
+            (&p["running"], &p["treeGone"]),
+            (&json!(false), &json!(true))
+        );
+        d.wait_exit(1);
+        // once more is no error
+        d.app(1, "process.kill", json!({ "name": name }));
+    }
+}
+
+#[test]
+fn what_outlives_the_process_is_told_and_killed() {
+    let d = Daemon::new(LONG);
+    d.start(1, "a", "orphan", json!({}));
+    let pid = d.grandchild(1);
+    assert_eq!(d.wait_exit(1), 0);
+    assert!(alive(pid));
+    assert_eq!(d.get("a")["treeGone"], false);
+    d.app(1, "process.kill", json!({ "name": "a" }));
+    ended(pid);
+    assert_eq!(d.get("a")["treeGone"], true);
+}
+
+#[test]
+fn an_ended_process_is_replayed_then_forgotten() {
+    let d = Daemon::new(Times {
+        ended: Duration::from_millis(1500),
+        ..LONG
+    });
+    d.start(1, "a", "count a little", json!({}));
+    assert_eq!(d.wait_exit(1), 3);
+    let whole = d.got(1).0;
+    assert!(whole[0].1.ends_with(b"00002999\nthe end\n") && whole[1].1.ends_with(b"to stderr\n"));
+    // 3000 small writes don't make 3000 events
+    let events = d
+        .sent
+        .log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, e, _)| e == "process.output")
+        .count();
+    assert!(events < 1000, "{events}");
+    d.app(2, "process.open", json!({ "name": "a" }));
+    assert_eq!(d.wait_exit(2), 3);
+    assert_eq!(d.got(2).0, whole);
+    // from an offset, and from beyond the end
+    d.app(
+        3,
+        "process.open",
+        json!({ "name": "a", "from": [1000, 1u64 << 40] }),
+    );
+    assert_eq!(d.wait_exit(3), 3);
+    let ([out, err], _) = d.got(3);
+    assert_eq!((out.0, &out.1[..]), (Some(1000), &whole[0].1[1000..]));
+    assert_eq!(err.0, None);
+    wait_for("its time to be up", || {
+        d.app(1, "process.list", json!({}))["processes"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+            .then_some(())
+    });
+    assert_eq!(
+        d.kind(1, "process.open", json!({ "name": "a" })),
+        ErrorKind::NotFound
+    );
+}
+
+#[test]
+fn a_name_can_be_used_again_once_its_process_has_ended() {
+    let d = Daemon::new(LONG);
+    let first = d.start(1, "a", "echo", json!({}));
+    let again =
+        || json!({ "name": "a", "command": [std::env::current_exe().unwrap(), "--version"] });
+    assert_eq!(d.kind(1, "process.start", again()), ErrorKind::Exists);
+    assert_eq!(
+        d.kind(1, "process.forget", json!({ "name": "a" })),
+        ErrorKind::Invalid
+    );
+    // another app's name is its own
+    d.ask(&who(5, "other"), "process.start", again()).unwrap();
+    d.app(1, "process.kill", json!({ "name": "a" }));
+    let second = d.start(1, "a", "echo", json!({}));
+    assert_ne!(first["id"], second["id"]);
+    d.wait_text(1, "BEGIN");
+    assert_eq!(d.got(1).0[0].0, Some(0));
+    d.app(1, "process.kill", json!({ "name": "a" }));
+    d.app(1, "process.forget", json!({ "name": "a" }));
+    assert_eq!(
+        d.kind(1, "process.get", json!({ "name": "a" })),
+        ErrorKind::NotFound
+    );
+}
+
+#[test]
+fn the_environment_and_folder_are_what_was_asked_for() {
+    let d = Daemon::new(LONG);
+    let folder = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .to_string();
+    let base: serde_json::Map<String, Value> = std::env::vars()
+        .filter(|(k, _)| ["SYSTEMROOT", "PATH"].contains(&k.to_uppercase().as_str()))
+        .map(|(k, v)| (k, v.into()))
+        .chain([
+            ("A_GONE".into(), "1".into()),
+            ("A_BASE".into(), "from base".into()),
+        ])
+        .collect();
+    for terminal in [Value::Null, json!({ "cols": 200, "rows": 24 })] {
+        let more = json!({ "env": { "A_SET": "x y", "A_GONE": null }, "baseEnv": base, "folder": folder, "terminal": terminal });
+        d.start(1, "a", "env", more);
+        assert_eq!(d.wait_exit(1), 0);
+        let text = d.text(1);
+        for want in [
+            "A_SET=x y",
+            "A_GONE=-",
+            "A_BASE=from base",
+            &format!("{OWN}=-"),
+            &format!("folder={folder}"),
+        ] {
+            assert!(text.contains(want), "{want} in {text}");
+        }
+        // without a base: the daemon's own
+        d.start(
+            1,
+            "a",
+            "env",
+            json!({ "terminal": terminal, "env": { "A_GONE": null } }),
+        );
+        assert_eq!(d.wait_exit(1), 0);
+        assert!(
+            d.text(1)
+                .contains(&format!("{OWN}={}", std::env::var(OWN).unwrap())),
+            "{}",
+            d.text(1)
+        );
+    }
+}
+
+#[test]
+fn a_terminal_starts_by_itself_echoes_and_tells_its_exit_last() {
+    let d = Daemon::new(LONG);
+    d.start(
+        1,
+        "t",
+        "echo",
+        json!({ "terminal": { "cols": 80, "rows": 24 } }),
+    );
+    d.wait_text(1, "BEGIN");
+    d.app(2, "process.open", json!({ "name": "t" }));
+    d.app(
+        1,
+        "process.resize",
+        json!({ "name": "t", "cols": 100, "rows": 30 }),
+    );
+    assert_eq!(d.get("t")["terminal"], json!({ "cols": 100, "rows": 30 }));
+    d.app(
+        1,
+        "process.write",
+        json!({ "name": "t", "b64": B64.encode("hello\r") }),
+    );
+    d.wait_text(1, "got hello");
+    assert!(!d.text(1).contains("\x1b[6n"));
+    assert_eq!(
+        d.kind(1, "process.closeInput", json!({ "name": "t" })),
+        ErrorKind::Invalid
+    );
+    assert_eq!(
+        d.kind(
+            1,
+            "process.resize",
+            json!({ "name": "t", "cols": 0, "rows": 30 })
+        ),
+        ErrorKind::Invalid
+    );
+    assert_eq!(
+        d.kind(1, "process.open", json!({ "name": "t", "from": [0, 0] })),
+        ErrorKind::Invalid
+    );
+    // Ctrl+Z at the start of a line, or Ctrl+D
+    d.app(
+        1,
+        "process.write",
+        json!({ "name": "t", "b64": B64.encode(if cfg!(windows) { "\x1a\r" } else { "\x04" }) }),
+    );
+    assert_eq!(d.wait_exit(1), 0);
+    assert_eq!(d.wait_exit(2), 0);
+    assert!(d.text(1).contains("input ended"), "{}", d.text(1));
+    assert_eq!(d.got(1).0, d.got(2).0);
+}
+
+#[test]
+fn a_terminals_heavy_output_is_whole_too() {
+    let d = Daemon::new(LONG);
+    d.start(
+        1,
+        "t",
+        "count a little",
+        json!({ "terminal": { "cols": 80, "rows": 24 } }),
+    );
+    let mut opened = 0;
+    while d.get("t")["running"] == true {
+        let from = d.get("t")["kept"][0][1].as_u64().unwrap() / 2;
+        d.app(2, "process.open", json!({ "name": "t", "from": [from] }));
+        opened += 1;
+    }
+    assert!(opened > 0);
+    d.app(2, "process.open", json!({ "name": "t" }));
+    assert_eq!(d.wait_exit(1), 3);
+    assert_eq!(d.wait_exit(2), 3);
+    let whole = d.got(1).0[0].1.clone();
+    assert!(String::from_utf8_lossy(&whole).contains("the end"));
+    let log = d.sent.log.lock().unwrap();
+    for ([(at, data), _], _) in runs(&log, 2) {
+        assert!(whole[at.unwrap_or(0) as usize..].starts_with(&data));
+    }
+}
+
+#[test]
+fn a_process_that_doesnt_read_holds_up_nobody() {
+    let d = Daemon::new(LONG);
+    d.start(1, "deaf", "sleep", json!({}));
+    d.start(
+        1,
+        "deaf terminal",
+        "sleep",
+        json!({ "terminal": { "cols": 80, "rows": 24 } }),
+    );
+    d.start(2, "a", "echo", json!({}));
+    let mb = json!({ "name": "deaf", "b64": B64.encode(vec![b'x'; 1 << 20]) });
+    let began = Instant::now();
+    let refused = (0..40).find_map(|_| d.ask(&who(1, "app"), "process.write", mb.clone()).err());
+    assert_eq!(refused.unwrap().kind, ErrorKind::Timeout);
+    let mb = json!({ "name": "deaf terminal", "b64": B64.encode(vec![b'x'; 1 << 20]) });
+    for i in 0..5 {
+        let _ = d.ask(&who(1, "app"), "process.write", mb.clone());
+        d.app(
+            1,
+            "process.resize",
+            json!({ "name": "deaf terminal", "cols": 80 + i, "rows": 24 }),
+        );
+    }
+    d.app(
+        1,
+        "process.write",
+        json!({ "name": "a", "b64": B64.encode("still here\n") }),
+    );
+    assert!(
+        began.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        began.elapsed()
+    );
+    d.wait_text(2, "got still here");
+    d.app(1, "process.kill", json!({ "name": "deaf" }));
+    d.app(1, "process.kill", json!({ "name": "deaf terminal" }));
+}
+
+#[test]
+fn a_lot_of_input_arrives_in_order() {
+    let d = Daemon::new(LONG);
+    d.start(1, "a", "count input", json!({}));
+    let all = counted(500_000);
+    for part in all.chunks(300_000) {
+        d.app(
+            1,
+            "process.write",
+            json!({ "name": "a", "b64": B64.encode(part) }),
+        );
+    }
+    d.app(1, "process.closeInput", json!({ "name": "a" }));
+    d.wait_text(1, &format!("read {}, in order: true", all.len()));
+    assert_eq!(d.wait_exit(1), 0);
+}
+
+#[test]
+fn another_apps_process_is_the_same_as_none() {
+    let d = Daemon::new(LONG);
+    d.start(1, "a", "sleep", json!({}));
+    let other = Caller {
+        kind: Kind::Extension("x".into()),
+        ..who(7, "ext:x")
+    };
+    for (method, _) in d.all.methods() {
+        if ["process.start", "process.list"].contains(method) {
+            continue;
+        }
+        let mut params = json!({ "name": "a", "b64": "", "cols": 1, "rows": 1 });
+        let theirs = d.ask(&other, method, params.clone()).unwrap_err();
+        assert_eq!(theirs.kind, ErrorKind::NotFound, "{method}");
+        params["name"] = json!("b");
+        let none = d.ask(&who(1, "app"), method, params).unwrap_err();
+        assert_eq!(
+            theirs.message.replace('a', "b"),
+            none.message.replace('a', "b")
+        );
+    }
+    assert_eq!(
+        d.ask(&other, "process.list", json!({})).unwrap()["processes"],
+        json!([])
+    );
+    // the app's own phone does find it
+    let phone = Caller {
+        kind: Kind::Device("p".into()),
+        ..who(8, "app")
+    };
+    assert_eq!(
+        d.ask(&phone, "process.open", json!({ "name": "a" }))
+            .unwrap()["process"]["attached"],
+        2
+    );
+}
+
+#[test]
+fn a_removed_app_and_a_stopping_daemon_leave_nothing() {
+    let d = Daemon::new(LONG);
+    d.start(1, "a", "family", json!({ "keep": true }));
+    let mine = d.grandchild(1);
+    let other = who(2, "other");
+    let exe = std::env::current_exe().unwrap();
+    let req = json!({ "name": "a", "command": [exe, "--exact", "process::tests::child", "--nocapture"], "env": { CHILD: "family" }, "keep": true });
+    d.ask(&other, "process.start", req.clone()).unwrap();
+    let theirs = d.grandchild(2);
+    assert_eq!(d.all.busy(), 2);
+    d.all.removed("app");
+    assert_eq!(
+        d.kind(1, "process.get", json!({ "name": "a" })),
+        ErrorKind::NotFound
+    );
+    ended(mine);
+    assert_eq!(d.all.busy(), 1);
+    assert!(alive(theirs));
+    d.all.stop();
+    ended(theirs);
+    assert_eq!(d.all.busy(), 0);
+    assert_eq!(
+        d.ask(&other, "process.start", req).unwrap_err().kind,
+        ErrorKind::Draining
+    );
+}
+
+#[test]
+fn what_cant_be_started_is_refused() {
+    let d = Daemon::new(LONG);
+    let bad = [
+        json!({ "name": "a", "command": [] }),
+        json!({ "name": "", "command": ["x"] }),
+        json!({ "name": "a" }),
+        json!({ "name": "a", "command": ["no-such-program-daepilot"] }),
+        json!({ "name": "a", "command": ["no-such-program-daepilot"], "terminal": { "cols": 80, "rows": 24 } }),
+        json!({ "name": "a", "command": [std::env::current_exe().unwrap()], "folder": "relative" }),
+        json!({ "name": "a", "command": [std::env::current_exe().unwrap()], "env": { "A=B": "1" } }),
+        json!({ "name": "a", "command": [std::env::current_exe().unwrap(), "a\0b"] }),
+        json!({ "name": "a", "command": [std::env::current_exe().unwrap()], "terminal": { "cols": 0, "rows": 24 } }),
+    ];
+    for params in bad {
+        assert_eq!(
+            d.kind(1, "process.start", params.clone()),
+            ErrorKind::Invalid,
+            "{params}"
+        );
+    }
+    assert_eq!(d.all.busy(), 0);
+    assert_eq!(d.app(1, "process.list", json!({}))["processes"], json!([]));
+}
+
+#[cfg(windows)]
+#[test]
+fn a_batch_file_runs_with_its_arguments() {
+    let d = Daemon::new(LONG);
+    let folder = std::env::temp_dir().join(format!("daepilot batch {}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(
+        folder.join("shim.cmd"),
+        "@echo one %1 two %2\r\n@exit /b 5\r\n",
+    )
+    .unwrap();
+    // the script for a Unix shell npm puts beside it
+    std::fs::write(folder.join("shim"), "#!/bin/sh\n").unwrap();
+    let path = format!("{};{}", folder.display(), std::env::var("PATH").unwrap());
+    for terminal in [Value::Null, json!({ "cols": 80, "rows": 24 })] {
+        let req = |arg: &str| json!({ "name": "b", "command": ["shim", arg, "c"], "env": { "PATH": path }, "terminal": terminal });
+        d.app(1, "process.start", req("a b"));
+        assert_eq!(d.wait_exit(1), 5);
+        let text = d.text(1);
+        assert!(
+            text.contains(r#"one "a b" two "#) && text.contains('c'),
+            "{text}"
+        );
+        if terminal.is_null() {
+            d.app(1, "process.start", req("a&echo no"));
+            d.wait_exit(1);
+            assert!(
+                d.text(1).contains(r#"one "a&echo no" two"#),
+                "{}",
+                d.text(1)
+            );
+        } else {
+            assert_eq!(
+                d.kind(1, "process.start", req("a&echo no")),
+                ErrorKind::Invalid
+            );
+        }
+    }
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+/// Run alone (`cargo test a_child_inherits -- --ignored`): it makes a socket inheritable, which a child another test
+/// starts through std meanwhile would take.
+#[cfg(windows)]
+#[test]
+#[ignore]
+fn a_child_inherits_only_its_pipes() {
+    use std::net::{TcpListener, TcpStream};
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+    let d = Daemon::new(LONG);
+    for terminal in [Value::Null, json!({ "cols": 80, "rows": 24 })] {
+        let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+        let handle = socket.as_raw_socket() as usize as _;
+        // SAFETY: a flag of our own live socket
+        assert_ne!(
+            unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) },
+            0
+        );
+        d.start(1, "a", "sleep", json!({ "terminal": terminal }));
+        d.wait_text(1, "BEGIN");
+        let at = socket.local_addr().unwrap();
+        drop(socket);
+        let still = TcpStream::connect_timeout(&at, Duration::from_millis(500));
+        assert!(still.is_err(), "the child holds our socket");
+        d.app(1, "process.kill", json!({ "name": "a" }));
+    }
+}
+
+#[test]
+fn the_last_output_waits_for_a_connection_without_room() {
+    let d = Daemon::new(LONG);
+    d.sent.waiting.store(usize::MAX, Ordering::SeqCst);
+    let pid = d.start(1, "a", "count what waits", json!({}))["pid"].clone();
+    wait_for("its end", || {
+        (!alive(pid.as_u64().unwrap() as u32)).then_some(())
+    });
+    // longer than what holds a pipe open is waited for
+    thread::sleep(Duration::from_millis(2500));
+    assert!(d.got(1).0[0].1.is_empty());
+    d.sent.waiting.store(0, Ordering::SeqCst);
+    assert_eq!(d.wait_exit(1), 0);
+    assert!(d.got(1).0[0].1.ends_with(&counted(HELD)));
+}
+
+#[test]
+fn what_ended_processes_hold_has_an_end() {
+    let d = Daemon::new(LONG);
+    for i in 0..9 {
+        d.start(1, &format!("p{i}"), "count", json!({}));
+        d.wait_exit(1);
+    }
+    // 8 MB each: with the ninth there is one too many
+    let names = || -> Vec<String> {
+        let all = d.app(1, "process.list", json!({}));
+        let all = all["processes"].as_array().unwrap();
+        all.iter()
+            .map(|p| p["name"].as_str().unwrap().into())
+            .collect()
+    };
+    d.start(1, "running", "sleep", json!({}));
+    let left = names();
+    assert_eq!(left.len(), 8, "{left:?}");
+    assert!(!left.contains(&"p0".into()) && !left.contains(&"p1".into()));
+}

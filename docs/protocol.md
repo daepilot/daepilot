@@ -1,0 +1,210 @@
+# Protocol
+
+Version 1. The types are in `protocol/src/lib.rs`; this file says what they mean. When the two disagree, fix one of them in the same change.
+
+## Transport
+
+- One WebSocket per client, `ws://127.0.0.1:<port>/v1`. Text frames, one JSON-RPC 2.0 message each. No batches.
+- Requests go both ways. A client request without an `id` is a notification: no answer.
+- An event is a notification from the daemon: `{"jsonrpc":"2.0","method":"process.output","params":{…}}`.
+- An error carries `data.kind` (`ErrorKind`, snake_case). Clients decide by `kind`, never by the message.
+- Requests of one connection are handled in order, except slow ones, which answer when they are done.
+- A handshake with an `Origin` header is refused: web pages can't talk to the daemon.
+- A close frame is answered with one, then the socket is closed.
+- The daemon pings every 30 s. A client that hears nothing for 90 s reconnects. A client that doesn't read is dropped.
+- A frame is at most 16 MB, and 64 KB before `hello`. At most 256 connections from this computer and 32 from the network may be waiting for their `hello`; the next one is hung up on.
+
+## Files
+
+`~/.daepilot`, or `DAEPILOT_HOME`:
+
+| File | What |
+|---|---|
+| `daemon.json` | `{pid, port, version, protocol, startedAt}` |
+| `daemon.token` | the daemon's own token, readable by this user only |
+| `daemon.lock`, `daemon.log` | one daemon per home; its log |
+| `apps.json` | registered apps: id, name, executable, grants, SHA-256 of the token |
+| `clients/<app>.token` | where the SDKs keep an app's token, readable by this user only |
+| `tasks/<app>/<id>.json` | tasks and their answers |
+| `extensions/<name>/`, `extensions/<name>.json` | installed extensions; what the user agreed to for each |
+| `devices.json` | paired devices, SHA-256 of their tokens; whether `remote` is on and its port |
+
+On unix files are `0600` and folders `0700`. On Windows the daemon creates its home and its files with access for the user, SYSTEM and administrators only, nothing inherited. A home that was there keeps its own access.
+
+## Finding and starting the daemon
+
+A client reads `daemon.json` and connects. When there is none, or nothing answers, it runs `daepilot daemon start`, which returns once the daemon answers, and reads the files again. The binary: `DAEPILOT_BIN`, then `~/.daepilot/bin/daepilot[.exe]`, then `PATH`.
+
+After a crash `daemon.json` stays, and any program, another user's too, may listen on that port since. So a client that found the daemon this way reads `daemon.token`, asks for `daemon.prove`, and compares the proof in constant time before it sends anything else or believes anything it is sent. A wrong proof, or none within a few seconds, is the same as no daemon. An extension has its address and token from the daemon itself, and a device can't read the file: they start with `hello`.
+
+## Before `hello`
+
+Only these are answered on a new connection. The rest get `unauthorized`. A connection that says nothing useful for 30 s is closed (one waiting for consent is not).
+
+| Method | Params | Result |
+|---|---|---|
+| `daemon.prove` | `{nonce}` | `{proof}` |
+| `hello` | `{protocol, app, token, client: {name, version}}` | `{protocol, version, app, grants}` |
+| `hello` (extension) | `{protocol, extension, token, client}` | the same |
+| `hello` (device) | `{protocol, device, token, client}` | the same |
+| `hello` (command line) | `{protocol, daemonToken, client}` | the same, `app: ""` |
+| `app.register` | `{daemonToken, app, name, grants}` | `{token, grants}` |
+| `device.pair` | `{code, name}` | `{device, token, app, grants}` |
+
+- `daemon.prove` shows that this is the daemon that wrote `daemon.token`. `nonce`: 32 random bytes, new for every connection. `proof`: HMAC-SHA256 with the text of `daemon.token` as the key over the text `daepilot-daemon-v1:<port>:<nonce>`, with the port the daemon listens on and `nonce` as it was sent. Both are base64url without padding. Answered once per connection, and not over the network; another length is `invalid`.
+- `app` is the app's id: 1 to 64 of `a-z 0-9 . _ -`, with a letter or digit first and last, and no device name of Windows (`con`, `com1`). `name` is what the user sees, at most 60 characters, without `“` and `”`, and not `daepilot`.
+- `app.register` asks the person at the computer in a system dialog, outside the app, naming the app, its executable and what it asks for, and the app it takes the place of when the id was registered with another name or executable. No: `consent_denied`. Registering again asks again and replaces the token. That, and removing the app, closes the connections of the app and its devices; its running extensions start again with the grants it has now.
+- The daemon asks the OS which executable is at the other end of a local connection and keeps it with the app. A later `hello` from another executable is `unauthorized`: the client registers again. When the OS can't tell, `hello` is refused.
+- After `app.register` or `device.pair` the connection still has to say `hello`.
+- An app, a device and an extension have at most 64 connections each; `hello` on one more is `invalid`.
+- `hello` and `device.pair` never say which part was wrong.
+
+## Grants
+
+`run`, `folder`, `process`, `extension`, `remote`. A method that needs one answers `forbidden` without it. The command line holds only `extension` and `remote`: any program of the user can read `daemon.token`, so it must not start anything by itself.
+
+What the token protects against: other users of the computer, web pages, and an app using what the user didn't agree to. It does not stop a hostile program already running as the same user.
+
+## Daemon
+
+| Method | Params | Result |
+|---|---|---|
+| `daemon.status` | `{}` | `{version, protocol, pid, startedAt, connections, busy, draining}` |
+| `daemon.stop` (command line) | `{whenIdle}` | `{}` |
+| `app.list` (command line) | `{}` | `{apps: [{app, name, exe, grants, connected}]}` |
+| `app.remove` (command line) | `{app}` | `{}` |
+
+`whenIdle`: stops once nothing is running. Until then new work gets `draining`.
+
+## Processes: `process`
+
+An app's processes are its own. Another app's answer `not_found`, the same as one that doesn't exist.
+
+| Method | Params | Result |
+|---|---|---|
+| `process.start` | `ProcessStart` | `{process}` |
+| `process.open` | `{name, from?}` | `{process}` |
+| `process.detach` | `{name}` | `{}` |
+| `process.get` | `{name}` | `{process}` |
+| `process.list` | `{}` | `{processes}` |
+| `process.write` | `{name, b64}` | `{}` |
+| `process.resize` | `{name, cols, rows}` | `{}` |
+| `process.closeInput` | `{name}` | `{}` |
+| `process.kill` | `{name}` | `{}` |
+| `process.forget` | `{name}` | `{}` |
+
+- `start` attaches the connection. A name whose process is still running is `exists`; an ended one is replaced.
+- `open` attaches the connection and sends what is kept from the offsets in `from` (one per stream; absent = the oldest kept), then what comes next, with no gap and no overlap. The result comes before the first output. An ended process sends what is kept, then its exit.
+- Streams: a terminal has one (0). A piped process has stdout (0) and stderr (1).
+- Kept per stream: the last 1 MB of a terminal, the last 8 MB of a pipe. If `from` is older than that, output starts at the oldest kept byte: a client sees the jump in `at`.
+- `write` keeps its order. It is usually sent as a notification.
+- `kill` ends the whole process tree.
+- Without `keep`, a process ends 10 s after the last connection attached to it is gone. With `keep` it runs until it ends or is killed.
+- An ended process stays listed, with its output, for 10 minutes or until `forget`; the oldest go sooner when an app's hold more than 64 MB together.
+- On Windows a terminal asks for the cursor position before it starts; the daemon answers, and leaves the question out of the output.
+
+Events, to attached connections:
+
+- `process.output {name, id, stream, at, b64}`: `at` is the offset of the first byte. Sent at most every 16 ms, 64 KB at a time.
+- `process.exit {name, id, code}`: after the last output.
+
+## Tasks: `run`
+
+| Method | Params | Result |
+|---|---|---|
+| `agent.list` | `{}` | `{agents: [AgentInfo]}` |
+| `task.run` | `TaskRun` | `{task}` |
+| `task.get` | `{id, waitMs?}` | `{task}` |
+| `task.list` | `{}` | `{tasks}`, newest first |
+| `task.cancel` | `{id}` | `{task}` |
+
+- `run` answers at once with a queued or running task. `get` with `waitMs` (at most 60000) answers when it ends or the time is up.
+- A running task's `text` is what is written so far, and the `at` of its next `task.text` is its length: a client that reconnects goes on from there.
+- Without `folder` the agent only answers: no tools, no files, no commands, no settings of the user's projects, in an empty folder. With `folder` (needs the `folder` grant) it may read there; each change or command is approved first, and so is reading elsewhere. An agent that can't be held to this answers `unsupported`.
+- No settings, hooks, instruction files or MCP servers of the user or the project apply to a task, in a folder either.
+- With `schema`, `data` is checked against it by the daemon. An answer that doesn't match is asked for once more, then `bad_answer`; so is one whose check takes longer than 5 s.
+- `continue` goes on from an earlier task that is `done`, with the same agent and the same `folder`. `model` and `system` stay unless they are given, `schema` doesn't. The earlier task can be continued again.
+- An ended task's answer is kept 30 days, at most 200 per app.
+- Tasks go on when the app is closed. At most 4 run at a time over all apps; the rest are queued.
+- An app may have 200 tasks and 32 MB of prompts and schemas that aren't done yet; one more is `invalid`. `system` is at most 256 KB.
+- A task that was running when the daemon stopped is `failed` with `interrupted`.
+- `error.kind`: `agent_missing`, `agent_login`, `agent_limit`, `agent_failed`, `bad_answer`, `interrupted`.
+- The daemon runs the user's own command line agent, unchanged, and never reads its login.
+
+Events, to the app's connections that hold `run`:
+
+- `task.changed {task}`: every change of state.
+- `task.text {id, at, text}`: the answer as it is written. `at` counts UTF-16 units before `text`. An agent that can't stream sends none. `at: 0` starts anew, and the client drops what it had: the agent goes on after using a tool, or is asked a second time. The final `text` in `task.changed` replaces what was streamed.
+
+## Approvals
+
+| Method | Params | Result |
+|---|---|---|
+| `approval.ask` (`process`) | `ApprovalAsk` | `{approval}` |
+| `approval.wait` (`process`) | `{id, waitMs}` | `{choice}`, null while waiting |
+| `approval.answer` (`process`) | `{id, choice}` | `{}` |
+| `approval.withdraw` (`process`) | `{id}` | `{}` |
+| `approval.list` | `{}` | `{approvals}` |
+
+- An app's prompts are its own, as its processes are.
+- A prompt is answered once: `allow`, `always` or `deny`. A second answer is `not_found`. `always` to a prompt without `canAlways` is `invalid`.
+- `wait` holds for at most 60000 ms. It gives the answer for 5 minutes after it was given; `withdrawn` counts as one.
+- An app that holds `process` answers its own prompts, from any of its connections or devices. For any other app the daemon asks in a system dialog, so an app can't say yes for the user.
+- An app may have 1000 prompts and 32 MB of them waiting for an answer; one more is `invalid`. Its last 1000 answers are kept.
+- A prompt ends when its asker has no connection for 30 s, or its task ends.
+- `always` holds for the same tool in the same task's conversation, until the daemon stops. For a prompt an app put up itself, the app remembers it.
+- A prompt asked in a system dialog is listed too, but `answer` and `withdraw` are `forbidden` for it.
+
+Events, to the app's connections: `approval.requested {approval}`, `approval.resolved {id, choice}` (`withdrawn` when nobody waits any more).
+
+## Extensions: `extension`
+
+A program of its own that the daemon keeps running, so it works while the app is closed. It dies alone: agents and tasks go on.
+
+`daepilot.json` in its folder:
+
+```json
+{ "name": "phone", "version": "1.0.0", "command": ["node", "main.js"], "autostart": true, "grants": ["run"] }
+```
+
+| Method | Params | Result |
+|---|---|---|
+| `extension.install` | `{path}` | `{extension}` |
+| `extension.remove` | `{name}` | `{}` |
+| `extension.list` | `{}` | `{extensions}` |
+| `extension.start`, `extension.stop` | `{name}` | `{extension}` |
+| `extension.call` | `{name, method, params}` | what the extension answers |
+
+- `name` is 1 to 40 of `a-z 0-9 _ -`, starting with a letter or digit, and unique over all apps: another app's is `exists`.
+- `version` is 1 to 64 of `a-z A-Z 0-9 . + - _`.
+- `command` is at most 500 characters. Its first part is looked for in `PATH`, or in the folder when it has a `/`.
+- An extension's grants are part of its app's, never `extension` or `remote`.
+- The folder is at most 256 MB and 50000 files, without links that lead out of it. Installing again replaces it.
+- An extension: `{name, version, app, state: "stopped" \| "starting" \| "running" \| "failed", error, grants}`.
+- `install` copies the folder and asks the person at the computer, naming the command and its grants. One at a time per app: a second one meanwhile is `exists`. It belongs to the app that installed it; only that app and the command line see it.
+- It is started in its folder with `DAEPILOT_URL`, `DAEPILOT_EXTENSION` and `DAEPILOT_TOKEN` (new at every start), and says `hello` with them within 30 s. It has its own tasks and processes, as an app named `ext:<name>`.
+- One that ends by itself is started again after 1, 2, 4… up to 60 s. After 5 ends within 5 minutes it is `failed`.
+- One whose last connection is gone has 30 s to say `hello` again.
+- The daemon asks it `extension.invoke {app, method, params}`; it answers within 60 s. When it has no connection, `extension.call` is `unsupported`.
+- It sends `extension.emit {event, params}`; the owning app gets `extension.event {name, event, params}`. An extension that emits faster than the app reads waits for its answers.
+
+## Devices: `remote`
+
+Off until an app turns it on.
+
+| Method | Params | Result |
+|---|---|---|
+| `remote.enable` | `{port?}` | `{remote}` |
+| `remote.disable` | `{}` | `{remote}` |
+| `remote.status` | `{}` | `{remote}` |
+| `remote.invite` | `{grants}` | `{code, expiresAt, urls}` |
+| `device.list` | `{}` | `{devices: [{id, name, grants, pairedAt, seenAt, connected}]}` |
+| `device.remove` | `{id}` | `{}` |
+
+- `remote`: `{enabled, urls}`.
+- The daemon speaks plain WebSocket, so it listens only where the network already encrypts: the computer's Tailscale addresses (100.64.0.0/10, fd7a:115c:a1e0::/48). No such address: `unsupported`. Over SSH, forward the local port instead; that needs nothing here.
+- Turning it on asks the person at the computer once; asking again meanwhile is `exists`. It stays on, on the same port, when the daemon starts again. Without `port` the daemon picks one. On already with another port: `exists`.
+- It is on or off for all apps. Turning it off closes every device's connection; they stay paired.
+- A code has 10 characters, works once and for 5 minutes. After 5 wrong tries, whoever made them, it is gone. An app has one at a time. Without an address to connect to, `invite` is `unsupported`.
+- A device acts for the app that invited it, with a part of that app's grants. It never gets `extension` or `remote`. Removing it closes its connections.
+- Over the network only `hello` with a device token and `device.pair` are answered before `hello`.

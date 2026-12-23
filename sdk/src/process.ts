@@ -1,0 +1,255 @@
+import { resolve } from "node:path";
+import { DaepilotError, hasKind } from "./error.ts";
+import type { Link } from "./link.ts";
+import { Listeners, quiet } from "./listeners.ts";
+import type { ProcessInfo, TerminalSize } from "./wire.ts";
+
+/** Output that came before anyone listened: at most this much is held. */
+const HELD_BYTES = 8 * 1024 * 1024;
+const WRITE_BYTES = 1024 * 1024;
+
+export interface StartOptions {
+  /** The app's own name for it, unique among its running processes. */
+  name: string;
+  command: string[];
+  folder?: string;
+  /** Changes to the environment: a value sets, null removes. */
+  env?: Record<string, string | null>;
+  /** The whole environment to start from. Without it: the daemon's. */
+  baseEnv?: Record<string, string>;
+  /** In a terminal of this size. Without it: plain pipes. */
+  terminal?: TerminalSize;
+  /** Stays when the app is gone. */
+  keep?: boolean;
+}
+
+export interface Output {
+  /** 0: the terminal, or stdout. 1: stderr. */
+  stream: number;
+  /** Offset of the first byte. A jump: the daemon no longer had what came before. */
+  at: number;
+}
+
+interface Piece extends Output {
+  bytes: Uint8Array;
+}
+
+export class Process {
+  /** As it was when started or opened. */
+  readonly info: ProcessInfo;
+  #link: Link;
+  #live: Set<Process>;
+  #coming: Map<string, number>;
+  /** Per stream: the offset of the next byte the app hasn't got. */
+  #next: number[];
+  #held: Piece[] = [];
+  #heldBytes = 0;
+  #exit: { code: number | null } | undefined;
+  #onOutput = new Listeners<[bytes: Uint8Array, output: Output]>();
+  #onExit = new Listeners<[code: number | null]>();
+
+  /** @internal */
+  constructor(link: Link, live: Set<Process>, coming: Map<string, number>, info: ProcessInfo, from: number[]) {
+    this.#link = link;
+    this.#live = live;
+    this.#coming = coming;
+    this.info = info;
+    // an offset after the end is from an earlier process of this name
+    this.#next = info.kept.map(([oldest, end], stream) => Math.min(from[stream] ?? oldest, end));
+    live.add(this);
+  }
+
+  get name(): string {
+    return this.info.name;
+  }
+
+  get id(): string {
+    return this.info.id;
+  }
+
+  /** What came before the first listener is held for it. */
+  onOutput(listener: (bytes: Uint8Array, output: Output) => void): () => void {
+    const stop = this.#onOutput.add(listener);
+    queueMicrotask(() => this.#deliver());
+    return stop;
+  }
+
+  /** The output as text, also when a character is split over two pieces. */
+  onText(listener: (text: string, stream: number) => void): () => void {
+    const decoders: { decoder: TextDecoder; next: number }[] = [];
+    return this.onOutput((bytes, { stream, at }) => {
+      let state = decoders[stream];
+      if (state?.next !== at) state = decoders[stream] = { decoder: new TextDecoder(), next: at };
+      state.next += bytes.length;
+      const text = state.decoder.decode(bytes, { stream: true });
+      if (text) listener(text, stream);
+    });
+  }
+
+  /** After the last output, also when it ended before this call. null: ended without a code, or lost with the daemon. */
+  onExit(listener: (code: number | null) => void): () => void {
+    const stop = this.#onExit.add(listener);
+    queueMicrotask(() => this.#deliver());
+    return stop;
+  }
+
+  /** Done when the daemon has it. After `disconnected` it may or may not have been written. */
+  write(data: string | Uint8Array): Promise<void> {
+    const bytes = typeof data === "string" ? Buffer.from(data) : Buffer.from(data.buffer, data.byteOffset, data.length);
+    const parts: Promise<void>[] = [];
+    for (let i = 0; i < bytes.length; i += WRITE_BYTES) {
+      parts.push(this.#ask("process.write", { b64: bytes.toString("base64", i, Math.min(i + WRITE_BYTES, bytes.length)) }));
+    }
+    return quiet(Promise.all(parts).then(() => {}));
+  }
+
+  resize(cols: number, rows: number): Promise<void> {
+    return this.#ask("process.resize", { cols, rows });
+  }
+
+  closeInput(): Promise<void> {
+    return this.#ask("process.closeInput");
+  }
+
+  /** Ends it and everything it started. */
+  kill(): Promise<void> {
+    return this.#exit ? Promise.resolve() : this.#ask("process.kill");
+  }
+
+  /** Stops getting its output. Without `keep` it ends when nobody is left. */
+  detach(): Promise<void> {
+    this.#live.delete(this);
+    const others = this.#coming.has(this.name) || [...this.#live].some((other) => other.name === this.name);
+    if (this.#exit || others) return Promise.resolve();
+    return this.#ask("process.detach");
+  }
+
+  /** By name, so never after its end: the name may belong to a later process. */
+  #ask(method: string, params: object = {}): Promise<void> {
+    if (this.#exit) return quiet(Promise.reject(new DaepilotError("not_found", `${this.name} has ended`)));
+    return quiet(this.#link.request(method, { name: this.name, ...params }, () => {}));
+  }
+
+  /** @internal */
+  _next(): readonly number[] {
+    return this.#next;
+  }
+
+  /** @internal */
+  _output(stream: number, at: number, bytes: Uint8Array): void {
+    const next = this.#next[stream] ?? at;
+    if (at + bytes.length <= next) return;
+    if (at < next) {
+      bytes = bytes.subarray(next - at);
+      at = next;
+    }
+    this.#next[stream] = at + bytes.length;
+    this.#held.push({ stream, at, bytes });
+    this.#heldBytes += bytes.length;
+    while (this.#heldBytes > HELD_BYTES) this.#heldBytes -= this.#held.shift()!.bytes.length;
+    this.#deliver();
+  }
+
+  /** @internal */
+  _ended(code: number | null): void {
+    if (this.#exit) return;
+    this.#exit = { code };
+    this.#live.delete(this);
+    this.#deliver();
+  }
+
+  #deliver(): void {
+    if (this.#onOutput.size) {
+      this.#heldBytes = 0;
+      for (const { bytes, stream, at } of this.#held.splice(0)) this.#onOutput.emit(bytes, { stream, at });
+    }
+    if (this.#exit) {
+      const listeners = this.#onExit;
+      this.#onExit = new Listeners();
+      listeners.emit(this.#exit.code);
+    }
+  }
+}
+
+export class Processes {
+  #link: Link;
+  #live = new Set<Process>();
+  /** Names being started or opened, how often: `detach` would end what is about to arrive. */
+  #coming = new Map<string, number>();
+
+  /** @internal */
+  constructor(link: Link) {
+    this.#link = link;
+  }
+
+  start(options: StartOptions): Promise<Process> {
+    const folder = options.folder === undefined ? undefined : resolve(options.folder);
+    return this.#attach("process.start", { ...options, folder }, []);
+  }
+
+  /** Attaches to a process of this app. Its output comes from the oldest kept byte, or from these offsets, one per stream. */
+  open(name: string, options: { from?: number[] } = {}): Promise<Process> {
+    const from = options.from && this.#from(name, options.from);
+    return this.#attach("process.open", { name, from }, options.from ?? []);
+  }
+
+  get(name: string): Promise<ProcessInfo> {
+    return this.#link.request("process.get", { name }, ({ process }) => process);
+  }
+
+  list(): Promise<ProcessInfo[]> {
+    return this.#link.request("process.list", {}, ({ processes }) => processes);
+  }
+
+  /** Drops an ended process and its output. */
+  forget(name: string): Promise<void> {
+    return this.#link.request("process.forget", { name }, () => {});
+  }
+
+  async #attach(method: string, params: { name: string; [key: string]: unknown }, from: number[]): Promise<Process> {
+    const { name } = params;
+    this.#coming.set(name, (this.#coming.get(name) ?? 0) + 1);
+    try {
+      return await this.#link.request(
+        method,
+        params,
+        ({ process }) => new Process(this.#link, this.#live, this.#coming, process, from),
+      );
+    } finally {
+      const left = this.#coming.get(name)! - 1;
+      if (left) this.#coming.set(name, left);
+      else this.#coming.delete(name);
+    }
+  }
+
+  /** The daemon sends one connection's output once: from the earliest offset anyone here still needs. */
+  #from(name: string, from: readonly number[] = []): number[] {
+    const wanted = [from, ...[...this.#live].filter((p) => p.name === name).map((p) => p._next())];
+    const streams = Math.max(...wanted.map((w) => w.length));
+    return Array.from({ length: streams }, (_, i) => Math.min(...wanted.flatMap((w) => w[i] ?? [])));
+  }
+
+  /** @internal */
+  _output({ id, stream, at, b64 }: { id: string; stream: number; at: number; b64: string }): void {
+    const bytes = new Uint8Array(Buffer.from(b64, "base64"));
+    for (const p of [...this.#live]) if (p.id === id) p._output(stream, at, bytes);
+  }
+
+  /** @internal */
+  _exit({ id, code }: { id: string; code: number | null }): void {
+    for (const p of [...this.#live]) if (p.id === id) p._ended(code);
+  }
+
+  /** @internal Connected again: goes on where the output stopped. */
+  _back(): void {
+    for (const name of new Set([...this.#live].map((p) => p.name))) {
+      const mine = [...this.#live].filter((p) => p.name === name);
+      const lost = (id?: string) => mine.forEach((p) => p.id !== id && p._ended(null));
+      this.#link
+        .request("process.open", { name, from: this.#from(name) }, ({ process }) => lost(process.id))
+        .catch((error) => {
+          if (!hasKind(error, "disconnected", "closed")) lost();
+        });
+    }
+  }
+}

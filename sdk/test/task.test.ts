@@ -1,0 +1,182 @@
+import assert from "node:assert/strict";
+import { afterEach, beforeEach, test } from "node:test";
+import { z } from "zod";
+import { connect, type Daepilot } from "../src/index.ts";
+import { FakeDaemon, waitFor } from "./fake-daemon.ts";
+
+const options = { app: "word-quiz", name: "Word Quiz" };
+let daemon: FakeDaemon;
+let daepilot: Daepilot;
+beforeEach(async () => {
+  daemon = await FakeDaemon.create();
+  daepilot = await connect(options);
+});
+afterEach(async () => {
+  await daepilot.close();
+  await daemon.remove();
+});
+
+test("text without a schema", async () => {
+  const task = await daepilot.run("hi", { model: "m", continue: "t0" });
+  const { params } = daemon.seen.find((s) => s.method === "task.run")!;
+  assert.deepEqual(params, { prompt: "hi", model: "m", continue: "t0" });
+  const result: Promise<string> = task.result();
+  daemon.finishTask(task.id, { text: "hello" });
+  assert.equal(await result, "hello");
+  assert.equal(await task.result(), "hello");
+});
+
+test("data with a JSON Schema", async () => {
+  const schema = { type: "object", properties: { n: { type: "number" } } };
+  const task = await daepilot.run<{ n: number }>("count", { schema });
+  assert.deepEqual(daemon.seen.find((s) => s.method === "task.run")!.params.schema, schema);
+  daemon.finishTask(task.id, { text: '{"n":1}', data: { n: 1 } });
+  const { n }: { n: number } = await task.result();
+  assert.equal(n, 1);
+  assert.deepEqual(await daepilot.task(task.id).result(), { n: 1 });
+});
+
+test("a zod schema gives the type, and its own reading of the data", async () => {
+  const schema = z.object({ word: z.string(), at: z.iso.datetime().transform((s) => new Date(s)) });
+  const task = await daepilot.run("when", { schema });
+  const sent = daemon.seen.find((s) => s.method === "task.run")!.params.schema;
+  assert.equal(sent.properties.word.type, "string");
+  daemon.finishTask(task.id, { data: { word: "a", at: "2026-01-02T03:04:05Z" } });
+  const answer: { word: string; at: Date } = await task.result();
+  assert.equal(answer.at.getUTCFullYear(), 2026);
+  assert.equal((await daepilot.task(task.id, { schema }).result()).at.getUTCDate(), 2);
+
+  const wrong = await daepilot.run("when", { schema });
+  daemon.finishTask(wrong.id, { data: { word: 1 } });
+  await assert.rejects(wrong.result(), { kind: "bad_answer" });
+});
+
+test("a task that fails has the daemon's kind", async () => {
+  const task = await daepilot.run("hi");
+  daemon.changeTask(task.id, { state: "failed", error: { kind: "agent_login", message: "log in first" } });
+  await assert.rejects(task.result(), { name: "DaepilotError", kind: "agent_login", message: "log in first" });
+});
+
+test("cancel", async () => {
+  const task = await daepilot.run("hi");
+  const result = assert.rejects(task.result(), { kind: "cancelled" });
+  await task.cancel();
+  await result;
+  assert.equal((await task.info()).state, "cancelled");
+  await assert.rejects(daepilot.task("nothing").cancel(), { kind: "not_found" });
+  void daepilot.task("nothing").cancel();
+});
+
+test("text as it is written, also from before anyone listened", async () => {
+  const task = await daepilot.run("hi");
+  daemon.writeText(task.id, 0, "one ");
+  await daepilot.status();
+  const pieces: string[] = [];
+  task.onText((text) => pieces.push(text));
+  await waitFor(() => pieces.length === 1);
+  daemon.writeText(task.id, 4, "two 😀 ");
+  daemon.finishTask(task.id, { text: "one two 😀 three" });
+  await task.result();
+  assert.deepEqual(pieces, ["one ", "two 😀 ", "three"]);
+  const late: string[] = [];
+  task.onText((text) => late.push(text));
+  await waitFor(() => late.length);
+  assert.deepEqual(late, ["one two 😀 three"]);
+});
+
+test("an agent that can't stream", async () => {
+  const task = await daepilot.run("hi");
+  let text = "";
+  task.onText((piece) => (text += piece));
+  daemon.finishTask(task.id, { text: "all at once" });
+  await task.result();
+  assert.equal(text, "all at once");
+});
+
+test("no text is lost or repeated over a lost connection", async () => {
+  const task = await daepilot.run("hi");
+  let text = "";
+  task.onText((piece) => (text += piece));
+  const result = task.result();
+  daemon.writeText(task.id, 0, "abc");
+  await waitFor(() => text === "abc");
+  daemon.drop();
+  await waitFor(() => daemon.connections === 0);
+  daemon.writeText(task.id, 3, "def");
+  await waitFor(() => daemon.connections === 1);
+  await daepilot.status();
+  daemon.writeText(task.id, 6, "ghi");
+  daemon.finishTask(task.id, { text: "abcdefghi" });
+  assert.equal(await result, "abcdefghi");
+  assert.equal(text, "abcdefghi");
+});
+
+test("what was written while the app was away is there at once", async () => {
+  const { id } = await daepilot.run("hi");
+  daemon.writeText(id, 0, "abc");
+  await daepilot.close();
+  daemon.writeText(id, 3, "def");
+  daepilot = await connect(options);
+  let text = "";
+  daepilot.task(id).onText((piece) => (text += piece));
+  await waitFor(() => text === "abcdef");
+  daemon.drop();
+  await waitFor(() => daemon.connections === 0);
+  daemon.writeText(id, 6, "ghi");
+  await waitFor(() => text === "abcdefghi");
+  daemon.writeText(id, 9, "jkl");
+  await waitFor(() => text === "abcdefghijkl");
+});
+
+test("a final answer that differs from what was written", async () => {
+  const task = await daepilot.run("hi");
+  const pieces: [string, number][] = [];
+  task.onText((text, at) => pieces.push([text, at]));
+  daemon.writeText(task.id, 0, "one two");
+  daemon.finishTask(task.id, { text: "one three" });
+  assert.equal(await task.result(), "one three");
+  assert.deepEqual(pieces, [["one two", 0], ["hree", 5]]);
+});
+
+test("an answer that starts over", async () => {
+  const task = await daepilot.run("hi");
+  const pieces: [string, number][] = [];
+  task.onText((text, at) => pieces.push([text, at]));
+  daemon.writeText(task.id, 0, "wrong");
+  daemon.writeText(task.id, 0, "ri");
+  daemon.writeText(task.id, 2, "ght");
+  daemon.finishTask(task.id, { text: "right" });
+  await task.result();
+  assert.deepEqual(pieces, [["wrong", 0], ["ri", 0], ["ght", 2]]);
+});
+
+test("more tasks at once than the daemon works on requests", async () => {
+  const tasks = await Promise.all(Array.from({ length: 300 }, () => daepilot.run("hi")));
+  const results = tasks.map((task) => task.result());
+  const late = daepilot.task(tasks[1]!.id).result();
+  // the last ones first: their results don't wait for the earlier ones
+  for (const task of tasks.slice(200)) daemon.finishTask(task.id, { text: task.id });
+  assert.deepEqual(await Promise.all(results.slice(200)), tasks.slice(200).map((task) => task.id));
+  for (const task of tasks.slice(0, 200)) daemon.finishTask(task.id, { text: task.id });
+  await Promise.all(results);
+  assert.equal(await late, tasks[1]!.id);
+});
+
+test("a waiting result goes on after the daemon restarted", async () => {
+  const task = await daepilot.run("hi");
+  const result = task.result();
+  await daemon.stop();
+  daemon.finishTask(task.id, { text: "done meanwhile" });
+  assert.equal(await result, "done meanwhile");
+  assert.equal(daemon.starts, 2);
+});
+
+test("the app restarts and finds its task", async () => {
+  const { id } = await daepilot.run("hi");
+  await daepilot.close();
+  daepilot = await connect(options);
+  assert.deepEqual((await daepilot.tasks()).map((t) => t.id), [id]);
+  const result = daepilot.task(id).result();
+  daemon.finishTask(id, { text: "still here" });
+  assert.equal(await result, "still here");
+});

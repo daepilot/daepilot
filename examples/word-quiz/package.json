@@ -1,0 +1,14 @@
+{
+  "name": "word-quiz",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "start": "node main.ts"
+  },
+  "dependencies": {
+    "@daepilot/sdk": "file:../../sdk"
+  }
+}

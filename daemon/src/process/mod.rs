@@ -1,0 +1,300 @@
+//! `process.*`: terminals and piped processes of the apps. See docs/protocol.md.
+
+mod input;
+mod proc;
+mod spawn;
+#[cfg(test)]
+mod tests;
+mod tree;
+
+use crate::module::{Caller, Ctx, Method, Module};
+use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+use daepilot_protocol::{ErrorKind, Failure, Grant, Process, ProcessStart, Terminal};
+use proc::{Proc, Times};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex, Weak};
+use std::thread;
+use std::time::Duration;
+
+/// How long a killed tree may take to be gone.
+const KILL_MAX: Duration = Duration::from_secs(5);
+/// What an app's ended processes may hold together: the oldest go first.
+const ENDED_MAX: usize = 64 * 1024 * 1024;
+
+type Key = (String, String);
+
+#[derive(Default)]
+struct Table {
+    /// by app and name
+    all: BTreeMap<Key, Arc<Proc>>,
+    /// names whose process is being started
+    starting: BTreeSet<Key>,
+    stopping: bool,
+}
+
+pub struct Processes {
+    me: Weak<Processes>,
+    ctx: Ctx,
+    times: Times,
+    table: Mutex<Table>,
+}
+
+#[derive(Deserialize)]
+struct Name {
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct Open {
+    name: String,
+    from: Option<Vec<u64>>,
+}
+
+#[derive(Deserialize)]
+struct Write {
+    name: String,
+    b64: String,
+}
+
+#[derive(Deserialize)]
+struct Resize {
+    name: String,
+    #[serde(flatten)]
+    size: Terminal,
+}
+
+fn read<T: DeserializeOwned>(params: Value) -> Result<T, Failure> {
+    serde_json::from_value(params).map_err(Failure::invalid)
+}
+
+impl Processes {
+    pub fn new(ctx: Ctx) -> Arc<Processes> {
+        Processes::with(ctx, Times::default())
+    }
+
+    fn with(ctx: Ctx, times: Times) -> Arc<Processes> {
+        Arc::new_cyclic(|me| Processes {
+            me: me.clone(),
+            ctx,
+            times,
+            table: Mutex::default(),
+        })
+    }
+
+    /// An app only ever finds its own.
+    fn find(&self, who: &Caller, name: &str) -> Result<Arc<Proc>, Failure> {
+        let key = (who.app.clone(), name.to_string());
+        let found = self.table.lock().unwrap().all.get(&key).cloned();
+        found.ok_or_else(|| Failure::new(ErrorKind::NotFound, format!("no process called {name}")))
+    }
+
+    fn of(&self, app: &str) -> Vec<Arc<Proc>> {
+        self.table
+            .lock()
+            .unwrap()
+            .all
+            .values()
+            .filter(|p| p.app == app)
+            .cloned()
+            .collect()
+    }
+
+    fn start(&self, who: &Caller, req: ProcessStart) -> Result<Process, Failure> {
+        if req.name.is_empty() {
+            return Err(Failure::invalid("name is empty"));
+        }
+        let key = (who.app.clone(), req.name.clone());
+        {
+            let mut t = self.table.lock().unwrap();
+            if t.stopping {
+                return Err(Failure::new(ErrorKind::Draining, "the daemon is stopping"));
+            }
+            if t.all.get(&key).is_some_and(|p| p.running()) || !t.starting.insert(key.clone()) {
+                return Err(Failure::new(
+                    ErrorKind::Exists,
+                    format!("{} is already running", req.name),
+                ));
+            }
+        }
+        let started = Proc::start(&who.app, &req, who.conn);
+        let mut t = self.table.lock().unwrap();
+        // gone when the app was removed or the daemon began to stop meanwhile
+        let wanted = t.starting.remove(&key);
+        let proc = started?;
+        if !wanted {
+            proc.end_tree();
+            return Err(Failure::new(
+                ErrorKind::Draining,
+                "the app or the daemon is stopping",
+            ));
+        }
+        if let Some(before) = t.all.insert(key, proc.clone()) {
+            before.forget();
+        }
+        drop(t);
+        self.trim(&who.app);
+        let (p, out, times, me) = (
+            proc.clone(),
+            self.ctx.out.clone(),
+            self.times,
+            self.me.clone(),
+        );
+        thread::spawn(move || {
+            if p.pump(&*out, times)
+                && let Some(all) = me.upgrade()
+            {
+                all.forget(&p);
+            }
+        });
+        Ok(proc.info())
+    }
+
+    /// Forgets an app's oldest ended processes while they hold too much.
+    fn trim(&self, app: &str) {
+        let all = self.of(app);
+        let mut ended: Vec<_> = all.iter().filter_map(|p| Some((p.ended()?, p))).collect();
+        ended.sort_by_key(|((at, _), _)| std::cmp::Reverse(*at));
+        let mut held = 0;
+        for ((_, holds), p) in ended {
+            held += holds;
+            if held > ENDED_MAX {
+                self.forget(p);
+            }
+        }
+    }
+
+    /// Takes `proc` off the list, unless its name has another process by now.
+    fn forget(&self, proc: &Arc<Proc>) {
+        let key = (proc.app.clone(), proc.name.clone());
+        let mut t = self.table.lock().unwrap();
+        if t.all.get(&key).is_some_and(|p| Arc::ptr_eq(p, proc)) {
+            t.all.remove(&key);
+        }
+        drop(t);
+        proc.forget();
+    }
+}
+
+const GRANT: Option<Grant> = Some(Grant::Process);
+
+impl Module for Processes {
+    fn methods(&self) -> &'static [Method] {
+        &[
+            ("process.start", GRANT),
+            ("process.open", GRANT),
+            ("process.detach", GRANT),
+            ("process.get", GRANT),
+            ("process.list", GRANT),
+            ("process.write", GRANT),
+            ("process.resize", GRANT),
+            ("process.closeInput", GRANT),
+            ("process.kill", GRANT),
+            ("process.forget", GRANT),
+        ]
+    }
+
+    /// `start` isn't, so that a write sent right after it finds the process.
+    fn slow(&self, method: &str) -> bool {
+        method == "process.kill"
+    }
+
+    fn call(&self, who: &Caller, method: &str, params: Value) -> Result<Value, Failure> {
+        let named = |params| read::<Name>(params).and_then(|n| self.find(who, &n.name));
+        match method {
+            "process.start" => return Ok(json!({ "process": self.start(who, read(params)?)? })),
+            "process.open" => {
+                let open: Open = read(params)?;
+                let proc = self.find(who, &open.name)?;
+                proc.attach(who.conn, &open.from.unwrap_or_default())?;
+                return Ok(json!({ "process": proc.info() }));
+            }
+            "process.get" => return Ok(json!({ "process": named(params)?.info() })),
+            "process.list" => {
+                let all: Vec<Process> = self.of(&who.app).iter().map(|p| p.info()).collect();
+                return Ok(json!({ "processes": all }));
+            }
+            "process.detach" => named(params)?.detach(who.conn),
+            "process.write" => {
+                let write: Write = read(params)?;
+                let data = B64.decode(&write.b64).map_err(Failure::invalid)?;
+                self.find(who, &write.name)?.write(data)?;
+            }
+            "process.resize" => {
+                let resize: Resize = read(params)?;
+                self.find(who, &resize.name)?.resize(resize.size)?;
+            }
+            "process.closeInput" => named(params)?.close_input()?,
+            "process.kill" => {
+                let proc = named(params)?;
+                if !proc.kill(KILL_MAX) {
+                    return Err(Failure::internal(format!(
+                        "{} was killed but hasn't ended yet",
+                        proc.name
+                    )));
+                }
+            }
+            "process.forget" => {
+                let proc = named(params)?;
+                if proc.running() {
+                    return Err(Failure::invalid(format!("{} is still running", proc.name)));
+                }
+                self.forget(&proc);
+            }
+            _ => return Err(Failure::new(ErrorKind::UnknownMethod, method)),
+        }
+        Ok(json!({}))
+    }
+
+    fn answered(&self, who: &Caller, method: &str, result: &Value) {
+        if !matches!(method, "process.start" | "process.open") {
+            return;
+        }
+        let process = &result["process"];
+        if let Ok(proc) = self.find(who, process["name"].as_str().unwrap_or_default())
+            && process["id"] == *proc.id
+        {
+            proc.go_live(who.conn);
+        }
+    }
+
+    fn gone(&self, who: &Caller) {
+        for p in self.of(&who.app) {
+            p.lost(who.conn);
+        }
+    }
+
+    fn removed(&self, app: &str) {
+        self.table
+            .lock()
+            .unwrap()
+            .starting
+            .retain(|(a, _)| a != app);
+        for p in self.of(app) {
+            p.end_tree();
+            self.forget(&p);
+        }
+    }
+
+    fn busy(&self) -> usize {
+        let t = self.table.lock().unwrap();
+        t.all.values().filter(|p| p.running()).count() + t.starting.len()
+    }
+
+    fn stop(&self) {
+        let all = {
+            let mut t = self.table.lock().unwrap();
+            t.stopping = true;
+            t.starting.clear();
+            std::mem::take(&mut t.all)
+        };
+        thread::scope(|s| {
+            for p in all.values() {
+                s.spawn(|| p.kill(KILL_MAX));
+            }
+        });
+        all.values().for_each(|p| p.forget());
+    }
+}
