@@ -446,7 +446,8 @@ fn addresses_behind_a_proxy() {
     assert_eq!(got, [Some(4429), Some(4404), Some(4429), Some(4404)]);
     drop(stays);
     let stays = held(&relay, "2001:db8::1");
-    let got = codes(&relay, &["2001:db8::2", "2001:db8:0:1::1"]);
+    // a home's network is a /56
+    let got = codes(&relay, &["2001:db8:0:ff::2", "2001:db8:0:100::1"]);
     assert_eq!(got, [Some(4429), Some(4404)]);
     drop(stays);
     // not behind one, nobody is believed
@@ -534,4 +535,90 @@ fn a_device_reaches_only_its_own_daemon() {
         ),
         (1, 0)
     );
+}
+
+/// Who has a computer's id can't take all the places for its devices from one address.
+#[test]
+fn one_address_gets_some_of_a_computers_places() {
+    let connect = |relay: &Running, me: &Daemon, from: &str| {
+        let tcp = TcpStream::connect(&relay.at).unwrap();
+        let line =
+            std::sync::Arc::new(daepilot::server::line::Line::new(tcp, common::MAX).unwrap());
+        let more = match from {
+            "" => String::new(),
+            from => format!("X-Forwarded-For: {from}\r\n"),
+        };
+        let path = format!("/v1/to/{}", me.host);
+        let rest = ws::upgrade(&*line, &*line, "x", &path, &more).unwrap();
+        line.unread(rest);
+        let reads = daepilot::server::line::Reads(line.clone());
+        let mut from = ws::Reader::new(std::io::BufReader::new(reads), 1000, false);
+        from.binary = true;
+        Raw { line, from }
+    };
+    let relay = Running::new(&["--proxy", "--share", "2", "--devices", "4"]);
+    let (url, me, other) = (relay.url(), Daemon::new(), Daemon::new());
+    let mut line = me.line(&url, me.hello()).ok().unwrap();
+    let mut line2 = other.line(&url, other.hello()).ok().unwrap();
+    let mut pairs = vec![];
+    for _ in 0..2 {
+        let device = connect(&relay, &me, "1.1.1.1");
+        pairs.push((device, fetch(&url, &mut line)));
+    }
+    assert_eq!(connect(&relay, &me, "1.1.1.1").closed(), Some(4429));
+    // somewhere else, or to another computer
+    let device = connect(&relay, &me, "2.2.2.2");
+    let there = fetch(&url, &mut line);
+    let _elsewhere = connect(&relay, &other, "1.1.1.1");
+    let _there = fetch(&url, &mut line2);
+    // the place is given back
+    let (gone, mut end) = pairs.pop().unwrap();
+    gone.line.shut();
+    end.closed();
+    drop((gone, end));
+    wait_for("a place", || {
+        let _one = connect(&relay, &me, "1.1.1.1");
+        line_or_none(&url, &mut line).is_some()
+    });
+    drop((pairs, device, there));
+
+    // a proxy that doesn't say who calls: all have the same address, which says nothing
+    let me = Daemon::new();
+    let mut line = me.line(&url, me.hello()).ok().unwrap();
+    let mut all = vec![];
+    for _ in 0..4 {
+        let device = connect(&relay, &me, "");
+        all.push((device, fetch(&url, &mut line)));
+    }
+    assert_eq!(connect(&relay, &me, "").closed(), Some(4429));
+}
+
+/// The computer is in another network: its devices are told, instead of waiting for a dead connection.
+#[test]
+fn the_daemon_calls_from_another_address() {
+    let relay = Running::new(&[]);
+    let s = Site::new(Limits::default());
+    let p = through(&relay, &s);
+    let mut c = p.connect().unwrap();
+    let renewed = |n: usize| s.home.log().matches("the relay is connected").count() == n;
+    assert!(renewed(1));
+    // asleep for a while: a new line, and who is still connected stays
+    s.slept.fetch_add(60, Ordering::SeqCst);
+    wait_for("a new line", || renewed(2));
+    assert_eq!(c.call("test.echo", json!(1)), Ok(json!(1)));
+
+    let begun = Instant::now();
+    *s.outgoing.lock().unwrap() = vec!["10.9.9.9".parse().unwrap()];
+    assert!(c.ended());
+    assert!(
+        begun.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        begun.elapsed()
+    );
+    wait_for("the way in", || p.connect().is_some());
+    // told once: the next line leaves the devices alone
+    let mut c = p.connect().unwrap();
+    s.slept.fetch_add(60, Ordering::SeqCst);
+    wait_for("a new line", || renewed(4));
+    assert_eq!(c.call("test.echo", json!(1)), Ok(json!(1)));
 }

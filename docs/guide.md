@@ -329,11 +329,11 @@ const { link, expiresAt } = await daepilot.remote.invite(["run"]);
 showQrCode(link, expiresAt);
 ```
 
-`enable` opens the daemon to paired devices, for all apps, and the user is asked. There are three ways in:
+`enable` opens the daemon to paired devices, for all apps, and the user is asked. After a no, they aren't asked again for five minutes. There are three ways in:
 
 - Tailscale, if the user has it on both: nothing to set up. `enable()` alone is enough.
 - `lan: true`: in the same network.
-- `relay`: from anywhere, through a server. There is no public one: you run `daepilot-relay` yourself, behind TLS. It can't read what passes through.
+- `relay`: from anywhere, through a server. There is no public one: you [run `daepilot-relay` yourself](relay.md). It can't read what passes through.
 
 And this is in the app on the phone:
 
@@ -356,6 +356,7 @@ task.onText((text) => show(text));
 - `onPairing` is important: when the computer's addresses change, only the new pairing finds it.
 - `device` has what the app at the computer has, except `extensions` and `remote`. Without the `process` grant it sees approvals but can't answer them.
 - State `ended` with `unauthorized`: the user removed the device. Pair again.
+- Removing a device ends its access. It doesn't undo what it did: with the `process` grant it could start any program. After a lost phone, `daepilot remote reset` on the computer removes all devices and makes a new key.
 - Call `device.resume()` when the app comes back to the foreground.
 - React Native: import `react-native-get-random-values` before the SDK. We ran the SDK in React Native's JavaScript engine, not yet in an app on a phone.
 - A page from `https://` can only use a relay: browsers don't let it open `ws://` addresses.

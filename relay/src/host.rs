@@ -22,10 +22,13 @@ struct Hello {
     v: u32,
     key: String,
     token: Option<String>,
+    /// it calls from another address than before
+    #[serde(default)]
+    moved: bool,
 }
 
-/// Which daemon it is. Err: the code to close with.
-async fn greet(relay: &Relay, ws: &mut Ws) -> Result<HostId, u16> {
+/// Which daemon it is, and whether it moved. Err: the code to close with.
+async fn greet(relay: &Relay, ws: &mut Ws) -> Result<(HostId, bool), u16> {
     let text = ws.from.message(TEXT).await.ok_or(1002u16)?;
     let hello: Hello = serde_json::from_slice(&text).map_err(|_| 1002u16)?;
     if hello.v != 1 {
@@ -43,7 +46,7 @@ async fn greet(relay: &Relay, ws: &mut Ws) -> Result<HostId, u16> {
         return Err(4429);
     }
     prove(ws, &key).await.ok_or(1008u16)?;
-    Ok(host)
+    Ok((host, hello.moved))
 }
 
 /// Has it answer a handshake only who has the private half of `key` can.
@@ -79,8 +82,8 @@ fn take(relay: &Relay, host: HostId, line: Host) -> bool {
 
 pub async fn serve(relay: Arc<Relay>, mut ws: Ws, waiting: Count) {
     let greeted = Box::pin(timeout(SOON, greet(&relay, &mut ws))).await;
-    let host = match greeted.unwrap_or(Err(1008)) {
-        Ok(host) => host,
+    let (host, moved) = match greeted.unwrap_or(Err(1008)) {
+        Ok(it) => it,
         Err(code) => {
             relay.refused.fetch_add(1, Ordering::SeqCst);
             return ws.close(code).await;
@@ -91,6 +94,10 @@ pub async fn serve(relay: Arc<Relay>, mut ws: Ws, waiting: Count) {
     if !take(&relay, host, Host { opens: tx, serial }) {
         relay.refused.fetch_add(1, Ordering::SeqCst);
         return ws.close(4429).await;
+    }
+    if moved && let Some(d) = relay.lock().devices.get(&host) {
+        // they would find out by themselves after 90 s
+        d.moved.send_replace(());
     }
     let code = talk(&relay, &mut ws, opens, waiting).await;
     {

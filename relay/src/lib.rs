@@ -7,8 +7,9 @@
 //!
 //! Protects itself against: too many connections (in all, from one address, for one daemon, of those that aren't what
 //! they'll be yet), large messages, much traffic, connections nobody uses, and who says to be a daemon without having
-//! its key. A daemon's `host` isn't a secret: whoever has it can take up places for that daemon's devices. Doesn't
-//! protect against many addresses at once: that is for what is in front of it.
+//! its key. A daemon's `host` isn't a secret: whoever has it can see whether that daemon is connected here, and from
+//! one address can take some of the places for its devices. Doesn't protect against many addresses at once: that is for
+//! what is in front of it.
 //!
 //! One task for each connection, not a thread: nearly all of them do nothing nearly all of the time.
 
@@ -48,7 +49,9 @@ pub struct Options {
     pub hosts: usize,
     /// devices connected to one daemon
     pub devices: usize,
-    /// connections from one address (IPv6: one /64)
+    /// of those, from one address
+    pub share: usize,
+    /// connections from one address (IPv6: one /56, what a home gets)
     pub address: usize,
     /// connections that aren't a daemon's line or a joined device yet
     pub waiting: usize,
@@ -66,6 +69,7 @@ impl Default for Options {
             token: None,
             hosts: 5000,
             devices: 64,
+            share: 16,
             address: 256,
             waiting: 1000,
             rate: 4 * 1024 * 1024,
@@ -98,10 +102,19 @@ type Fetched = (Ws, Place);
 struct State {
     hosts: HashMap<HostId, Host>,
     /// devices of each daemon, connected or waiting. Apart from `hosts`: they stay when the line is made anew.
-    devices: HashMap<HostId, usize>,
+    devices: HashMap<HostId, Devices>,
+    /// how many of them come from one address
+    shares: HashMap<(HostId, IpAddr), usize>,
     /// devices waiting for their daemon
     opens: HashMap<OpenId, oneshot::Sender<Fetched>>,
     addresses: HashMap<IpAddr, usize>,
+}
+
+#[derive(Default)]
+struct Devices {
+    n: usize,
+    /// says that the daemon has another address: what it had open before is dead
+    moved: watch::Sender<()>,
 }
 
 struct Relay {
@@ -146,9 +159,9 @@ struct Place {
 
 impl Place {
     fn of(relay: &Arc<Relay>, ip: IpAddr) -> Option<Place> {
-        // whoever has one IPv6 address has the 2^64 around it
+        // whoever has one IPv6 address has at least the 2^64 around it, and mostly 2^72
         let ip = match ip.to_canonical() {
-            IpAddr::V6(ip) => IpAddr::V6((ip.to_bits() >> 64 << 64).into()),
+            IpAddr::V6(ip) => IpAddr::V6((ip.to_bits() >> 72 << 72).into()),
             v4 => v4,
         };
         let mut st = relay.lock();
@@ -322,7 +335,11 @@ async fn connection(relay: Arc<Relay>, tcp: TcpStream, from: SocketAddr) {
             }
             return;
         }
-        http::Path::To(host) => pair::serve(relay, ws, host, waiting).await,
+        http::Path::To(host) => {
+            // a proxy that doesn't say who calls: they are all the same to us
+            let known = !relay.options.proxy || forwarded.is_some();
+            pair::serve(relay, ws, host, known.then_some(place.ip), waiting).await
+        }
     }
     drop(place);
 }

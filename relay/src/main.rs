@@ -16,6 +16,7 @@ Usage: daepilot-relay [options]
   --token <text>            only daemons that know this may use it
   --hosts <n>               daemons at a time (5000)
   --devices <n>             devices at a time, for one daemon (64)
+  --share <n>               of those, from one address (16)
   --address <n>             connections at a time, from one address (256)
   --waiting <n>             connections that are still being made (1000)
   --rate <bytes>            per second, for one device (4194304)
@@ -32,9 +33,9 @@ struct Command {
     options: Options,
 }
 
-const NAMES: [&str; 11] = [
-    "listen", "cert", "key", "proxy", "token", "hosts", "devices", "address", "waiting", "rate",
-    "idle",
+const NAMES: [&str; 12] = [
+    "listen", "cert", "key", "proxy", "token", "hosts", "devices", "share", "address", "waiting",
+    "rate", "idle",
 ];
 
 /// The command line's word comes before the environment's.
@@ -90,6 +91,7 @@ fn set(c: &mut Command, name: &str, value: &str) -> Result<(), String> {
         "token" => o.token = Some(value.into()),
         "hosts" => o.hosts = n()?,
         "devices" => o.devices = n()?,
+        "share" => o.share = n()?,
         "address" => o.address = n()?,
         "waiting" => o.waiting = n()?,
         "rate" => o.rate = n()? as u64,
@@ -236,6 +238,7 @@ mod tests {
         for n in [
             o.hosts as u64,
             o.devices as u64,
+            o.share as u64,
             o.address as u64,
             o.waiting as u64,
             o.rate,

@@ -3,21 +3,67 @@
 use crate::ws::{CLOSE, Frame, From, PING, PONG, TEXT, To, Ws};
 use crate::{Count, HostId, OpenId, Relay, SOON, leave};
 use std::io::ErrorKind;
+use std::net::IpAddr;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::{Mutex as Turns, oneshot};
+use tokio::sync::{Mutex as Turns, oneshot, watch};
 use tokio::time::{Instant, sleep_until, timeout};
 
 /// A place among a daemon's devices.
 struct Seat {
     relay: Arc<Relay>,
     host: HostId,
+    /// None: not known
+    ip: Option<IpAddr>,
+    moved: watch::Receiver<()>,
+}
+
+impl Seat {
+    /// Err: the code to close with.
+    fn of(relay: &Arc<Relay>, host: HostId, ip: Option<IpAddr>) -> Result<Seat, u16> {
+        let mut st = relay.lock();
+        if !st.hosts.contains_key(&host) {
+            return Err(4404);
+        }
+        let of_it = ip.and_then(|ip| st.shares.get(&(host, ip)));
+        if of_it.is_some_and(|n| *n >= relay.options.share)
+            || st
+                .devices
+                .get(&host)
+                .is_some_and(|d| d.n >= relay.options.devices)
+        {
+            return Err(4429);
+        }
+        if let Some(ip) = ip {
+            *st.shares.entry((host, ip)).or_default() += 1;
+        }
+        let d = st.devices.entry(host).or_default();
+        d.n += 1;
+        let moved = d.moved.subscribe();
+        drop(st);
+        let relay = relay.clone();
+        Ok(Seat {
+            relay,
+            host,
+            ip,
+            moved,
+        })
+    }
 }
 
 impl Drop for Seat {
     fn drop(&mut self) {
-        leave(&mut self.relay.lock().devices, &self.host);
+        let mut st = self.relay.lock();
+        if let Some(ip) = self.ip {
+            leave(&mut st.shares, &(self.host, ip));
+        }
+        if let Some(d) = st.devices.get_mut(&self.host) {
+            d.n -= 1;
+            if d.n == 0 {
+                st.devices.remove(&self.host);
+            }
+        }
     }
 }
 
@@ -34,45 +80,46 @@ impl Drop for Open {
 }
 
 /// The daemon's end. Err: the code to close with.
-async fn fetch(relay: &Arc<Relay>, host: HostId) -> Result<(crate::Fetched, Seat), u16> {
+async fn fetch(relay: &Arc<Relay>, host: HostId) -> Result<crate::Fetched, u16> {
     let (tx, fetched) = oneshot::channel();
     let mut id = OpenId::default();
     getrandom::fill(&mut id).map_err(|_| 1011u16)?;
-    let (_open, seat) = {
+    let (line, _open) = {
         let mut st = relay.lock();
         let line = st.hosts.get(&host).ok_or(4404u16)?.opens.clone();
-        let n = st.devices.entry(host).or_default();
-        if *n >= relay.options.devices {
-            return Err(4429);
-        }
-        *n += 1;
         st.opens.insert(id, tx);
-        drop(st);
         let relay = relay.clone();
-        let (open, seat) = (
-            Open {
-                relay: relay.clone(),
-                id,
-            },
-            Seat { relay, host },
-        );
-        // it has more to hear of than it takes
-        line.try_send(id).map_err(|_| 4408u16)?;
-        (open, seat)
+        (line, Open { relay, id })
     };
+    // it has more to hear of than it takes
+    line.try_send(id).map_err(|_| 4408u16)?;
     match timeout(SOON, fetched).await {
-        Ok(Ok(daemon)) => Ok((daemon, seat)),
+        Ok(Ok(daemon)) => Ok(daemon),
         _ => Err(4408),
     }
 }
 
-pub async fn serve(relay: Arc<Relay>, mut ws: Ws, host: HostId, waiting: Count) {
-    let fetched = tokio::select! {
-        f = Box::pin(fetch(&relay, host)) => f,
-        () = relay.stopping() => Err(1001),
+/// `ip`: the caller's, if it is known.
+pub async fn serve(
+    relay: Arc<Relay>,
+    mut ws: Ws,
+    host: HostId,
+    ip: Option<IpAddr>,
+    waiting: Count,
+) {
+    let seat = Seat::of(&relay, host, ip);
+    let fetched = async {
+        let mut seat = seat?;
+        let daemon = tokio::select! {
+            f = Box::pin(fetch(&relay, host)) => f,
+            _ = seat.moved.changed() => Err(1001),
+            () = relay.stopping() => Err(1001),
+        };
+        daemon.map(|d| (d, seat))
     };
+    let fetched = fetched.await;
     drop(waiting);
-    let ((mut daemon, _place), _seat) = match fetched {
+    let ((mut daemon, _place), mut seat) = match fetched {
         Ok(f) => f,
         Err(code) => {
             relay.refused.fetch_add(1, Ordering::SeqCst);
@@ -88,6 +135,7 @@ pub async fn serve(relay: Arc<Relay>, mut ws: Ws, host: HostId, waiting: Count) 
             code = pump(&mut ws.from, &to_daemon, &to_device, &flow) => code,
             code = pump(&mut daemon.from, &to_device, &to_daemon, &flow) => code,
             () = flow.idle(relay.options.idle) => 1008,
+            _ = seat.moved.changed() => 1001,
             () = relay.stopping() => 1001,
         }
     };

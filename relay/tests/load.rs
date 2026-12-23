@@ -57,6 +57,8 @@ fn memory(pid: u32) -> u64 {
 fn ten_thousand_connections() {
     let many = (3 * PAIRS).to_string();
     let relay = Running::new(&[
+        "--share",
+        "64",
         "--address",
         &many,
         "--waiting",
