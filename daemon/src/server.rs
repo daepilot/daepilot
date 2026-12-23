@@ -333,6 +333,12 @@ impl Daemon {
         &self.server.info
     }
 
+    /// Makes `wait` return.
+    pub fn stopper(&self) -> impl Fn() + Send + 'static {
+        let s = self.server.clone();
+        move || s.stop_now()
+    }
+
     /// Serves until someone asks the daemon to stop.
     pub fn wait(self) {
         let s = &self.server;

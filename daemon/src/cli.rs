@@ -3,7 +3,7 @@
 mod link;
 mod start;
 
-use crate::consent::{Dialogs, FromFile};
+use crate::consent::{Dialogs, FromFile, cannot};
 use crate::module::Consent;
 use crate::safe;
 use crate::server::{self, Limits, Options, Refused, VERSION, files};
@@ -180,6 +180,7 @@ fn apps(list: &Value) -> String {
 }
 
 fn serve(home: &Path, named: bool, file: Option<PathBuf>) -> Result<String, String> {
+    let asks = file.is_none();
     let consent: Arc<dyn Consent> = match file {
         None => Arc::new(Dialogs::default()),
         Some(file) => {
@@ -213,6 +214,13 @@ fn serve(home: &Path, named: bool, file: Option<PathBuf>) -> Result<String, Stri
     };
     match server::serve(home, options) {
         Ok(daemon) => {
+            if asks && let Some(why) = cannot() {
+                let line = format!("nobody can be asked, so every app is refused: {why}");
+                eprintln!("{line}");
+                files::log(home, &line);
+            }
+            #[cfg(unix)]
+            crate::unix::on_end(daemon.stopper()).map_err(|e| e.to_string())?;
             daemon.wait();
             Ok("stopped".into())
         }

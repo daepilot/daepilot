@@ -61,8 +61,10 @@ pub fn log(home: &Path, line: &str) {
 
 fn open_lock(home: &Path) -> std::io::Result<File> {
     let file = home.join("daemon.lock");
-    let _ = safe::create(&file);
-    OpenOptions::new().write(true).open(file)
+    match safe::create(&file) {
+        Err(e) if !file.exists() => Err(e),
+        _ => OpenOptions::new().write(true).open(file),
+    }
 }
 
 /// `daemon.lock`, held while the daemon serves; the OS lets go when the process ends. Tried for a moment: a client

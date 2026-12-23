@@ -270,7 +270,18 @@ fn programs(text: &str, mac: bool, korean: bool) -> Vec<(&'static str, Vec<Strin
         );
         return vec![(
             "/usr/bin/osascript",
-            own(&["-e", "on run argv", "-e", &show, "-e", "end run", text]),
+            // `activate` brings it in front of the other windows; where that isn't possible, it is asked all the same
+            own(&[
+                "-e",
+                "on run argv",
+                "-e",
+                "try\nactivate\nend try",
+                "-e",
+                &show,
+                "-e",
+                "end run",
+                text,
+            ]),
         )];
     }
     // zenity reads backslash escapes in its text
@@ -314,8 +325,31 @@ fn programs(text: &str, mac: bool, korean: bool) -> Vec<(&'static str, Vec<Strin
 
 #[cfg(unix)]
 fn show(text: &str, still: &dyn Fn() -> bool) -> bool {
+    first_of(programs(text, cfg!(target_os = "macos"), korean()), still)
+}
+
+/// Why nobody can be asked here, so that every question is a no.
+pub fn cannot() -> Option<&'static str> {
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let set = |v: &&str| std::env::var_os(v).is_some_and(|v| !v.is_empty());
+        if !["WAYLAND_DISPLAY", "DISPLAY"].iter().any(set) {
+            return Some("it was started without a screen (no DISPLAY or WAYLAND_DISPLAY)");
+        }
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let there = |p: &(&str, _)| std::env::split_paths(&path).any(|d| d.join(p.0).is_file());
+        if !programs("", false, false).iter().any(there) {
+            return Some("neither zenity nor kdialog is installed");
+        }
+    }
+    None
+}
+
+/// The first of `programs` that is installed answers. No screen, killed, crashed: all of them a no.
+#[cfg(unix)]
+fn first_of(programs: Vec<(&str, Vec<String>)>, still: &dyn Fn() -> bool) -> bool {
     use std::process::{Command, Stdio};
-    for (program, args) in programs(text, cfg!(target_os = "macos"), korean()) {
+    for (program, args) in programs {
         let mut c = Command::new(program);
         c.args(args)
             .stdin(Stdio::null())
@@ -411,6 +445,23 @@ mod tests {
                 .unwrap()
                 .ends_with("&lt;b&gt;a&lt;/b&gt; &#92;n</qt>")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_a_yes_is_a_yes() {
+        let sh = |script: &str| ("/bin/sh", vec!["-c".to_string(), script.to_string()]);
+        let none = || ("/no/such/program", vec![]);
+        let ask = |programs| first_of(programs, &|| true);
+        assert!(ask(vec![none(), sh("exit 0"), sh("exit 1")]));
+        assert!(!ask(vec![]) && !ask(vec![none()]));
+        // a no, no screen, a crash: the next one isn't asked
+        for no in ["exit 1", "exit 255", "kill -9 $$"] {
+            assert!(!ask(vec![sh(no), sh("exit 0")]), "{no}");
+        }
+        let left = AtomicUsize::new(2);
+        let still = || left.fetch_sub(1, Ordering::SeqCst) > 1;
+        assert!(!first_of(vec![("/bin/sleep", vec!["60".into()])], &still));
     }
 
     static UP: AtomicUsize = AtomicUsize::new(0);
