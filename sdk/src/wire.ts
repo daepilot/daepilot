@@ -98,14 +98,14 @@ export interface ExtensionInfo {
   grants: Grant[];
 }
 
-/** The ways in for devices. The computer's Tailscale addresses always are one. */
+/** The ways in for devices. The computer's Tailscale addresses always are one. What is left out stays as it is. */
 export interface RemoteOptions {
   /** Without it the daemon picks one, and keeps it. */
   port?: number;
   /** Also from the network the computer is in, at its private addresses. */
   lan?: boolean;
-  /** Also through this `daepilot-relay`: its address, `wss://…`. */
-  relay?: string;
+  /** Also through this `daepilot-relay`: its address, `wss://…`. null: through none any more. */
+  relay?: string | null;
   /** For a relay that takes only daemons that know it. */
   relayToken?: string;
 }

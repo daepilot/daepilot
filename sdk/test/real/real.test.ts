@@ -1,0 +1,240 @@
+import assert from "node:assert/strict";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, test } from "node:test";
+import { z } from "zod";
+import { connectDevice, pair, type Device, type Pairing } from "../../src/device.ts";
+import { connect, type Daepilot, type Grant, type Process } from "../../src/index.ts";
+import { Site, unready, until, type Relay } from "./site.ts";
+
+const MB = 1024 * 1024;
+
+describe("against the real daemon and relay", { skip: unready }, () => {
+  let site: Site;
+  beforeEach(async () => {
+    site = new Site();
+    await site.start();
+  });
+  afterEach(() => site.remove());
+
+  async function app(grants: Grant[] = ["run", "folder", "process", "remote"]): Promise<Daepilot> {
+    const daepilot = await connect({ app: "real-test", name: "Real Test", grants });
+    site.after.push(() => daepilot.close());
+    return daepilot;
+  }
+
+  function connected(pairing: Pairing): Device & { states: string[]; stored: Pairing[] } {
+    const device = connectDevice(pairing);
+    site.after.push(() => device.close());
+    const [states, stored]: [string[], Pairing[]] = [[], []];
+    device.onState((state, why) => states.push(why ? `${state}: ${why.kind}` : state));
+    device.onPairing((changed) => stored.push(changed));
+    return Object.assign(device, { states, stored });
+  }
+
+  async function phone(grants: Grant[] = ["run", "folder", "process"]) {
+    const [daepilot, relay] = [await app(), await site.relay()];
+    const remote = await daepilot.remote.enable({ relay: relay.url, relayToken: relay.token });
+    assert.deepEqual(remote.relay, { url: relay.url, connected: true });
+    const pairing = await pair((await daepilot.remote.invite(grants)).link, { name: "Phone" });
+    return { daepilot, relay, pairing, device: connected(pairing) };
+  }
+
+  test("an app: asked once, text as it is written, data, and a conversation that goes on", async () => {
+    const daepilot = await app(["run"]);
+    assert.equal(site.asked.length, 1);
+    assert.match(site.asked[0]!, /^ALLOWED .*Real Test/);
+    const again = await app(["run"]);
+    assert.equal(site.asked.length, 1);
+    assert.deepEqual((await again.agents()).filter((a) => a.installed).map((a) => [a.id, a.version, a.loggedIn]), [["claude", "9.8.7", true]]);
+
+    const go = join(site.root, "go");
+    const task = await daepilot.run(`wait ${go} 날씨가 좋네요 👋 today`);
+    let text = "";
+    task.onText((more, at) => (text = text.slice(0, at) + more));
+    await until(() => text === "날씨가 ");
+    writeFileSync(go, "");
+    assert.equal(await task.result(), "날씨가 좋네요 👋 today");
+    assert.equal(text, "날씨가 좋네요 👋 today");
+
+    const schema = z.object({ words: z.array(z.string()) });
+    const data = await daepilot.run('say {"words":["a","b"]}', { schema });
+    assert.deepEqual(await data.result(), { words: ["a", "b"] });
+    const wrong = await daepilot.run('say {"words":1}', { schema });
+    await assert.rejects(wrong.result(), { kind: "bad_answer" });
+
+    const more = await daepilot.run("say more", { continue: task.id });
+    assert.equal(await more.result(), "more");
+    assert.deepEqual((await again.tasks()).map((t) => t.id), [more.id, wrong.id, data.id, task.id]);
+    await assert.rejects(daepilot.process.list(), { kind: "forbidden" });
+  });
+
+  test("the person says no", async () => {
+    site.consent("deny");
+    await assert.rejects(app(["run"]), { kind: "consent_denied" });
+  });
+
+  test("a task in a folder is approved, and refused, from a paired device", async () => {
+    const { daepilot, device } = await phone();
+    const input = { file_path: "notes.txt", content: "x" };
+    for (const [answer, said] of [["allow", "allowed"], ["deny", "denied"]] as const) {
+      const requested = new Promise<string>((done) => {
+        const stop = device.approvals.onRequested((approval) => {
+          stop();
+          assert.equal(approval.tool, "Write");
+          assert.deepEqual(approval.input, input);
+          done(approval.id);
+        });
+      });
+      const resolved: string[] = [];
+      const stop = daepilot.approvals.onResolved((_, choice) => resolved.push(choice));
+      const task = await daepilot.run(`use Write ${JSON.stringify(input)}`, { folder: site.folder });
+      const id = await requested;
+      assert.deepEqual((await device.approvals.list()).map((a) => [a.id, a.task]), [[id, task.id]]);
+      await device.approvals.answer(id, answer);
+      assert.equal(await task.result(), said);
+      assert.deepEqual(resolved, [answer]);
+      await assert.rejects(device.approvals.answer(id, "allow"), { kind: "not_found" });
+      stop();
+    }
+    // The other way round: a task of the device's, answered at the computer.
+    daepilot.approvals.onRequested(({ id }) => void daepilot.approvals.answer(id, "allow"));
+    const task = await device.run(`use Write ${JSON.stringify(input)}`, { folder: site.folder });
+    assert.equal(await task.result(), "allowed");
+  });
+
+  /** Writes its lines while nobody may be listening, and echoes what it is told. */
+  const program = `
+    let n = 0;
+    const more = () => { for (let i = 0; i < 500; i++) console.log("line " + n++); if (n < 50000) setTimeout(more, 1); else console.log("end"); };
+    more();
+    process.stdin.on("data", (data) => process.stderr.write(data));`;
+  const collect = (p: Process) => {
+    const got = ["", ""];
+    p.onText((text, stream) => (got[stream] += text));
+    return got;
+  };
+  const expected = `${Array.from({ length: 50_000 }, (_, i) => `line ${i}\n`).join("")}end\n`;
+
+  test("a process of a device's goes on over a lost connection, with no byte lost or repeated", async () => {
+    const { device, relay } = await phone(["process"]);
+    const p = await device.process.start({ name: "lines", command: [process.execPath, "-e", program], folder: site.folder });
+    const got = collect(p);
+    await until(() => got[0]!.length > 10_000);
+    await relay.stop();
+    await until(() => device.state === "connecting");
+    await relay.start();
+    await p.write("still there?");
+    await until(() => got[0]!.endsWith("end\n") && got[1]);
+    assert.ok(got[0] === expected);
+    assert.equal(got[1], "still there?");
+    const ended = new Promise((done) => p.onExit(done));
+    await p.kill();
+    await ended;
+    assert.equal(device.state, "connected");
+  });
+
+  test("a kept process outlives the app, which finds it again", async () => {
+    const first = await app();
+    await first.process.start({ name: "lines", command: [process.execPath, "-e", program], keep: true });
+    await first.close();
+    const p = await (await app()).process.open("lines");
+    const got = collect(p);
+    await until(() => got[0]!.endsWith("end\n"));
+    assert.ok(got[0] === expected);
+    await p.kill();
+  });
+
+  test("large messages through the relay, both ways", async () => {
+    const { device, daepilot } = await phone(["process"]);
+    const input = "한x".repeat(2 * MB);
+    const { id } = await device.approvals.ask({ tool: "Large", input });
+    const [listed] = await device.approvals.list();
+    assert.ok(listed!.input === input);
+    await daepilot.approvals.answer(id, "deny");
+    assert.deepEqual(device.states, ["connected"]);
+  });
+
+  test("what is wrong with an invite", async () => {
+    const { daepilot } = await phone();
+    const invite = await daepilot.remote.invite(["run"]);
+    const name = { name: "Other" };
+    const [url] = invite.urls;
+    await assert.rejects(pair({ ...invite, code: "WRONGCODE2" }, name), { kind: "unauthorized" });
+    await assert.rejects(pair({ ...invite, key: `${"A".repeat(42)}E` }, name), { message: /not the computer this was paired with/ });
+    await assert.rejects(pair({ ...invite, urls: [`${url!.slice(0, -4)}AAAA`] }, name), { message: /is off/ });
+    const other = await pair(invite.link, name);
+    await assert.rejects(pair(invite.link, name), { kind: "unauthorized" });
+    await assert.rejects(connected({ ...other, token: "x" }).tasks(), { kind: "unauthorized" });
+    const device = connected(other);
+    await assert.rejects(device.run("say hi", { folder: site.folder }), { kind: "forbidden" });
+    assert.deepEqual((await daepilot.remote.devices()).map((d) => d.name).sort(), ["Other", "Phone"]);
+  });
+
+  test("a relay is replaced and taken away: the device follows", async () => {
+    const { daepilot, relay, pairing, device } = await phone();
+    await device.tasks();
+    const second: Relay = await site.relay();
+    const { urls } = await daepilot.remote.enable({ relay: second.url, relayToken: second.token });
+    assert.ok(urls.length === 1 && urls[0]!.startsWith(second.url));
+    // The old way was in use when the news came, and isn't once the device is back.
+    await until(() => device.pairing.urls.join() === urls.join());
+    assert.deepEqual(device.stored.map((p) => p.urls), [[...urls, ...pairing.urls], urls]);
+    assert.deepEqual(device.pairing, { ...pairing, urls });
+    await relay.stop();
+    assert.deepEqual(await device.tasks(), []);
+    // Stored by the app and read after it started again.
+    assert.deepEqual(await connected(JSON.parse(JSON.stringify(device.stored.at(-1)))).tasks(), []);
+
+    await daepilot.remote.disable();
+    await until(() => device.state === "connecting" && device.states.at(-1) === "connecting: disconnected");
+    const tasks = device.tasks();
+    await assert.rejects(daepilot.remote.enable(), { kind: "unsupported" });
+    await daepilot.remote.enable({ relay: second.url, relayToken: second.token });
+    assert.deepEqual(await tasks, []);
+    assert.deepEqual(device.pairing.urls, urls);
+  });
+
+  for (const crash of [false, true]) {
+    test(`the daemon ${crash ? "crashes" : "is stopped"} and starts again under a connected device`, async () => {
+      const { device, daepilot } = await phone();
+      const done = await device.run("say before");
+      assert.equal(await done.result(), "before");
+      const running = await device.run(`wait ${join(site.root, "never")} on and on`);
+      const failed = assert.rejects(running.result(), { kind: "interrupted" });
+      await device.process.start({ name: "p", command: [process.execPath, "-e", "setInterval(() => {}, 1000)"], keep: true });
+      await until(async () => (await running.info()).text);
+
+      await site.stop(crash);
+      await until(() => device.state === "connecting");
+      const asked = site.asked.length;
+      if (!crash) {
+        // What waits is told soon, through the relay too, and the app doesn't start it again.
+        await assert.rejects(device.tasks(), { kind: "disconnected", message: "daepilot was stopped" });
+        await assert.rejects(daepilot.tasks(), { kind: "disconnected", message: "daepilot was stopped" });
+      }
+      const tasks = crash && device.tasks();
+      await site.start();
+      await until(() => device.state === "connected");
+      assert.deepEqual((await (tasks || device.tasks())).map((t) => [t.id, t.state]), [[running.id, "failed"], [done.id, "done"]]);
+      await failed;
+      assert.deepEqual(await device.process.list(), []);
+      assert.equal(await (await daepilot.run("say after")).result(), "after");
+      // Remote came back by itself, and nobody was asked again.
+      assert.equal(site.asked.length, asked);
+      assert.equal((await daepilot.remote.status()).relay!.connected, true);
+    });
+  }
+
+  test("a device that is removed is told, and can't come back", async () => {
+    const { daepilot, pairing, device } = await phone();
+    await device.tasks();
+    const [listed] = await daepilot.remote.devices();
+    assert.deepEqual([listed!.id, listed!.name, listed!.connected], [pairing.device, "Phone", true]);
+    await daepilot.remote.removeDevice(pairing.device);
+    await until(() => device.state === "ended");
+    assert.equal(device.states.at(-1), "ended: unauthorized");
+    await assert.rejects(connected(pairing).tasks(), { kind: "unauthorized" });
+    assert.deepEqual(await daepilot.remote.devices(), []);
+  });
+});

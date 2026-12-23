@@ -218,7 +218,7 @@ Off until an app turns it on.
 | `device.remove` | `{id}` | `{}` |
 
 - `remote`: `{enabled, urls, key, lan, relay}`. `key`: the daemon's public key, base64url. `relay`: `{url, connected}` or null. The relay's token is never told.
-- `relay` is `wss://<name>[:<port>]`, without a path (`ws://` only to 127.0.0.1, for tests); `relayToken` is 1 to 200 characters. An option left out stays as it is; `lan: false` and `relay: null` take a way in away.
+- `relay` is `wss://<name>[:<port>]`, without a path (`ws://` only to 127.0.0.1, for tests); `relayToken` is 1 to 200 characters. An option left out stays as it is; `lan: false` and `relay: null` take a way in away, and `remote.disable` forgets both.
 - Three ways in, any of them together: the computer's Tailscale addresses (100.64.0.0/10, fd7a:115c:a1e0::/48), always; with `lan`, its private addresses; with `relay`, a relay server. With none of them there: `unsupported`. Over SSH, forward the local port instead; that needs nothing here.
 - `urls`, best first: `ws://<tailscale>:<port>/v1/sealed`, `ws://<private>:<port>/v1/sealed`, `wss://<relay>/v1/to/<host>`. All of them are for sealed connections: outside the tailnet somebody else may have a 100.64.0.0/10 address. Tailscale's addresses, which encrypt by themselves, take the plain `/v1` too, but not from a web page. The relay is among them whether it's connected or not.
 - A device keeps up with them: the result of its `hello` has `urls`, and while it's connected it gets `remote.changed {urls}` when they change. It isn't sent when there are none, and an empty `urls` in `hello` says nothing either: a device keeps those it has. A device that can't reach any of them pairs again.

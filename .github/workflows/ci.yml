@@ -58,3 +58,5 @@ jobs:
         working-directory: sdk
       - run: npm test
         working-directory: sdk
+      - run: npm run test:real
+        working-directory: sdk
