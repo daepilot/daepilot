@@ -536,6 +536,9 @@ impl Tasks {
                 }
             }
             self.tell(e);
+        } else {
+            // (it may have been cancelled just now, after the look above)
+            self.store.drop_own(&run.app, &run.task);
         }
         self.prune(&mut st, &run.app);
         self.pump(&mut st);

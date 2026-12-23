@@ -1,5 +1,6 @@
 //! Tasks on disk: `tasks/<app>/<id>.json`, the agent's own files of a task beside it.
 
+use super::pi::SESSION;
 use daepilot_protocol::Task;
 use serde::{Deserialize, Serialize};
 use std::io::Write;
@@ -151,15 +152,14 @@ impl Store {
         let Ok(files) = self.files(app, id) else {
             return;
         };
-        for end in ["json", "pi.jsonl"] {
-            let _ = std::fs::remove_file(files.with_extension(end));
-        }
+        let _ = std::fs::remove_file(files.with_extension("json"));
         self.drop_own(app, id);
     }
 
     /// Nothing goes on from this task: what its agent kept goes.
     pub fn drop_own(&self, app: &str, id: &str) {
         if let Ok(files) = self.files(app, id) {
+            let _ = std::fs::remove_file(files.with_extension(&SESSION[1..]));
             let _ = std::fs::remove_dir_all(files.with_extension(&OWN[1..]));
         }
     }
@@ -202,14 +202,15 @@ impl Store {
                         .is_ok_and(|f| f.with_extension(end) == file)
                 };
                 all.extend(read.filter(|r| r.task.id == id && own(r)));
-            } else if end == &OWN[1..] {
+            } else if end == &OWN[1..] || end == &SESSION[1..] {
                 kept.push((id.to_string(), file));
-            } else if end != "pi.jsonl" {
+            } else {
                 let _ = std::fs::remove_file(&file);
             }
         }
         for (id, dir) in kept {
             if !all.iter().any(|r| r.task.id == id && r.talk.is_some()) {
+                let _ = std::fs::remove_file(&dir);
                 let _ = std::fs::remove_dir_all(dir);
             }
         }

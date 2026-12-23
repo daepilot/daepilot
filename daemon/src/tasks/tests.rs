@@ -1125,6 +1125,15 @@ fn conversations_of_the_others_go_on() {
             .id;
         assert!(kept(&first).is_dir() && !kept(&failed).exists());
     }
+    // (pi's is a file: gone with a task that failed, and at the next start when the daemon was killed)
+    let file = |id: &str| kept(id).with_extension("pi.jsonl");
+    let done = d.run(json!({ "prompt": "say one", "agent": "pi" })).id;
+    let failed = d.run(json!({ "prompt": "fail x", "agent": "pi" })).id;
+    assert!(file(&done).exists() && !file(&failed).exists());
+    let killed = file("t00000000000000ab");
+    std::fs::write(&killed, "x").unwrap();
+    Store::new(d.home.path()).load();
+    assert!(file(&done).exists() && !killed.exists());
     // Codex saves nothing itself: it is told what was said, without its own words around that
     let first = d.run(json!({ "prompt": "say one", "agent": "codex" })).id;
     for _ in 0..2 {
