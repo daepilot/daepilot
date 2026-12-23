@@ -177,7 +177,7 @@ runForm.onsubmit = async (event) => {
     stop.disabled = false;
     stop.onclick = () => void task.cancel();
     void showTasks(from);
-    task.onText((text, at) => (answer.textContent = answer.textContent!.slice(0, at) + text));
+    task.onText((text) => (answer.textContent = text));
     answer.textContent = await task.result();
   } catch (error) {
     const stopped = error instanceof DaepilotError && error.kind === "cancelled";
@@ -207,9 +207,7 @@ async function showTasks(from: Device): Promise<void> {
       if (from === device && from.state !== "ended") void showTasks(from);
     };
     const task = from.task(id);
-    let text = "";
-    task.onText((more, at) => {
-      text = text.slice(0, at) + more;
+    task.onText((text) => {
       const row = list.querySelector<HTMLElement>(`[data-id="${id}"]`);
       if (from === device && row) fill(row, text, "running");
     });

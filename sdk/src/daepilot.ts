@@ -1,5 +1,5 @@
 import { DaepilotError } from "./error.ts";
-import type { Link } from "./link.ts";
+import type { ConnectionState, Link } from "./link.ts";
 import { Listeners, quiet } from "./listeners.ts";
 import { Processes } from "./process.ts";
 import type { Socket } from "./socket.ts";
@@ -25,6 +25,7 @@ import {
 
 const HELLO_MS = 10_000;
 const APPROVAL_WAIT_MS = 60_000;
+const LOOK_MS = 50;
 
 /** @internal `heard` gets the answer before any event that follows it. */
 export function sayHello(socket: Socket, who: object, heard = (_: Hello) => {}): Promise<Hello> {
@@ -57,10 +58,16 @@ export class Daepilot {
   readonly remote: Remote;
   #link: Link;
   #tasks: Tasks;
+  #state: ConnectionState = "connecting";
+  #onState = new Listeners<[state: ConnectionState, why?: DaepilotError]>();
 
   /** @internal */
   constructor(link: Link) {
     this.#link = link;
+    link.onState = (state, why) => {
+      this.#state = state;
+      this.#onState.emit(state, why);
+    };
     this.#tasks = new Tasks(link);
     this.process = new Processes(link);
     this.approvals = new Approvals(link);
@@ -69,6 +76,8 @@ export class Daepilot {
     link.onBack = () => {
       this.process._back();
       this.#tasks.back();
+      this.approvals._back();
+      this.extensions._back();
     };
     link.onEvent = (method, params) => {
       switch (method) {
@@ -81,13 +90,28 @@ export class Daepilot {
         case "task.text":
           return this.#tasks.wrote(params);
         case "approval.requested":
-          return this.approvals._requested.emit(params.approval);
+          return this.approvals._asked(params.approval);
         case "approval.resolved":
-          return this.approvals._resolved.emit(params.id, params.choice);
+          return this.approvals._settled(params.id, params.choice);
         case "extension.event":
           return this.extensions._event.emit(params.name, params.event, params.params);
       }
     };
+  }
+
+  get state(): ConnectionState {
+    return this.#state;
+  }
+
+  /**
+   * - `connected`: also after each reconnect. Events of the time between are not made up for, so lists the app shows are
+   *   to be asked for again.
+   * - `connecting`: with the reason after each try that failed.
+   * - `ended`: it won't come back; `connect` makes a new one. With `closed` the app called `close()`; with `consent_denied` the user removed the
+   *   app and said no when it asked again; with `unauthorized` a device is no longer paired.
+   */
+  onState(listener: (state: ConnectionState, why?: DaepilotError) => void): () => void {
+    return this.#onState.add(listener);
   }
 
   /** Gives the user's agent a task. With a `schema` the result is data that matches it, without one it is text. */
@@ -127,10 +151,11 @@ export class Daepilot {
 
 /** Questions that wait for a yes. Asking and answering need the `process` grant. */
 export class Approvals {
-  /** @internal */
-  readonly _requested = new Listeners<[approval: Approval]>();
-  /** @internal */
-  readonly _resolved = new Listeners<[id: string, choice: Choice]>();
+  #requested = new Listeners<[approval: Approval]>();
+  #resolved = new Listeners<[id: string, choice: Choice]>();
+  #onWaiting = new Listeners<[waiting: Approval[]]>();
+  /** Those that wait, once somebody wants to know. */
+  #waiting: Map<string, Approval> | undefined;
   #link: Link;
 
   /** @internal */
@@ -156,16 +181,55 @@ export class Approvals {
     };
   }
 
+  /** `not_found` when it was answered elsewhere, or nobody waits any more. */
   answer(id: string, choice: Answer): Promise<void> {
-    return this.#link.request("approval.answer", { id, choice }, () => {});
+    return quiet(this.#link.request("approval.answer", { id, choice }, () => {}));
   }
 
+  /** All that wait for an answer, the oldest first: now, after every change, and after the connection was lost. */
+  onWaiting(listener: (waiting: Approval[]) => void): () => void {
+    const stop = this.#onWaiting.add(listener);
+    this.#look();
+    return stop;
+  }
+
+  /** Each new one, not those that wait already. */
   onRequested(listener: (approval: Approval) => void): () => void {
-    return this._requested.add(listener);
+    return this.#requested.add(listener);
   }
 
   onResolved(listener: (id: string, choice: Choice) => void): () => void {
-    return this._resolved.add(listener);
+    return this.#resolved.add(listener);
+  }
+
+  /** The answer comes in order with the events, so what they add to it is right. */
+  #look(): void {
+    const take = ({ approvals }: { approvals: Approval[] }) => {
+      this.#waiting = new Map(approvals.map((approval) => [approval.id, approval]));
+      this.#tell();
+    };
+    void quiet(this.#link.request("approval.list", {}, take));
+  }
+
+  #tell(): void {
+    this.#onWaiting.emit([...this.#waiting!.values()]);
+  }
+
+  /** @internal */
+  _asked(approval: Approval): void {
+    if (this.#waiting?.set(approval.id, approval)) this.#tell();
+    this.#requested.emit(approval);
+  }
+
+  /** @internal */
+  _settled(id: string, choice: Choice): void {
+    if (this.#waiting?.delete(id)) this.#tell();
+    this.#resolved.emit(id, choice);
+  }
+
+  /** @internal Connected again. */
+  _back(): void {
+    if (this.#onWaiting.size) this.#look();
   }
 }
 
@@ -180,6 +244,8 @@ export interface Question {
 export class Extensions {
   /** @internal */
   readonly _event = new Listeners<[name: string, event: string, params: any]>();
+  /** Seen running since this connection began. */
+  #running = new Set<string>();
   #link: Link;
 
   /** @internal */
@@ -187,9 +253,12 @@ export class Extensions {
     this.#link = link;
   }
 
-  /** From a folder with a `daepilot.json`. The user is asked to agree. */
+  /**
+   * From a folder with a `daepilot.json`. The user is asked to agree, each time: look in `list` first whether this
+   * version is there. Done when it runs, or has an `error`.
+   */
   install(folder: string): Promise<ExtensionInfo> {
-    return this.#link.request("extension.install", { path: this.#link.folder(folder) }, ({ extension }) => extension);
+    return this.#begin("extension.install", { path: this.#link.folder(folder) });
   }
 
   remove(name: string): Promise<void> {
@@ -200,21 +269,43 @@ export class Extensions {
     return this.#link.request("extension.list", {}, ({ extensions }) => extensions);
   }
 
+  /** Done when it runs, or has an `error`. */
   start(name: string): Promise<ExtensionInfo> {
-    return this.#link.request("extension.start", { name }, ({ extension }) => extension);
+    return this.#begin("extension.start", { name });
   }
 
   stop(name: string): Promise<ExtensionInfo> {
     return this.#link.request("extension.stop", { name }, ({ extension }) => extension);
   }
 
-  /** Asks the extension itself. `unsupported` while it isn't connected. */
-  call<T = unknown>(name: string, method: string, params: unknown = {}): Promise<T> {
+  /** Asks the extension itself, once it has started. `unsupported` when it doesn't run. */
+  async call<T = unknown>(name: string, method: string, params: unknown = {}): Promise<T> {
+    if (!this.#running.has(name)) await this.#started((await this.list()).find((e) => e.name === name));
     return this.#link.request("extension.call", { name, method, params });
   }
 
   onEvent(listener: (name: string, event: string, params: any) => void): () => void {
     return this._event.add(listener);
+  }
+
+  async #begin(method: string, params: object): Promise<ExtensionInfo> {
+    return (await this.#started(await this.#link.request(method, params, ({ extension }) => extension)))!;
+  }
+
+  /** The daemon gives it 30 s to start, and then says what is wrong. */
+  async #started(extension: ExtensionInfo | undefined): Promise<ExtensionInfo | undefined> {
+    const name = extension?.name;
+    while (extension?.state === "starting" && !extension.error) {
+      await new Promise((done) => setTimeout(done, LOOK_MS));
+      extension = (await this.list()).find((e) => e.name === name);
+    }
+    if (extension?.state === "running") this.#running.add(extension.name);
+    return extension;
+  }
+
+  /** @internal Connected again. */
+  _back(): void {
+    this.#running.clear();
   }
 }
 

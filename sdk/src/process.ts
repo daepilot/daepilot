@@ -16,8 +16,11 @@ export interface StartOptions {
   folder?: string;
   /** Changes to the environment: a value sets, null removes. */
   env?: Record<string, string | null>;
-  /** The whole environment to start from. Without it: the daemon's. */
-  baseEnv?: Record<string, string>;
+  /**
+   * The whole environment to start from, `process.env` for the app's own. Without it: the daemon's, which is that of
+   * the app that happened to start the daemon.
+   */
+  baseEnv?: Record<string, string | undefined>;
   /** In a terminal of this size. Without it: plain pipes. */
   terminal?: TerminalSize;
   /** Stays when the app is gone. */
@@ -92,6 +95,11 @@ export class Process {
     const stop = this.#onExit.add(listener);
     queueMicrotask(() => this.#deliver());
     return stop;
+  }
+
+  /** Waits for its end: the exit code, or null as in `onExit`. */
+  ended(): Promise<number | null> {
+    return new Promise((resolve) => this.onExit(resolve));
   }
 
   /** Done when the daemon has it. After `disconnected` it may or may not have been written. */

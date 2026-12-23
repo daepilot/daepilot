@@ -75,7 +75,7 @@ test("paired once, then the same as the app beside the daemon, as far as its gra
   assert.equal(device.state, "connected");
   assert.equal(daemon.seen.find((s) => s.method === "task.run")!.params.folder, "notes");
   const pieces: string[] = [];
-  task.onText((text) => pieces.push(text));
+  task.onText((_, added) => pieces.push(added));
   daemon.writeText(task.id, 0, "안녕");
   await waitFor(() => pieces.length === 1);
   daemon.writeText(task.id, 2, " 👋");

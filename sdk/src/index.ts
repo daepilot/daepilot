@@ -5,6 +5,7 @@ export { DaepilotError } from "./error.ts";
 export type { ErrorKind } from "./error.ts";
 export { extension } from "./extension.ts";
 export type { Extension, ExtensionOptions } from "./extension.ts";
+export type { ConnectionState } from "./link.ts";
 export type { Output, Process, Processes, StartOptions } from "./process.ts";
 export type { JsonSchema, RunOptions, StandardSchema, Task } from "./task.ts";
 export { VERSION } from "./version.ts";
