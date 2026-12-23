@@ -72,7 +72,7 @@ test("text as it is written, also from before anyone listened", async () => {
   daemon.writeText(task.id, 0, "one ");
   await daepilot.status();
   const pieces: string[] = [];
-  task.onText((text) => pieces.push(text));
+  task.onText((_, added) => pieces.push(added));
   await waitFor(() => pieces.length === 1);
   daemon.writeText(task.id, 4, "two 😀 ");
   daemon.finishTask(task.id, { text: "one two 😀 three" });
@@ -87,7 +87,7 @@ test("text as it is written, also from before anyone listened", async () => {
 test("an agent that can't stream", async () => {
   const task = await daepilot.run("hi");
   let text = "";
-  task.onText((piece) => (text += piece));
+  task.onText((_, added) => (text += added));
   daemon.finishTask(task.id, { text: "all at once" });
   await task.result();
   assert.equal(text, "all at once");
@@ -96,7 +96,7 @@ test("an agent that can't stream", async () => {
 test("no text is lost or repeated over a lost connection", async () => {
   const task = await daepilot.run("hi");
   let text = "";
-  task.onText((piece) => (text += piece));
+  task.onText((_, added) => (text += added));
   const result = task.result();
   daemon.writeText(task.id, 0, "abc");
   await waitFor(() => text === "abc");
@@ -118,7 +118,7 @@ test("what was written while the app was away is there at once", async () => {
   daemon.writeText(id, 3, "def");
   daepilot = await connect(options);
   let text = "";
-  daepilot.task(id).onText((piece) => (text += piece));
+  daepilot.task(id).onText((_, added) => (text += added));
   await waitFor(() => text === "abcdef");
   daemon.drop();
   await waitFor(() => daemon.connections === 0);
@@ -130,24 +130,34 @@ test("what was written while the app was away is there at once", async () => {
 
 test("a final answer that differs from what was written", async () => {
   const task = await daepilot.run("hi");
-  const pieces: [string, number][] = [];
-  task.onText((text, at) => pieces.push([text, at]));
+  const pieces: [string, string][] = [];
+  task.onText((text, added) => pieces.push([text, added]));
   daemon.writeText(task.id, 0, "one two");
   daemon.finishTask(task.id, { text: "one three" });
   assert.equal(await task.result(), "one three");
-  assert.deepEqual(pieces, [["one two", 0], ["hree", 5]]);
+  assert.deepEqual(pieces, [["one two", "one two"], ["one three", "one three"]]);
+});
+
+test("a final answer with less white space at its end is nothing new", async () => {
+  const task = await daepilot.run("hi");
+  const pieces: string[] = [];
+  task.onText((text) => pieces.push(text));
+  daemon.writeText(task.id, 0, "one\n");
+  daemon.finishTask(task.id, { text: "one" });
+  assert.equal(await task.result(), "one");
+  assert.deepEqual(pieces, ["one\n"]);
 });
 
 test("an answer that starts over", async () => {
   const task = await daepilot.run("hi");
-  const pieces: [string, number][] = [];
-  task.onText((text, at) => pieces.push([text, at]));
+  const pieces: [string, string][] = [];
+  task.onText((text, added) => pieces.push([text, added]));
   daemon.writeText(task.id, 0, "wrong");
   daemon.writeText(task.id, 0, "ri");
   daemon.writeText(task.id, 2, "ght");
   daemon.finishTask(task.id, { text: "right" });
   await task.result();
-  assert.deepEqual(pieces, [["wrong", 0], ["ri", 0], ["ght", 2]]);
+  assert.deepEqual(pieces, [["wrong", "wrong"], ["ri", "ri"], ["right", "ght"]]);
 });
 
 test("more tasks at once than the daemon works on requests", async () => {

@@ -25,11 +25,6 @@
     </form>
 
     <main id="app" hidden>
-      <section id="approvals" hidden>
-        <h2>Approvals</h2>
-        <ul id="approval-list"></ul>
-      </section>
-
       <form id="run">
         <label for="prompt">Prompt</label>
         <textarea id="prompt" rows="3" required></textarea>
@@ -40,8 +35,14 @@
           <button id="stop" type="button" disabled>Stop</button>
         </div>
         <p id="run-error" class="error" role="alert"></p>
-        <div id="answer" class="text" aria-live="polite"></div>
       </form>
+
+      <section id="approvals" hidden>
+        <h2>Approvals</h2>
+        <ul id="approval-list"></ul>
+      </section>
+
+      <div id="answer" class="text" aria-live="polite"></div>
 
       <section>
         <h2>Tasks</h2>

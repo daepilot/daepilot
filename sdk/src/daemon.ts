@@ -70,7 +70,7 @@ async function openRunning(handlers: Handlers, signal: AbortSignal): Promise<Soc
 
 const programName = windows ? "daepilot.exe" : "daepilot";
 
-function findBinary(): string {
+export function findBinary(): string {
   if (process.env.DAEPILOT_BIN) return process.env.DAEPILOT_BIN;
   // PATH is searched here because Windows would look in the current folder first.
   const folders = (process.env.PATH ?? "").split(delimiter).filter(isAbsolute);
@@ -80,7 +80,7 @@ function findBinary(): string {
 }
 
 /** The program npm installed with the SDK. None: no package for this computer, or the app is packed without it. */
-function packaged(): string | undefined {
+export function packaged(): string | undefined {
   try {
     const name = `@daepilot/bin-${process.platform}-${process.arch}`;
     return createRequire(import.meta.url).resolve(`${name}/bin/${programName}`);

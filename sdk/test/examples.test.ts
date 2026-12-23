@@ -71,10 +71,10 @@ test("folder-notes: writes the text as it comes", async () => {
   assert.equal(asked("task.run")[0]!.params.folder, join(daemon.home, "cwd", "some-folder"));
   const [id] = daemon.tasks.keys();
   daemon.writeText(id!, 0, "main.ts: ");
-  await waitFor(() => notes.out === "main.ts: ");
+  await waitFor(() => notes.out === "\nmain.ts: ");
   daemon.finishTask(id!, { text: "main.ts: the program" });
   assert.equal((await notes.ended)[0], 0, notes.err);
-  assert.equal(notes.out, "main.ts: the program\n");
+  assert.equal(notes.out, "\nmain.ts: the program\n");
 });
 
 test("a failed task isn't picked up again", async () => {

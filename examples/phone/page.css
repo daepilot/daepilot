@@ -49,6 +49,7 @@ h2 {
 
 p {
   margin: 0;
+  overflow-wrap: anywhere;
 }
 
 #state,
@@ -102,6 +103,16 @@ button {
   cursor: pointer;
 }
 
+button,
+summary {
+  -webkit-tap-highlight-color: transparent;
+}
+
+button:active,
+summary:active {
+  opacity: 0.6;
+}
+
 button.main {
   border-color: var(--text);
   background: var(--text);
@@ -134,9 +145,16 @@ button:disabled {
   color: var(--error);
 }
 
-.error:not(:empty),
-#answer:not(:empty) {
+.error::first-letter {
+  text-transform: uppercase;
+}
+
+.error:not(:empty) {
   margin-top: 16px;
+}
+
+#answer:empty {
+  display: none;
 }
 
 .text {
@@ -158,9 +176,13 @@ li {
   padding: 12px 0 16px;
 }
 
+#approval-list .buttons {
+  margin-top: 12px;
+}
+
 pre {
   max-height: 12rem;
-  margin: 4px 0 0;
+  margin: 0;
   overflow: auto;
   font: 0.875rem/1.5 ui-monospace, monospace;
   white-space: pre-wrap;
@@ -185,6 +207,10 @@ summary .first {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.none .first {
+  color: var(--quiet);
 }
 
 details .text {

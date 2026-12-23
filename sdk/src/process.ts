@@ -2,6 +2,7 @@ import { fromBase64, toBase64 } from "./bytes.ts";
 import { DaepilotError, hasKind } from "./error.ts";
 import type { Link } from "./link.ts";
 import { Listeners, quiet } from "./listeners.ts";
+import { Utf8 } from "./utf8.ts";
 import type { ProcessInfo, TerminalSize } from "./wire.ts";
 
 /** Output that came before anyone listened: at most this much is held. */
@@ -76,12 +77,12 @@ export class Process {
 
   /** The output as text, also when a character is split over two pieces. */
   onText(listener: (text: string, stream: number) => void): () => void {
-    const decoders: { decoder: TextDecoder; next: number }[] = [];
+    const decoders: { decoder: Utf8; next: number }[] = [];
     return this.onOutput((bytes, { stream, at }) => {
       let state = decoders[stream];
-      if (state?.next !== at) state = decoders[stream] = { decoder: new TextDecoder(), next: at };
+      if (state?.next !== at) state = decoders[stream] = { decoder: new Utf8(), next: at };
       state.next += bytes.length;
-      const text = state.decoder.decode(bytes, { stream: true });
+      const text = state.decoder.decode(bytes, true);
       if (text) listener(text, stream);
     });
   }
@@ -91,6 +92,11 @@ export class Process {
     const stop = this.#onExit.add(listener);
     queueMicrotask(() => this.#deliver());
     return stop;
+  }
+
+  /** Waits for its end: the exit code, or null as in `onExit`. */
+  ended(): Promise<number | null> {
+    return new Promise((resolve) => this.onExit(resolve));
   }
 
   /** Done when the daemon has it. After `disconnected` it may or may not have been written. */

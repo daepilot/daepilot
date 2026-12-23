@@ -9,7 +9,7 @@ const GIVE_UP_MS = 30_000;
 
 export interface ExtensionOptions {
   /** Answers what the app asks with `extensions.call`. */
-  onInvoke?: (method: string, params: any, app: string) => unknown;
+  onCall?: (method: string, params: any, app: string) => unknown;
   /** The daemon is gone for good. Default: the process exits, because the daemon starts a new one. */
   onLost?: () => void;
 }
@@ -48,8 +48,8 @@ export async function extension(options: ExtensionOptions = {}): Promise<Extensi
   }, resolve);
   const self = new Extension(link);
   link.onRequest = (method, params) => {
-    if (method !== "extension.invoke" || !options.onInvoke) throw new DaepilotError("unknown_method", method);
-    return options.onInvoke(params.method, params.params, params.app);
+    if (method !== "extension.invoke" || !options.onCall) throw new DaepilotError("unknown_method", method);
+    return options.onCall(params.method, params.params, params.app);
   };
   link.onLost = options.onLost ?? (() => process.exit(1));
   await link.start();

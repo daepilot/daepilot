@@ -6,10 +6,11 @@
 import { fromBase64Url } from "./bytes.ts";
 import { Daepilot, sayHello, soon } from "./daepilot.ts";
 import { DaepilotError, hasKind } from "./error.ts";
-import { Link, type ConnectionState } from "./link.ts";
+import { Link } from "./link.ts";
 import { Listeners } from "./listeners.ts";
 import { Sealed } from "./sealed.ts";
 import { Socket, type Handlers } from "./socket.ts";
+import { Utf8 } from "./utf8.ts";
 
 /** An address that doesn't answer holds up the next one this long. */
 const HEAD_START_MS = 250;
@@ -82,8 +83,6 @@ export function connectDevice({ device, token, key, urls }: Pairing): Device {
 /** A paired device's connection to the daemon. */
 export class Device extends Daepilot {
   #link: Link;
-  #state: ConnectionState = "connecting";
-  #onState = new Listeners<[state: ConnectionState, why?: DaepilotError]>();
   #pairing: Pairing;
   #onPairing = new Listeners<[pairing: Pairing]>();
   /** The address of the connection there is, or was last. */
@@ -99,24 +98,6 @@ export class Device extends Daepilot {
       if (method === "remote.changed") this._found(params?.urls, this.#used);
       else others(method, params);
     };
-    link.onState = (state, why) => {
-      this.#state = state;
-      this.#onState.emit(state, why);
-    };
-  }
-
-  get state(): ConnectionState {
-    return this.#state;
-  }
-
-  /**
-   * - `connected`: also after each reconnect. Events of the time between are not made up for, so lists the app shows are
-   *   to be asked for again.
-   * - `connecting`: with the reason after each try that failed.
-   * - `ended`: with `unauthorized` the device is no longer paired, with `closed` the app called `close()`.
-   */
-  onState(listener: (state: ConnectionState, why?: DaepilotError) => void): () => void {
-    return this.#onState.add(listener);
   }
 
   /** As it is now. */
@@ -136,7 +117,7 @@ export class Device extends Daepilot {
   _found(urls: unknown, used: string): void {
     this.#used = used;
     // Not after the end: the app may have forgotten the pairing, and would store it again.
-    if (this.#state === "ended" || !areUrls(urls)) return;
+    if (this.state === "ended" || !areUrls(urls)) return;
     // The daemon doesn't know of every way to it, a forwarded port for one. The one that works is not given up.
     const all = urls.some((url) => sealedUrl(url) === used) ? [...urls] : [...urls, used];
     if (all.join(" ") === this.#pairing.urls.join(" ")) return;
@@ -156,7 +137,7 @@ export class Device extends Daepilot {
 function readLink(link: string): PairingInvite {
   try {
     if (link.length > MAX_LINK) throw new Error("too long");
-    const text = new TextDecoder().decode(fromBase64Url(link.slice(link.lastIndexOf("#") + 1).trim()));
+    const text = new Utf8().decode(fromBase64Url(link.slice(link.lastIndexOf("#") + 1).trim()));
     const { v, code, key, urls } = JSON.parse(text);
     if (v === 1) return { code, key, urls };
   } catch {

@@ -21,6 +21,8 @@ test("approvals: ask in one connection, answer in another", async () => {
   stop();
   const third = await asker.approvals.ask({ tool: "Bash", input: {}, context: { tab: 2 } });
   assert.deepEqual((await window.approvals.list()).map((a) => a.context), [{ tab: 2 }]);
+  const waiting: string[][] = [];
+  window.approvals.onWaiting((all) => waiting.push(all.map((a) => a.id)));
   const answer = third.answer();
   daemon.drop();
   await waitFor(() => daemon.connections === 0);
@@ -29,6 +31,9 @@ test("approvals: ask in one connection, answer in another", async () => {
   assert.equal(await answer, "withdrawn");
   await assert.rejects(window.approvals.answer(third.id, "allow"), { kind: "not_found" });
   assert.deepEqual(resolved.slice(0, 2), ["always", "deny"]);
+  // At once, and again after the connection was lost.
+  await waitFor(() => waiting.at(-1)?.length === 0);
+  assert.deepEqual(waiting.slice(0, 2), [[third.id], [third.id]]);
   await Promise.all([asker.close(), window.close()]);
 });
 
@@ -82,7 +87,7 @@ test("an extension: hello from its environment, invoke, emit, and the end", asyn
   Object.assign(process.env, { DAEPILOT_URL: daemon.url, DAEPILOT_EXTENSION: "phone", DAEPILOT_TOKEN: "extension-token" });
   let lost = false;
   const self = await extension({
-    onInvoke(method, params, app) {
+    onCall(method, params, app) {
       if (method === "add") return Promise.resolve(params.a + params.b);
       if (method === "refuse") throw new DaepilotError("not_found", `nothing for ${app}`);
       throw new TypeError("a bug");

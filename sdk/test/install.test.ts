@@ -154,6 +154,23 @@ test("nothing installed: the package's program is, starts and is connected to", 
   assert.equal(starts(), 4);
 });
 
+test("an app's own tests run with the package's program, and install nothing", options, () => {
+  const app = make("tested");
+  writeFileSync(
+    join(app, "main.mjs"),
+    `import { connect } from "@daepilot/sdk";
+     import { startTestDaemon } from "@daepilot/sdk/testing";
+     const daemon = await startTestDaemon();
+     const daepilot = await connect({ app: "tested", name: "Tested", grants: ["process"] });
+     console.log((await daepilot.status()).version);
+     await daepilot.close();
+     await daemon.close();`,
+  );
+  const said = execFileSync(process.execPath, ["main.mjs"], { cwd: app, env, encoding: "utf8" });
+  assert.equal(said.trim(), VERSION);
+  assert.ok(!existsSync(home));
+});
+
 test("an app packed without the package gives the path", options, async () => {
   const app = make("packed");
   const from = join(app, "node_modules", "@daepilot", `bin-${target}`, "bin", exe);

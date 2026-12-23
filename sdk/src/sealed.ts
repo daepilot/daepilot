@@ -1,7 +1,8 @@
 import { DaepilotError } from "./error.ts";
 import { STOPPED } from "./link.ts";
 import { Initiator, MAX_MESSAGE, TAG, type Cipher } from "./noise.ts";
-import { MAX_FRAME, type Wire } from "./socket.ts";
+import { MAX_FRAME, origin, type Wire } from "./socket.ts";
+import { Utf8 } from "./utf8.ts";
 
 const PROLOGUE = "daepilot-sealed-v1";
 /** The first byte of what is sealed. */
@@ -34,7 +35,7 @@ export class Sealed implements Wire {
   onclose: Wire["onclose"] = null;
   #ws: WebSocket;
   #handshake: Initiator;
-  #decoder = new TextDecoder("utf-8", { fatal: true });
+  #decoder = new Utf8(true);
   #send: Cipher | undefined;
   #receive: Cipher | undefined;
   #parts: Uint8Array[] = [];
@@ -51,12 +52,12 @@ export class Sealed implements Wire {
       ws = new WebSocket(url);
     } catch (error) {
       // A page from https may not open ws://, for one.
-      throw new DaepilotError("disconnected", `can't connect to ${url}: ${(error as Error).message}`);
+      throw new DaepilotError("disconnected", `can't connect to ${origin(url)}: ${(error as Error).message}`);
     }
     this.#ws = ws;
     ws.binaryType = "arraybuffer";
     ws.onopen = () => {
-      this.why = `what answers at ${url} is not the computer this was paired with`;
+      this.why = `what answers at ${origin(url)} is not the computer this was paired with`;
       try {
         ws.send(this.#handshake.start());
       } catch {
