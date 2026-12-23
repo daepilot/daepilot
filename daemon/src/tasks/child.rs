@@ -13,12 +13,15 @@ use std::time::{Duration, Instant};
 const STDERR_MAX: usize = 4000;
 
 /// A process and all it starts, killable as one, also after the process itself is gone. Windows: a job object, so they
-/// also end with the daemon. Unix: a process group.
+/// also end with the daemon.
+#[cfg(windows)]
 pub struct Tree(isize);
+#[cfg(unix)]
+pub use crate::unix::Tree;
 
 #[cfg(windows)]
 impl Tree {
-    fn adopt(child: &std::process::Child) -> std::io::Result<Tree> {
+    fn adopt(_: &Command, child: &std::process::Child) -> std::io::Result<Tree> {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::System::JobObjects::*;
         // SAFETY: a job of our own and the child's live handle; `Tree` closes the job on every path
@@ -56,18 +59,6 @@ impl Drop for Tree {
     fn drop(&mut self) {
         // SAFETY: closed once
         unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0 as _) };
-    }
-}
-
-#[cfg(unix)]
-impl Tree {
-    fn adopt(child: &std::process::Child) -> std::io::Result<Tree> {
-        Ok(Tree(child.id() as isize))
-    }
-
-    pub fn kill(&self) {
-        // SAFETY: a plain call; the group is the child's own (`process_group(0)`)
-        unsafe { libc::killpg(self.0 as libc::pid_t, libc::SIGKILL) };
     }
 }
 
@@ -128,6 +119,7 @@ fn start(command: &[String], args: &[String], folder: &Path) -> Command {
     {
         use std::os::unix::process::CommandExt;
         c.process_group(0);
+        crate::unix::mark(&mut c);
         // an npm program starts with `env node`, and node is often only beside it (an app's PATH is short)
         if let Some(dir) = Path::new(&command[0]).parent() {
             let path = std::env::var_os("PATH").unwrap_or_default();
@@ -188,7 +180,7 @@ impl Child {
         let mut c = start(command, args, folder);
         c.envs(env.iter().copied());
         let mut process = c.spawn()?;
-        let tree = match Tree::adopt(&process) {
+        let tree = match Tree::adopt(&c, &process) {
             Ok(t) => Arc::new(t),
             Err(e) => {
                 let _ = process.kill();
@@ -276,11 +268,9 @@ impl Drop for Child {
 /// Runs something short to its end: its exit code and output. None: it didn't start, or took longer than `max`.
 pub fn ask(command: &[String], args: &[&str], max: Duration) -> Option<(Option<i32>, String)> {
     let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
-    let mut child = start(command, &args, &std::env::temp_dir())
-        .stdin(Stdio::null())
-        .spawn()
-        .ok()?;
-    let tree = Tree::adopt(&child).ok();
+    let mut c = start(command, &args, &std::env::temp_dir());
+    let mut child = c.stdin(Stdio::null()).spawn().ok()?;
+    let tree = Tree::adopt(&c, &child).ok();
     let (out, err) = (reads(child.stdout.take()?), reads(child.stderr.take()?));
     let said = out.recv_timeout(max).ok();
     if said.is_none() {

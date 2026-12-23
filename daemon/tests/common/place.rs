@@ -1,6 +1,8 @@
 //! A home to install `daepilot` in, and copies of the program that say they are another version.
 
-use super::{Home, wait_for};
+#![allow(dead_code)]
+
+use crate::common::{Home, wait_for};
 use daepilot::server::{VERSION, files};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};

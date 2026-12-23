@@ -12,7 +12,7 @@ struct Scene {
     w: World,
     r: Arc<Remote>,
     ips: Arc<Mutex<Vec<IpAddr>>>,
-    came: Receiver<TcpStream>,
+    came: Receiver<Opens>,
 }
 
 impl Drop for Scene {
@@ -25,16 +25,23 @@ fn remote(
     w: &World,
     ips: &Arc<Mutex<Vec<IpAddr>>>,
     of_it: fn(IpAddr) -> bool,
-) -> (Arc<Remote>, Receiver<TcpStream>) {
+) -> (Arc<Remote>, Receiver<Opens>) {
     let (tx, came) = channel();
     let (tx, ips) = (Mutex::new(tx), ips.clone());
-    let accept: Accept = Arc::new(move |s| tx.lock().unwrap().send(s).unwrap());
+    let accept: Accept = Arc::new(move |_, s| tx.lock().unwrap().send(s).unwrap());
     let quick = Duration::from_millis(5);
-    let net = Net {
-        find: Box::new(move || ips.lock().unwrap().clone()),
-        of_it,
+    let net = Around {
+        tailscale: Range {
+            find: Box::new(move || ips.lock().unwrap().clone()),
+            of_it,
+        },
+        lan: Range {
+            find: Box::new(Vec::new),
+            of_it,
+        },
         look: quick,
         tick: quick,
+        autostart: None,
     };
     (Remote::with(w.ctx(), accept, net), came)
 }
@@ -89,6 +96,7 @@ impl Scene {
 
     fn connect(&self, (id, token): &(String, String), conn: u64) -> Caller {
         let Who { app, kind, grants } = self.r.hello(id, token).unwrap();
+        self.r.urls(conn);
         let who = Caller {
             conn,
             app,
@@ -110,7 +118,7 @@ fn address(r: &Remote) -> Option<SocketAddr> {
     Some(
         url.strip_prefix("ws://")
             .unwrap()
-            .strip_suffix("/v1")
+            .strip_suffix("/v1/sealed")
             .unwrap()
             .parse()
             .unwrap(),
@@ -124,7 +132,8 @@ fn app(name: &str) -> Caller {
 #[test]
 fn off_until_the_person_says_yes() {
     let s = Scene::new();
-    let off = json!({ "remote": { "enabled": false, "urls": [] } });
+    let key = s.r.key().unwrap().public.clone();
+    let off = json!({ "remote": { "enabled": false, "urls": [], "key": key, "lan": false, "relay": null } });
     assert_eq!(s.call(&app("a"), "remote.status", json!({})).unwrap(), off);
     assert_eq!(
         s.call(&app("a"), "remote.invite", json!({ "grants": ["run"] })),
@@ -161,15 +170,17 @@ fn off_until_the_person_says_yes() {
     assert!(at.ip() == HERE && (20_000..32_000).contains(&at.port()));
     // on already: nothing to ask
     assert_eq!(s.call(&app("b"), "remote.enable", json!({})).unwrap(), on);
-    assert_eq!(
-        s.call(&app("b"), "remote.enable", json!({ "port": 1 })),
-        Err(ErrorKind::Exists)
-    );
     assert_eq!(s.w.asked(), 3);
 
     let mine = TcpStream::connect(at).unwrap();
     let theirs = s.came.recv_timeout(Duration::from_secs(20)).unwrap();
-    assert_eq!(theirs.peer_addr().unwrap(), mine.local_addr().unwrap());
+    let hello = std::thread::spawn(move || {
+        ws::connect(&mine, Duration::from_secs(20), "").unwrap();
+        mine.local_addr().unwrap()
+    });
+    let theirs = theirs(Duration::from_secs(20)).unwrap();
+    let from = theirs.direct().unwrap().peer_addr().unwrap();
+    assert_eq!(from, hello.join().unwrap());
     assert_eq!(s.call(&app("a"), "remote.disable", json!({})).unwrap(), off);
     assert!(TcpStream::connect(at).is_err());
 }
@@ -225,7 +236,7 @@ fn who_comes_from_another_network_is_hung_up_on() {
     // ours to listen on, but nobody calls from there
     let st = std::mem::take(&mut *s.r.lock());
     let (r, came) = remote(&s.w, &s.ips, |_| false);
-    let at = st.doors[0].0;
+    let at = st.doors[0].at;
     *r.lock() = st;
     let mine = TcpStream::connect(at).unwrap();
     let turn = r.lock().turn;
@@ -416,6 +427,7 @@ fn removing_a_device_or_turning_it_off_hangs_up() {
     assert_eq!(closed, [11, 12]);
     assert!(s.r.hello(&one.0, &one.1).is_none());
     // it said hello just before
+    s.r.urls(14);
     s.r.came(&Caller { conn: 14, ..first });
     assert_eq!(s.closed().last(), Some(&14));
 
@@ -429,4 +441,281 @@ fn removing_a_device_or_turning_it_off_hangs_up() {
     assert_eq!(s.closed().last(), Some(&15));
     // the app that turned it on is gone, and nobody else uses it
     assert!(s.at().is_none() && list(&cli(3)).is_empty());
+}
+
+// ---- its other ways in, and starting with the computer ----
+
+static STARTS: Mutex<bool> = Mutex::new(false);
+/// One test at a time says whether the daemon starts with the computer.
+static ONE: Mutex<()> = Mutex::new(());
+
+fn starts() -> bool {
+    *STARTS.lock().unwrap()
+}
+
+/// Off; "Tailscale" is nowhere, 127.0.0.1 is a private address.
+fn wide(w: &World, autostart: Autostart) -> Arc<Remote> {
+    let quick = Duration::from_millis(5);
+    let of_it: fn(IpAddr) -> bool = |ip| ip.is_loopback();
+    let around = Around {
+        tailscale: Range {
+            find: Box::new(Vec::new),
+            of_it,
+        },
+        lan: Range {
+            find: Box::new(|| vec![HERE]),
+            of_it,
+        },
+        look: quick,
+        tick: quick,
+        autostart: Some(autostart),
+    };
+    w.out.grant("a", ALL);
+    let r = Remote::with(w.ctx(), Arc::new(|_, _| {}), around);
+    r.started();
+    r
+}
+
+const WORKS: Autostart = (
+    || Ok(starts()),
+    |on| {
+        *STARTS.lock().unwrap() = on;
+        Ok(())
+    },
+);
+
+fn enable(r: &Remote, how: Value) -> Result<Value, ErrorKind> {
+    let on = r.call(&app("a"), "remote.enable", how);
+    on.map(|mut v| v["remote"].take()).map_err(|e| e.kind)
+}
+
+/// Nobody is there: a port this computer just gave and took back.
+fn nowhere() -> String {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    format!("ws://{}", l.local_addr().unwrap())
+}
+
+#[test]
+fn other_options_are_asked_for_again_and_take_the_place_of_the_old() {
+    let w = World::new(Some(true));
+    let r = wide(&w, (|| Ok(true), |_| panic!("it starts already")));
+    let asked = |n: usize| {
+        let all = w.person.asked.lock().unwrap();
+        assert_eq!(all.len(), n);
+        all.last().cloned()
+    };
+    // Tailscale alone has no address here
+    assert_eq!(enable(&r, json!({})), Err(ErrorKind::Unsupported));
+    for bad in [
+        json!({ "port": 0 }),
+        json!({ "relay": "ws://relay.example.com" }),
+        json!({ "relay": 1 }),
+        json!({ "relay": "wss://a", "relayToken": "" }),
+        json!({ "relay": "wss://a", "relayToken": "a\nb" }),
+    ] {
+        assert_eq!(enable(&r, bad.clone()), Err(ErrorKind::Invalid), "{bad}");
+    }
+    asked(0);
+
+    let on = enable(&r, json!({ "lan": true })).unwrap();
+    let door = on["urls"][0].as_str().unwrap().to_string();
+    assert!(on["lan"] == true && on["relay"].is_null() && door.ends_with("/v1/sealed"));
+    let (_, _, detail) = asked(1).unwrap();
+    assert!(
+        detail.contains("Tailscale network (none now)")
+            && detail.contains("private network")
+            && detail.contains("127.0.0.1")
+            && detail.contains("starts with the computer")
+            && !detail.contains("relay"),
+        "{detail}"
+    );
+    // the same, or nothing said: nothing to ask
+    for same in [json!({}), json!({ "lan": true }), json!({ "relay": null })] {
+        assert_eq!(enable(&r, same).unwrap(), on);
+    }
+    asked(1);
+
+    // a relay besides, which can't be reached
+    let relay = nowhere();
+    r.lock().conns.insert(7, "phone".into());
+    let both = enable(&r, json!({ "relay": relay, "relayToken": "secret" })).unwrap();
+    assert_eq!(both["lan"], true);
+    assert_eq!(both["relay"], json!({ "url": relay, "connected": false }));
+    let host = &r.key().unwrap().host;
+    assert_eq!(both["urls"], json!([door, format!("{relay}/v1/to/{host}")]));
+    assert!(!both.to_string().contains("secret"));
+    let (_, _, detail) = asked(2).unwrap();
+    assert!(
+        detail.contains(&relay) && !detail.contains("secret"),
+        "{detail}"
+    );
+    // nothing was taken away
+    assert!(w.out.closed.lock().unwrap().is_empty());
+    assert_eq!(enable(&r, json!({})).unwrap(), both);
+    assert_eq!(enable(&r, json!({ "relayToken": "secret" })).unwrap(), both);
+    asked(2);
+
+    // no, and all stays
+    *w.person.yes.lock().unwrap() = Some(false);
+    assert_eq!(
+        enable(&r, json!({ "lan": false })),
+        Err(ErrorKind::ConsentDenied)
+    );
+    *w.person.yes.lock().unwrap() = Some(true);
+    assert_eq!(enable(&r, json!({})).unwrap(), both);
+    // a port somebody has: likewise
+    let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port();
+    assert_eq!(enable(&r, json!({ "port": port })), Err(ErrorKind::Exists));
+    assert_eq!(enable(&r, json!({})).unwrap(), both);
+    drop(taken);
+    let moved = enable(&r, json!({ "port": port })).unwrap();
+    assert_eq!(moved["urls"][0], format!("ws://127.0.0.1:{port}/v1/sealed"));
+    // whoever was connected comes back by a way that is still there
+    assert_eq!(*w.out.closed.lock().unwrap(), [7]);
+
+    // only the relay: nothing listens, and there is a way in still
+    let less = enable(&r, json!({ "lan": false })).unwrap();
+    assert_eq!(less["urls"], json!([both["urls"][1]]));
+    assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
+    let invite = r.call(&app("a"), "remote.invite", json!({ "grants": ["run"] }));
+    assert_eq!(invite.unwrap()["urls"], less["urls"]);
+    // without it either there would be none
+    assert_eq!(
+        enable(&r, json!({ "relay": null })),
+        Err(ErrorKind::Unsupported)
+    );
+
+    // back after a restart, without a question
+    r.stop();
+    let n = w.asked();
+    let r = wide(&w, WORKS);
+    assert_eq!(enable(&r, json!({})).unwrap(), less);
+    assert_eq!(r.lock().saved.relay().unwrap().token.unwrap(), "secret");
+    asked(n);
+    // off: nothing of it is left for the next time
+    r.call(&app("a"), "remote.disable", json!({})).unwrap();
+    let file = std::fs::read_to_string(w.home.join("devices.json")).unwrap();
+    assert!(!file.contains("secret") && !file.contains(&relay));
+    assert_eq!(enable(&r, json!({})), Err(ErrorKind::Unsupported));
+    r.stop();
+}
+
+#[test]
+fn it_starts_with_the_computer_while_it_is_on() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let w = World::new(Some(true));
+    let r = wide(&w, WORKS);
+    let off = |r: &Remote| r.call(&app("a"), "remote.disable", json!({})).unwrap();
+    // no: nothing changes
+    *w.person.yes.lock().unwrap() = Some(false);
+    enable(&r, json!({ "lan": true })).unwrap_err();
+    assert!(!starts());
+    *w.person.yes.lock().unwrap() = Some(true);
+    enable(&r, json!({ "lan": true })).unwrap();
+    assert!(starts());
+    // still known after a restart
+    r.stop();
+    let r = wide(&w, WORKS);
+    off(&r);
+    assert!(!starts());
+    // the app that wanted it is gone
+    enable(&r, json!({ "lan": true })).unwrap();
+    assert!(starts());
+    r.removed("a");
+    assert!(!starts());
+    // the user's own wish isn't touched
+    WORKS.1(true).unwrap();
+    enable(&r, json!({ "lan": true })).unwrap();
+    off(&r);
+    assert!(starts());
+    WORKS.1(false).unwrap();
+    // it can't: remote is on all the same
+    let unable: Autostart = (|| Ok(false), |_| Err(Io::Unsupported.into()));
+    let r = wide(&w, unable);
+    assert_eq!(enable(&r, json!({ "lan": true })).unwrap()["enabled"], true);
+    assert_eq!(off(&r)["remote"]["enabled"], false);
+}
+
+#[test]
+fn a_file_of_an_earlier_version_still_counts() {
+    let s = Scene::new();
+    let token = safe::token();
+    let old = json!({
+        "enabled": true, "by": "a", "port": 23456,
+        "devices": [{ "id": "p", "name": "Phone", "app": "a", "grants": ["run"], "tokenHash": safe::hash(&token), "pairedAt": 1, "seenAt": 1 }]
+    });
+    std::fs::write(s.w.home.join("devices.json"), old.to_string()).unwrap();
+    let (r, _came) = remote(&s.w, &s.ips, |ip| ip.is_loopback());
+    assert!(r.hello("p", &token).is_some());
+    let status = r.call(&app("a"), "remote.status", json!({})).unwrap();
+    assert_eq!(
+        (&status["remote"]["enabled"], &status["remote"]["lan"]),
+        (&json!(true), &json!(false))
+    );
+}
+
+#[test]
+fn the_question_in_korean() {
+    let w = World::new(Some(true));
+    struct Korean;
+    impl Consent for Korean {
+        fn ask(&self, _: &Question, _: &dyn Fn() -> bool) -> bool {
+            false
+        }
+        fn korean(&self) -> bool {
+            true
+        }
+    }
+    let mut ctx = w.ctx();
+    ctx.consent = Arc::new(Korean);
+    let r = Remote::new(ctx, Arc::new(|_, _| {}));
+    let relay = Relay {
+        url: Url::parse("wss://r.example.com").unwrap(),
+        token: None,
+    };
+    let ips = [(HERE, false)];
+    let q = r.question(&app("a"), &ips, true, Some(&relay));
+    assert!(q.text.contains("허락할까요?"));
+    // Tailscale, the private networks, the relay. Not the usual home: nothing about starting
+    assert_eq!(q.detail.lines().count(), 3, "{}", q.detail);
+    for part in ["(지금은 없음)", "(127.0.0.1)", "(wss://r.example.com)"] {
+        assert!(q.detail.contains(part), "{}", q.detail);
+    }
+}
+
+#[test]
+fn tailscales_addresses_take_both_kinds() {
+    let s = Scene::on();
+    let max = Duration::from_secs(20);
+    for path in ["/v1", "/v1/sealed"] {
+        let mine = Line::new(TcpStream::connect(s.at().unwrap()).unwrap(), max).unwrap();
+        let theirs = s.came.recv_timeout(max).unwrap();
+        let theirs = std::thread::spawn(move || theirs(max).map(|_| ()));
+        let rest = ws::upgrade(&mine, &mine, "x", path, "").unwrap();
+        mine.unread(rest);
+        if path == "/v1/sealed" {
+            let key = decode(&s.r.key().unwrap().public).unwrap();
+            assert!(Sealed::ask(mine, &key).is_ok());
+        }
+        assert!(theirs.join().unwrap().is_ok(), "{path}");
+    }
+}
+
+/// Its way in was taken away after the server let it in, before this part heard of it.
+#[test]
+fn who_came_in_just_before_a_way_was_taken_away() {
+    let s = Scene::on();
+    let phone = s.phone();
+    let Who { app, kind, grants } = s.r.hello(&phone.0, &phone.1).unwrap();
+    let conn = 21;
+    assert_eq!(s.r.urls(conn).len(), 1);
+    s.r.lock().cut();
+    s.r.came(&Caller {
+        conn,
+        app,
+        kind,
+        grants,
+    });
+    assert_eq!(s.closed(), [21]);
 }

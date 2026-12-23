@@ -22,6 +22,9 @@ sha1 = "0.10"
 sha2.workspace = true
 semver.workspace = true
 jsonschema = { version = "0.67", default-features = false }
+snow.workspace = true
+rustls.workspace = true
+rustls-native-certs = "0.8"
 
 [dev-dependencies]
 daepilot-client = { path = "../client" }

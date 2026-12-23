@@ -1,12 +1,14 @@
 //! The Rust client with the real program: installed, started, replaced and stopped, in temporary homes.
 
 mod common;
+#[path = "common/place.rs"]
+mod place;
 
-use common::place::{Place, like, mine, said};
 use common::{MAX, wait_for};
 use daepilot::server::{VERSION, files};
 use daepilot_client::protocol::{Grant, ProcessStart};
 use daepilot_client::{Client, Error, Link, Options};
+use place::{Place, like, mine, said};
 use serde_json::json;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Once};

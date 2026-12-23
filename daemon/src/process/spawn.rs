@@ -150,6 +150,7 @@ fn start_std(
     {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
+        crate::unix::mark(&mut cmd);
     }
     let mut child = cmd.spawn().map_err(|e| cannot_start(&req.command[0], e))?;
     #[cfg(windows)]
@@ -159,7 +160,7 @@ fn start_std(
         unsafe { Tree::adopt(child.as_raw_handle(), true) }.map_err(Failure::internal)?
     };
     #[cfg(unix)]
-    let tree = Some(Tree::of(child.id()));
+    let tree = Some(Tree::adopt(&cmd, &child).map_err(Failure::internal)?);
     let missing = || Failure::internal("a pipe is missing");
     Ok(Started {
         pid: Some(child.id()),

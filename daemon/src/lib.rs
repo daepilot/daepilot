@@ -11,4 +11,6 @@ pub mod remote;
 pub mod safe;
 pub mod server;
 pub mod tasks;
+#[cfg(unix)]
+pub mod unix;
 pub mod wiring;

@@ -24,8 +24,17 @@ fn find_in(bin: &str, dirs: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf
     dirs.into_iter().find_map(|d| {
         ends.iter()
             .map(|e| d.join(format!("{bin}{e}")))
-            .find(|p| p.is_file())
+            .find(|p| p.is_file() && may_run(p))
     })
+}
+
+/// A shell passes over a file that isn't a program, too.
+fn may_run(_p: &Path) -> bool {
+    #[cfg(unix)]
+    return std::fs::metadata(_p)
+        .is_ok_and(|m| std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o111 != 0);
+    #[cfg(windows)]
+    true
 }
 
 /// A folder under `home`; one ending in `/*` is each folder in it, the newest first (an app that keeps one per build).

@@ -1,10 +1,12 @@
 //! `daepilot install` with the real program, and copies of it that say they are another version, in temporary homes.
 
 mod common;
+#[path = "common/place.rs"]
+mod place;
 
-use common::place::{EXE, Place, like, mine, said};
 use common::{Client, wait_for};
 use daepilot::server::{VERSION, files};
+use place::{EXE, Place, like, mine, said};
 use serde_json::json;
 use std::io::Read;
 use std::process::Stdio;

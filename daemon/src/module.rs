@@ -8,9 +8,9 @@
 //! - `extensions::Extensions::new(ctx) -> Arc<Extensions>` (`Module + ExtensionGate`), then `started(url)`
 //! - `remote::Remote::new(ctx, Accept) -> Arc<Remote>` (`Module + DeviceGate`), then `started()`
 
+use crate::server::line::Transport;
 use daepilot_protocol::{ApprovalAsk, Choice, Failure, Grant};
 use serde_json::Value;
-use std::net::TcpStream;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -96,12 +96,18 @@ pub trait ExtensionGate: Send + Sync {
 /// Checks a device's `hello` and pairs new ones (remote/).
 pub trait DeviceGate: Send + Sync {
     fn hello(&self, device: &str, token: &str) -> Option<Who>;
+    /// Where devices find the daemon, for the answer to the `hello` of `conn`. What changes later is an event.
+    fn urls(&self, conn: u64) -> Vec<String>;
     /// `device.pair`'s result.
     fn pair(&self, code: &str, name: &str) -> Result<Value, Failure>;
 }
 
-/// Hands the server a connection that came from the network (remote/ listens, the server speaks).
-pub type Accept = Arc<dyn Fn(TcpStream) + Send + Sync>;
+/// Makes a connection's handshake, within the time given. On the connection's own thread, once it's let in.
+pub type Opens = Box<dyn FnOnce(Duration) -> std::io::Result<Box<dyn Transport>> + Send>;
+
+/// Hands the server a connection from the network (remote/ listens, the server speaks), and whether it comes through
+/// a relay.
+pub type Accept = Arc<dyn Fn(bool, Opens) + Send + Sync>;
 
 pub struct Question {
     /// who wants it, as the user knows it

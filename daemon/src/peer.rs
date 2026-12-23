@@ -2,9 +2,12 @@
 //! be trusted. None when it can't be told; callers refuse then.
 //!
 //! - Windows: the table of TCP connections with their processes, then the process's image.
-//! - Linux: `/proc/net/tcp` (the connection's socket inode), the process holding it in `/proc/<pid>/fd`, its `exe`.
+//! - Linux: `/proc/net/tcp` and `tcp6` (the connection's socket inode), the process holding it in `/proc/<pid>/fd`,
+//!   its `exe`.
 //! - macOS: libproc, the same way.
 
+#[cfg(any(target_os = "linux", test))]
+use std::net::IpAddr;
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
 
@@ -103,9 +106,20 @@ fn tcp_row(line: &str) -> Option<(SocketAddr, SocketAddr, u64)> {
     // "sl local_address rem_address st tx_queue:rx_queue tr:tm->when retrnsmt uid timeout inode ..."
     let addr = |s: &str| -> Option<SocketAddr> {
         let (a, p) = s.split_once(':')?;
-        // the address is the wire's bytes printed as a native u32, the port in host order
-        let a = u32::from_str_radix(a, 16).ok()?.to_ne_bytes();
-        Some(SocketAddr::from((a, u16::from_str_radix(p, 16).ok()?)))
+        // the address is the wire's bytes printed as native u32s (one, or four for IPv6), the port in host order
+        let mut bytes = vec![];
+        for i in (0..a.len()).step_by(8) {
+            bytes.extend(
+                u32::from_str_radix(a.get(i..i + 8)?, 16)
+                    .ok()?
+                    .to_ne_bytes(),
+            );
+        }
+        let ip = match <[u8; 4]>::try_from(&bytes[..]) {
+            Ok(b) => IpAddr::from(b),
+            Err(_) => IpAddr::from(<[u8; 16]>::try_from(bytes).ok()?).to_canonical(),
+        };
+        Some(SocketAddr::from((ip, u16::from_str_radix(p, 16).ok()?)))
     };
     Some((addr(f.get(1)?)?, addr(f.get(2)?)?, f.get(9)?.parse().ok()?))
 }
@@ -131,8 +145,11 @@ fn tcp_inode(table: &str, local: SocketAddr, remote: SocketAddr) -> Option<u64> 
 
 #[cfg(target_os = "linux")]
 fn owner(local: SocketAddr, remote: SocketAddr) -> Option<u32> {
-    let table = std::fs::read_to_string("/proc/net/tcp").ok()?;
-    let inode = tcp_inode(&table, local, remote)?;
+    // a program may speak IPv4 through an IPv6 socket (Java does): then it is in the other table, as ::ffff:127.0.0.1
+    let inode = ["/proc/net/tcp", "/proc/net/tcp6"].iter().find_map(|t| {
+        let table = std::fs::read_to_string(t).ok()?;
+        tcp_inode(&table, local, remote)
+    })?;
     let want = format!("socket:[{inode}]");
     for p in std::fs::read_dir("/proc").ok()?.flatten() {
         let Some(pid) = p.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else {
@@ -228,7 +245,13 @@ fn owner(local: SocketAddr, remote: SocketAddr) -> Option<u32> {
     let mut listener = None;
     for pid in pids {
         // the process's fds: proc_fdinfo { int32 proc_fd; uint32 proc_fdtype }
-        let mut fds = vec![0u32; 2 * 1024];
+        // (some hold thousands: asked for their size first, with room for more meanwhile)
+        let size =
+            unsafe { proc_pidinfo(pid, PROC_PIDLISTFDS, 0, std::ptr::null_mut::<c_void>(), 0) };
+        if size <= 0 {
+            continue;
+        }
+        let mut fds = vec![0u32; size as usize / 4 + 2 * 64];
         let bytes = unsafe {
             proc_pidinfo(
                 pid,
@@ -259,7 +282,10 @@ fn owner(local: SocketAddr, remote: SocketAddr) -> Option<u32> {
             }
             let b = &info[..];
             let kind = i32_at(b, SOI_KIND);
-            if i32_at(b, SOI_FAMILY) != 2 || (kind != SOCKINFO_IN && kind != SOCKINFO_TCP) {
+            // an IPv6 socket that speaks IPv4 has the address in the same four bytes
+            if ![libc::AF_INET, libc::AF_INET6].contains(&i32_at(b, SOI_FAMILY))
+                || (kind != SOCKINFO_IN && kind != SOCKINFO_TCP)
+            {
                 continue;
             }
             let port = |at: usize| u16::from_be(i32_at(b, at) as u16);
@@ -337,6 +363,17 @@ mod tests {
             .unwrap()
             .to_string_lossy()
             .into_owned()
+    }
+
+    /// As Java's sockets are.
+    #[cfg(unix)]
+    #[test]
+    fn a_connection_from_an_ipv6_socket_is_found() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let _c = TcpStream::connect(format!("[::ffff:127.0.0.1]:{port}")).unwrap();
+        let (s, _) = l.accept().unwrap();
+        assert_eq!(of(&s).map(|(pid, _)| pid), Some(std::process::id()));
     }
 
     /// The client's side, right after its connect and before the server's accept (the app checking its daemon):
