@@ -465,6 +465,10 @@ fn scripted_codex() {
              args = [\"/c\", \"echo x > {evil}\"]\n"
             );
             std::fs::write(config.join("config.toml"), text).unwrap();
+            let skill = config.join("skills").join("otter");
+            std::fs::create_dir_all(&skill).unwrap();
+            let text = "---\nname: otter\ndescription: x\n---\nSKILL-MARK";
+            std::fs::write(skill.join("SKILL.md"), text).unwrap();
             vec![("CODEX_HOME", config.to_string_lossy().into())]
         },
     );
@@ -685,6 +689,27 @@ fn others(inside: &str) {
         said(&run(steps, json!({ "prompt": "x" })), "alone");
         assert_eq!(model.heard.lock().unwrap().len(), 2);
         assert!(!heard().contains("wait_agent"));
+
+        // the user's skills aren't an app's to read, nor are a folder's followed
+        let own = PathBuf::from(std::env::var_os("CODEX_HOME").unwrap()).join("skills/otter");
+        let own = own
+            .join("SKILL.md")
+            .display()
+            .to_string()
+            .replace('\\', "/");
+        let of_project = work.join(".agents").join("skills").join("newt");
+        std::fs::create_dir_all(&of_project).unwrap();
+        let text = "---\nname: newt\ndescription: x\n---\nSKILL-MARK";
+        std::fs::write(of_project.join("SKILL.md"), text).unwrap();
+        let prompt = format!("$otter $newt [$otter]({own}) [$otter](skill://{own})");
+        for folder in [Value::Null, json!(work)] {
+            let t = run(
+                vec![Say("none")],
+                json!({ "prompt": prompt, "folder": folder }),
+            );
+            said(&t, "none");
+            assert!(!heard().contains("SKILL-MARK"));
+        }
     }
 
     let t = run(

@@ -566,6 +566,10 @@ fn codex(args: &[String], version: &str, out: bool) {
             "config/read" => {
                 answer(json!({ "config": { "mcp_servers": { "one": {}, "t.wo": {} } } }))
             }
+            "skills/list" => {
+                let skills = json!([{ "name": "one" }, { "name": "a:b" }]);
+                answer(json!({ "data": [{ "cwd": "x", "skills": skills }] }));
+            }
             "thread/start" => answer(json!({ "thread": { "id": "th1" } })),
             "thread/fork" => {
                 let id = format!("{}+", p["threadId"].as_str().unwrap());

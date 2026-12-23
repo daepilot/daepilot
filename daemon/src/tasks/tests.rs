@@ -436,6 +436,8 @@ fn what_codex_is_told() {
     );
     let off = json!({ "one": { "enabled": false }, "t.wo": { "enabled": false } });
     assert_eq!(p["config"]["mcp_servers"], off);
+    let off = ["one", "a:b"].map(|n| json!({ "name": n, "enabled": false }));
+    assert_eq!(p["config"]["skills"]["config"], json!(off));
     assert_eq!(message(&a, "turn/start")["environments"], json!([]));
 
     let folder = temp();

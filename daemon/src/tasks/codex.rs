@@ -2,8 +2,9 @@
 //!
 //! What holds it, checked with 0.167.0 and a scripted model that tries to get out:
 //! - without an environment (`environments: []`) and with the features below off, no shell, patch or script runs, the
-//!   user's MCP servers don't start, and no instructions, skills or settings of a project count. A forked thread takes
-//!   an environment of its own, so each turn says it again
+//!   user's MCP servers don't start, and no instructions, skills or settings of a project count. A
+//!   forked thread takes an environment of its own, so each turn says it again
+//! - skills are switched off one by one: else `$name` in a prompt brings in the user's, or the folder's
 //! - its own AGENTS.md, the user's, is always there: no switch takes it out. With one, it isn't held to only answering
 //! - in a folder `untrusted` asks before each command, reading ones too. But the user's own rules (`rules/*.rules`) let
 //!   commands through, and outside Windows so does Codex for those it takes for harmless
@@ -38,12 +39,11 @@ const OFF: [&str; 12] = [
 ];
 /// Off for one that only answers.
 const SHELL: [&str; 3] = ["shell_tool", "unified_exec", "code_mode_host"];
-const SETTINGS: [&str; 6] = [
+const SETTINGS: [&str; 5] = [
     // (the features `multi_agent` leave it its tools for sub-agents)
     "agents.enabled=false",
     "project_doc_max_bytes=0",
     "web_search=\"disabled\"",
-    "skills.include_instructions=false",
     "notify=[]",
     "developer_instructions=\"\"",
 ];
@@ -210,7 +210,16 @@ impl Talk<'_> {
             .flat_map(|s| s.keys())
             .map(|name| (name.clone(), json!({ "enabled": false })))
             .collect();
-        let mut config = json!({ "mcp_servers": off });
+        // a skill comes into the conversation when the prompt has its name, whatever else is off
+        let ask = json!({ "cwds": [folder], "forceReload": true });
+        let found = self.call("skills/list", ask)?;
+        let lists = found["data"].as_array().into_iter().flatten();
+        let skills: Vec<Value> = lists
+            .flat_map(|l| l["skills"].as_array().into_iter().flatten())
+            .map(|s| json!({ "name": s["name"], "enabled": false }))
+            .collect();
+        let skills = json!({ "include_instructions": false, "config": skills });
+        let mut config = json!({ "mcp_servers": off, "skills": skills });
         let mut params =
             json!({ "cwd": folder, "approvalPolicy": "untrusted", "sandbox": "read-only" });
         if self.job.folder.is_some() {
