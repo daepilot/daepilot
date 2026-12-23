@@ -187,7 +187,13 @@ fn reply(server: &Server, conn: &Conn, id: Option<&Value>, answer: &Answer) {
 }
 
 /// What follows an answer that is queued.
-fn answered(server: &Server, conn: &Conn, module: Option<usize>, method: &str, answer: &Answer) {
+fn answered(
+    server: &Arc<Server>,
+    conn: &Conn,
+    module: Option<usize>,
+    method: &str,
+    answer: &Answer,
+) {
     let (Ok(result), Some(who)) = (answer, conn.caller()) else {
         return;
     };
@@ -200,6 +206,7 @@ fn answered(server: &Server, conn: &Conn, module: Option<usize>, method: &str, a
             .iter()
             .for_each(|m| guard(server, "came", || m.came(who))),
         (None, "daemon.stop") if server.stop_asked.load(Ordering::SeqCst) => server.stop_now(),
+        (None, "daemon.stop") => server.watch(),
         _ => {}
     }
 }

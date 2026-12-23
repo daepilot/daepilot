@@ -114,6 +114,8 @@ describe("against the real daemon and relay", { skip: unready }, () => {
 
   test("a task in a folder is approved, and refused, from a paired device", async () => {
     const { daepilot, device } = await phone();
+    // Only what is asked once it is connected comes as an event.
+    await device.tasks();
     const waiting: string[][] = [];
     device.approvals.onWaiting((all) => waiting.push(all.map(({ id }) => id)));
     const input = { file_path: "notes.txt", content: "x" };

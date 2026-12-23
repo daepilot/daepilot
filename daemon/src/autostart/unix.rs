@@ -162,7 +162,14 @@ impl Entry<'_> {
     }
 
     pub fn on(&self) -> Result<()> {
-        self.program()?;
+        let program = self.program()?;
+        let unit = matches!(self.place.kind, Kind::Unit(_));
+        if unit && text(&program)?.contains(['\'', '"', '\\']) {
+            let program = program.display();
+            return Err(Error::other(format!(
+                "systemd starts no program with quotes or a backslash in its path: {program}"
+            )));
+        }
         if self.is_on()? {
             return Ok(());
         }
@@ -245,6 +252,7 @@ fn kind(desktop: bool, active: &dyn Fn(&str) -> bool) -> Kind {
 mod tests {
     use super::*;
     use crate::autostart::tests::place_in;
+    use crate::server::tests::Home;
 
     const HOME: &str = r#"/home/a b/50% <&> "c" $d\e"#;
 
@@ -275,6 +283,18 @@ mod tests {
             )),
             "{desktop}"
         );
+    }
+
+    /// systemd would leave the unit out at the next login, and only its log would say so.
+    #[test]
+    fn what_systemd_wouldnt_start_is_an_error() {
+        let (home, system) = (Home::new(), Home::new());
+        let mut place = place_in(&system.0);
+        place.kind = Kind::Unit(LOGIN);
+        let odd = home.0.join("it's");
+        let entry = Entry::new(&odd, place);
+        assert!(entry.on().unwrap_err().to_string().contains("it's"));
+        assert!(!entry.is_on().unwrap());
     }
 
     #[test]

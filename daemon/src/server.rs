@@ -176,13 +176,17 @@ impl Server {
     }
 
     /// `restart`: until nothing runs the daemon goes on as before, new work included. That may take hours.
-    fn stop_when_idle(self: &Arc<Self>, restart: bool) {
+    fn stop_when_idle(&self, restart: bool) {
         if restart {
             self.restart_asked.store(true, Ordering::SeqCst);
         } else {
             self.drain_asked.store(true, Ordering::SeqCst);
             self.draining.store(true, Ordering::SeqCst);
         }
+    }
+
+    /// Does what `stop_when_idle` was told, once who asked has its answer: an idle daemon is gone at once.
+    fn watch(self: &Arc<Self>) {
         if self.watched.swap(true, Ordering::SeqCst) {
             return;
         }

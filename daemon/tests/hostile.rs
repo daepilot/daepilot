@@ -8,7 +8,7 @@ use daepilot::server::{Daemon, Limits, Options, serve};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Says yes, or thinks for as long as somebody waits.
 #[derive(Default)]
@@ -125,10 +125,12 @@ fn who_leaves_is_not_written_to_for_long() {
     let mut c = t.home.app("one", json!([]));
     let mut from = c.socket.try_clone().unwrap();
     let slow = std::thread::spawn(move || {
-        let mut buf = vec![0; 30_000];
-        while from.read(&mut buf).is_ok_and(|n| n > 0) {
+        let (mut buf, mut all) = (vec![0; 30_000], 0);
+        while let Ok(n @ 1..) = from.read(&mut buf) {
+            all += n;
             std::thread::sleep(Duration::from_millis(20));
         }
+        all
     });
     let method = "x".repeat(100_000);
     for _ in 0..200 {
@@ -137,13 +139,10 @@ fn who_leaves_is_not_written_to_for_long() {
     c.socket
         .write_all(&[0x88, 0x82, 0, 0, 0, 0, 0x03, 0xE8])
         .unwrap();
-    let begun = Instant::now();
-    slow.join().unwrap();
-    assert!(
-        begun.elapsed() < Duration::from_secs(4),
-        "{:?}",
-        begun.elapsed()
-    );
+    // by what came, not by when it was over: the system still hands on what it has when the daemon let go, on Linux some
+    // megabytes
+    let came = slow.join().unwrap();
+    assert!(came < 200 * method.len() * 3 / 4, "{came}");
 }
 
 #[test]

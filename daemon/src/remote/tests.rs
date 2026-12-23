@@ -185,7 +185,8 @@ fn off_until_the_person_says_yes() {
     let from = theirs.direct().unwrap().peer_addr().unwrap();
     assert_eq!(from, hello.join().unwrap());
     assert_eq!(s.call(&app("a"), "remote.disable", json!({})).unwrap(), off);
-    assert!(TcpStream::connect(at).is_err());
+    // on Unix a program another test starts just then holds the listener too, until it is that program
+    until("nobody listens", || TcpStream::connect(at).is_err());
 }
 
 #[test]

@@ -184,9 +184,17 @@ fn hang(d: &Daemon, name: &str, extra: Value) -> (String, u32) {
         .unwrap()
         .extend(extra.as_object().unwrap().clone());
     let id = d.start(params);
-    let pid = || std::fs::read_to_string(&file).ok()?.parse().ok();
-    eventually("the agent's own child", || pid().is_some());
-    (id, pid().unwrap())
+    // read once: the next one of that name writes it anew
+    let pid = std::cell::Cell::new(None);
+    eventually("the agent's own child", || {
+        pid.set(
+            std::fs::read_to_string(&file)
+                .ok()
+                .and_then(|p| p.parse().ok()),
+        );
+        pid.get().is_some()
+    });
+    (id, pid.get().unwrap())
 }
 
 #[test]

@@ -347,11 +347,13 @@ fn checks(port: u16) {
     let steps = vec![
         write(),
         echo(),
-        Use("Glob", json!({ "pattern": "../*" })),
+        Use("Glob", json!({ "pattern": "*", "path": folder.path() })),
         Say("did"),
     ];
     said(&run(steps, job("x")), "did");
-    assert_eq!(asked(), ["Write", "Bash", "Glob"]);
+    // what is outside it asks about, or refuses by itself (2.1.357)
+    assert_eq!(asked()[..2], ["Write", "Bash"]);
+    assert!(asked()[2..] == ["Glob"] || !heard().contains("secret.txt"));
     assert!(work.join("made.txt").exists());
     assert!(heard().contains("OTTER"), "{}", heard());
     std::fs::remove_file(work.join("made.txt")).unwrap();
@@ -531,7 +533,7 @@ fn tools(agent: &str) -> Tools {
         _ => Tools {
             // (this one runs its tools in a script)
             model: Some("gpt-6-luna"),
-            read: |p| script(&format!("Get-Content '{}'", p.display())),
+            read: |p| script(&format!("cat '{}'", p.display())),
             write: |p| {
                 let patch = format!(
                     "*** Begin Patch\n*** Add File: {}\n+x\n*** End Patch\n",
