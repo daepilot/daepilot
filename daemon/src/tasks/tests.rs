@@ -1413,6 +1413,7 @@ fn apps_take_turns() {
         },
         order: 0,
         asked: 0,
+        continues: None,
         job: None,
         run: Run::new(app, id, d.events.clone(), d.person.clone()),
     };
@@ -1618,6 +1619,30 @@ fn old_and_many_tasks_go() {
     assert_eq!(files(), KEPT_MAX + 1);
     d.run(json!({ "prompt": "say new", "agent": "pi" }));
     eventually("one goes for the new one", || files() == KEPT_MAX + 2);
+}
+
+#[test]
+fn what_a_waiting_task_continues_is_kept_for_it() {
+    let d = daemon();
+    let first = d.run(json!({ "prompt": "say kept", "agent": "pi" })).id;
+    let pid = d.home.path().join("pid");
+    let hang = json!({ "prompt": format!("hang {}", pid.display()), "agent": "pi" });
+    let busy: Vec<String> = (0..RUNNING_MAX).map(|_| d.start(hang.clone())).collect();
+    let long_ago = now() - KEPT_MS - 1000;
+    let age =
+        |st: &mut State| st.entries.get_mut(&first).unwrap().record.task.ended_at = Some(long_ago);
+    age(&mut d.tasks.lock());
+    let next = d.start(json!({ "prompt": "history", "continue": first }));
+    let listed = |id: &str| {
+        let all = d.call("task.list", json!({})).unwrap()["tasks"].clone();
+        all.as_array().unwrap().iter().any(|t| t["id"] == id)
+    };
+    assert!(listed(&first));
+    for id in &busy {
+        d.call("task.cancel", json!({ "id": id })).unwrap();
+    }
+    assert_eq!(d.task(&next).text.as_deref(), Some("say kept "));
+    assert!(!listed(&first) && listed(&next), "nobody needs it any more");
 }
 
 #[test]

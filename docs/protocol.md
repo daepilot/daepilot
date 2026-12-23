@@ -154,7 +154,7 @@ Events, to attached connections:
 - `agent.list` starts programs, so what it finds counts for 20 s. `version` and `loggedIn` are null when an agent doesn't say in time; a version it said earlier stays.
 - With `schema`, `data` is checked against it by the daemon. An answer that doesn't match is asked for once more, then `bad_answer`; so is one whose check takes longer than 5 s.
 - `continue` goes on from an earlier task that is `done`, with the same agent and the same `folder`. `model` and `system` stay unless they are given, `schema` doesn't. The earlier task can be continued again, from where it ended (`grok`, `kimi`, `mistral-vibe`, `droid` and `hermes` have one conversation that only gets longer).
-- An ended task's answer is kept 30 days, at most 200 per app.
+- An ended task's answer is kept 30 days, at most 200 per app. One that a queued or running task continues stays until that has ended.
 - Tasks go on when the app is closed. At most 4 run at a time over all apps; the rest are queued. A place that gets free goes to the app with the fewest running, then to the one whose last turn is longest ago. A device counts as its app, an extension as itself.
 - An app may have 200 tasks and 32 MB of prompts and schemas that aren't done yet; one more is `invalid`. `system` is at most 256 KB.
 - A task that was running when the daemon stopped is `failed` with `interrupted`.

@@ -89,6 +89,8 @@ struct Entry {
     order: u64,
     /// what was asked, in bytes
     asked: usize,
+    /// the task whose conversation it goes on with
+    continues: Option<String>,
     /// while it is queued
     job: Option<Box<Job>>,
     run: Arc<Run>,
@@ -193,6 +195,7 @@ impl Tasks {
                 record,
                 order: state.count,
                 asked: 0,
+                continues: None,
                 job: None,
                 run,
             };
@@ -401,6 +404,10 @@ impl Tasks {
             return Err(Failure::new(ErrorKind::Draining, "the daemon is stopping"));
         }
         room(&st, &who.app, asked)?;
+        // (it may have been tidied up while the user was asked)
+        if let Some(before) = &ask.continues {
+            own(&st, &who.app, before)?;
+        }
         st.count += 1;
         let task = Task {
             id: id.clone(),
@@ -420,6 +427,7 @@ impl Tasks {
             },
             order: st.count,
             asked,
+            continues: ask.continues,
             job: Some(job),
             run: Run::new(&who.app, &id, self.out.clone(), self.approver.clone()),
         };
@@ -604,8 +612,10 @@ impl Tasks {
         own.into_iter().map(Entry::task).collect()
     }
 
-    /// Drops an app's ended tasks that are too many or too old.
+    /// Drops an app's ended tasks that are too many or too old, but none that one that hasn't ended goes on with.
     fn prune(&self, st: &mut State, app: &str) {
+        let open = st.entries.values().filter(|e| !e.ended());
+        let needed: HashSet<&String> = open.filter_map(|e| e.continues.as_ref()).collect();
         let mut ended: Vec<_> = st
             .entries
             .values()
@@ -616,7 +626,8 @@ impl Tasks {
         let gone = ended
             .iter()
             .enumerate()
-            .filter(|(i, e)| *i >= KEPT_MAX || e.record.task.ended_at < Some(old));
+            .filter(|(i, e)| *i >= KEPT_MAX || e.record.task.ended_at < Some(old))
+            .filter(|(_, e)| !needed.contains(&e.record.task.id));
         let gone: Vec<String> = gone.map(|(_, e)| e.record.task.id.clone()).collect();
         for id in gone {
             st.entries.remove(&id);
