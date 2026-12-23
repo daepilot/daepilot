@@ -44,6 +44,8 @@ pub struct Site {
     limits: Limits,
     /// its private addresses
     pub ips: Arc<Mutex<Vec<IpAddr>>>,
+    /// its Tailscale addresses
+    pub tailnet: Arc<Mutex<Vec<IpAddr>>>,
     /// calls of `test.echo`
     pub calls: Arc<AtomicUsize>,
     /// app `one`'s
@@ -57,6 +59,7 @@ impl Site {
             daemon: None,
             limits,
             ips: Arc::new(Mutex::new(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)])),
+            tailnet: Arc::default(),
             calls: Arc::default(),
             token: String::new(),
             home: Home::new(),
@@ -68,14 +71,15 @@ impl Site {
 
     pub fn start(&mut self) {
         let (calls, ips) = (self.calls.clone(), self.ips.clone());
+        let tailnet = self.tailnet.clone();
         let modules = move |ctx: Ctx, accept: Accept| {
             let echo = Arc::new(Echo(calls, ctx.clone()));
             let processes = Processes::new(ctx.clone());
             let quick = Duration::from_millis(5);
             let around = Around {
                 tailscale: Range {
-                    find: Box::new(Vec::new),
-                    of_it: |_| false,
+                    find: Box::new(move || tailnet.lock().unwrap().clone()),
+                    of_it: |ip| ip.is_loopback(),
                 },
                 lan: Range {
                     find: Box::new(move || ips.lock().unwrap().clone()),

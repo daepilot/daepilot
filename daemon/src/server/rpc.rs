@@ -4,7 +4,7 @@ use super::apps::{NAME_MAX, valid_id, valid_name};
 use super::hub::Conn;
 use super::ws::{self, End, Message};
 use super::{Server, VERSION, files, lock, spawn};
-use crate::module::{Caller, Kind, Opens, Outbox, Question, Who};
+use crate::module::{Caller, Kind, Opens, Outbox, Question, Way, Who};
 use crate::{peer, safe};
 use daepilot_protocol::{ErrorKind, Failure, Grant, PROTOCOL};
 use serde::Deserialize;
@@ -23,7 +23,7 @@ const BEFORE_HELLO: [&str; 4] = ["daemon.prove", "hello", "app.register", "devic
 const NEW_WORK: [&str; 3] = ["process.start", "task.run", "extension.start"];
 
 /// Connections waiting for their `hello`, by `Way`, and the largest message of one.
-const STRANGERS_MAX: [usize; 3] = [256, 32, 32];
+const STRANGERS_MAX: [usize; 4] = [256, 32, 32, 32];
 const STRANGER_MESSAGE_MAX: usize = 64 * 1024;
 /// Connections of one app, one device, one extension: each has threads and a queue.
 const CONNECTIONS_MAX: usize = 64;
@@ -53,15 +53,6 @@ impl Read for From<'_> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         self.0.receive(buf)
     }
-}
-
-/// Where a connection comes from. Counted apart: strangers of one don't keep out those of another.
-#[derive(Clone, Copy, PartialEq)]
-pub enum Way {
-    /// this computer, any user of it
-    Here,
-    Network,
-    Relay,
 }
 
 /// Serves a connection until it ends. `opens` makes its handshake.

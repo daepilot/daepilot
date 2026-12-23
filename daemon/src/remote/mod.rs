@@ -25,7 +25,8 @@
 //!   connected, how much is sent and when; how long pieces are and how they come tells something of what is done.
 //!   Like anybody who knows the daemon's key, they can call it: use up the 5 tries so that a code must be made again,
 //!   and take the 32 places for who hasn't said hello through a relay. They can also hold back everything
-//! - somebody in the same network, likewise. They also see that this computer runs daepilot
+//! - somebody in the same private network, who can take the 32 places for who hasn't said hello from there, and sees
+//!   that this computer runs daepilot
 //!
 //! With `lan` it's any private network the computer joins, a café's too. How sure it is that an address is
 //! Tailscale's: see tailscale.rs. Grants an app loses are gone for a connected device at its next `hello`.
@@ -379,13 +380,13 @@ impl Remote {
 
     fn let_in(&self, socket: TcpStream, tailscale: bool) {
         let Ok(key) = self.key() else { return };
-        let serves = if tailscale {
-            Serves::Both
+        let (way, serves) = if tailscale {
+            (Way::Tailscale, Serves::Both)
         } else {
-            Serves::Sealed
+            (Way::Private, Serves::Sealed)
         };
         (self.accept)(
-            false,
+            way,
             Box::new(move |max| {
                 let line = Line::new(socket, max)?;
                 let (sealed, rest) = ws::accept(&line, serves)?;

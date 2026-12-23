@@ -7,6 +7,7 @@
 use super::key::{self, Key};
 use super::sealed::Sealed;
 use super::{Remote, State};
+use crate::module::Way;
 use crate::safe;
 use crate::server::files;
 use crate::server::line::{Line, Reads, Transport};
@@ -304,7 +305,7 @@ impl Remote {
         let Some(dial) = Dial::new(dials) else { return };
         let (url, path, key) = (url.clone(), format!("/v1/accept/{id}"), key.clone());
         (self.accept)(
-            true,
+            Way::Relay,
             Box::new(move |max| {
                 let line = url.dial(&path, max)?;
                 let sealed = Sealed::answer(line, &key, true)?;
