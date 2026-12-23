@@ -53,5 +53,5 @@ Then an app turns it on with `remote.enable {"relay": "wss://relay.example.com",
 - `GET /healthz` answers `ok`.
 - Once a minute it prints how many daemons and devices are connected, if that changed.
 - On Ctrl+C or `SIGTERM` it closes all connections and ends within 5 seconds. Computers and phones connect again by themselves.
-- Ten thousand quiet connections took about 40 MB of memory in a test (without a certificate of its own, and without what the system itself needs for each). Each connection is an open file: raise the limit (`ulimit -n`, `LimitNOFILE` in systemd) to more than the connections you expect.
+- Ten thousand quiet connections took about 40 MB of memory in a test (without a certificate of its own, and without what the system itself needs for each). Each connection is an open file. It takes as many as the system lets it have (`ulimit -Hn`, `LimitNOFILE` in systemd, `--ulimit nofile` in Docker): make that more than the connections you expect.
 - One relay is one process. Two of them behind one name don't know of each other's daemons.

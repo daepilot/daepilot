@@ -449,6 +449,22 @@ fn it_says_goodbye() {
     assert!(TcpStream::connect(at).is_err());
 }
 
+/// systemd and Docker end it with SIGTERM, and a shell or systemd starts it with fewer files than it may have.
+#[cfg(unix)]
+#[test]
+fn started_and_ended_as_a_service() {
+    let line = r#"ulimit -Sn 64 && exec "$0" --listen 127.0.0.1:0"#;
+    let mut sh = std::process::Command::new("/bin/sh");
+    let relay = Running::by(sh.args(["-c", line, env!("CARGO_BIN_EXE_daepilot-relay")]));
+    let _many: Vec<TcpStream> = (0..100).map(|_| held(&relay, "x")).collect();
+    let me = Daemon::new();
+    let mut line = me.line(&relay.url(), me.hello()).ok().unwrap();
+    let begun = Instant::now();
+    assert_eq!(relay.end(), Some(0));
+    assert_eq!(line.closed(), Some(1001));
+    assert!(begun.elapsed() < Duration::from_secs(8));
+}
+
 /// Even when the relay mixes them up.
 #[test]
 fn a_device_reaches_only_its_own_daemon() {

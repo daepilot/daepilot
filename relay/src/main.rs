@@ -1,6 +1,6 @@
 //! `daepilot-relay`: its command line.
 
-use daepilot_relay::{Options, serve, tls};
+use daepilot_relay::{Options, serve, tell, tls};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -98,6 +98,26 @@ fn set(c: &mut Command, name: &str, value: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Every connection is an open file. Most systems let a program have many, but start it with 1024 for the sake of old
+/// ones.
+#[cfg(unix)]
+fn more_files() {
+    // SAFETY: a limit of this process, raised no further than it may
+    unsafe {
+        let mut files: libc::rlimit = std::mem::zeroed();
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut files) == 0 {
+            // macOS says "no limit" and takes no more than the second
+            let now = files.rlim_cur;
+            for most in [files.rlim_max, files.rlim_max.min(10240)] {
+                files.rlim_cur = most.max(now);
+                if libc::setrlimit(libc::RLIMIT_NOFILE, &files) == 0 {
+                    break;
+                }
+            }
+        }
+    }
+}
+
 /// Ctrl+C, or whatever the system says when it wants a program to stop.
 async fn asked_to_stop() {
     #[cfg(unix)]
@@ -124,6 +144,8 @@ async fn asked_to_stop() {
 
 #[tokio::main]
 async fn run(c: Command) -> Result<(), String> {
+    #[cfg(unix)]
+    more_files();
     let tls = match (&c.cert, &c.key) {
         (Some(cert), Some(key)) => Some(tls(cert, key).map_err(|e| e.to_string())?),
         _ => None,
@@ -132,9 +154,9 @@ async fn run(c: Command) -> Result<(), String> {
         .await
         .map_err(|e| format!("can't listen on {}: {e}", c.listen))?;
     let at = listener.local_addr().map_err(|e| e.to_string())?;
-    println!("listening on {at}");
+    tell(&format!("listening on {at}"));
     serve(listener, c.options, tls, asked_to_stop()).await;
-    println!("stopped");
+    tell("stopped");
     Ok(())
 }
 

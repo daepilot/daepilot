@@ -25,9 +25,12 @@ impl Running {
     }
 
     pub fn on(listen: &str, args: &[&str]) -> Running {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_daepilot-relay"))
-            .args(["--listen", listen])
-            .args(args)
+        let mut relay = Command::new(env!("CARGO_BIN_EXE_daepilot-relay"));
+        Running::by(relay.args(["--listen", listen]).args(args))
+    }
+
+    pub fn by(command: &mut Command) -> Running {
+        let mut child = command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .spawn()
@@ -51,6 +54,14 @@ impl Running {
 
     pub fn id(&self) -> u32 {
         self.child.id()
+    }
+
+    /// `kill <pid>`: its exit code.
+    #[cfg(unix)]
+    pub fn end(mut self) -> Option<i32> {
+        let id = self.id().to_string();
+        assert!(Command::new("kill").arg(id).status().unwrap().success());
+        self.child.wait().unwrap().code()
     }
 
     /// Gone without a word, as in a crash.
