@@ -1,0 +1,233 @@
+import {
+  connectDevice,
+  DaepilotError,
+  pair,
+  type Answer,
+  type Approval,
+  type Device,
+  type Pairing,
+  type TaskInfo,
+} from "@daepilot/sdk/device";
+
+/** Good enough for a test page. Any script of this origin can read it: a real app keeps the token somewhere better. */
+const STORED = "daepilot-pairing";
+/** A question that just appeared under the finger isn't answered by a tap meant for what was there. */
+const SETTLE_MS = 600;
+
+const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
+const say = (error: unknown) => (error instanceof DaepilotError ? error.message : String(error));
+
+function make(tag: string, className: string, text = ""): HTMLElement {
+  const element = document.createElement(tag);
+  element.className = className;
+  element.textContent = text;
+  return element;
+}
+
+let device: Device | undefined;
+
+// --- pairing ---
+
+const pairForm = $<HTMLFormElement>("pair");
+const link = $<HTMLTextAreaElement>("link");
+const deviceName = $<HTMLInputElement>("name");
+deviceName.value = /iPhone|iPad|Android|Windows|Mac|Linux/.exec(navigator.userAgent)?.[0] ?? "Browser";
+
+function showPairing(why = ""): void {
+  void device?.close();
+  device = undefined;
+  $("app").hidden = true;
+  pairForm.hidden = false;
+  $("state").textContent = "Not paired";
+  $("pair-error").textContent = why;
+}
+
+pairForm.onsubmit = async (event) => {
+  event.preventDefault();
+  const button = pairForm.querySelector("button")!;
+  button.disabled = true;
+  $("pair-error").textContent = "";
+  try {
+    const pairing = await pair(link.value, { name: deviceName.value });
+    localStorage.setItem(STORED, JSON.stringify(pairing));
+    link.value = "";
+    showApp(pairing);
+  } catch (error) {
+    const used = error instanceof DaepilotError && error.kind === "unauthorized";
+    $("pair-error").textContent = used ? "This link was used already, or is too old." : say(error);
+  } finally {
+    button.disabled = false;
+  }
+};
+
+// --- connection ---
+
+function showApp(pairing: Pairing): void {
+  pairForm.hidden = true;
+  $("app").hidden = false;
+  $("state").textContent = "Connecting";
+  $("approval-list").replaceChildren();
+  $("task-list").replaceChildren();
+  $("answer").textContent = "";
+
+  const mine = (device = connectDevice(pairing));
+  mine.onState((state, why) => {
+    if (mine !== device) return;
+    if (state === "connected") {
+      $("state").textContent = "Connected";
+      void showTasks(mine);
+      void showApprovals(mine);
+    } else if (state === "connecting") {
+      $("state").textContent = why ? `Connecting: ${why.message}` : "Connecting";
+    } else if (why?.kind === "unauthorized") {
+      localStorage.removeItem(STORED);
+      showPairing("The computer no longer knows this device. Pair it again.");
+    } else {
+      $("state").textContent = `Not connected: ${why?.message}`;
+    }
+  });
+  mine.approvals.onRequested((approval) => addApproval(mine, approval));
+  mine.approvals.onResolved((id, choice) => settle(id, choice));
+}
+
+const resume = () => document.visibilityState === "visible" && device?.resume();
+document.addEventListener("visibilitychange", resume);
+window.addEventListener("online", resume);
+
+$("forget").onclick = () => {
+  localStorage.removeItem(STORED);
+  showPairing();
+};
+
+// --- approvals ---
+
+const SAID = { allow: "Allowed", always: "Always allowed", deny: "Denied", withdrawn: "No longer asked" };
+const rowOf = (id: string) => [...$("approval-list").children].find((row) => (row as HTMLElement).dataset.id === id);
+
+async function showApprovals(from: Device): Promise<void> {
+  const waiting = await from.approvals.list().catch(() => []);
+  if (from !== device) return;
+  $("approval-list").replaceChildren();
+  $("approvals").hidden = true;
+  for (const approval of waiting) addApproval(from, approval);
+}
+
+function addApproval(from: Device, { id, tool, input, canAlways }: Approval): void {
+  if (rowOf(id)) return;
+  const row = make("li", "");
+  row.dataset.id = id;
+  const buttons = make("div", "buttons");
+  const button = (text: string, choice: Answer) => {
+    const one = make("button", "", text) as HTMLButtonElement;
+    one.type = "button";
+    one.disabled = true;
+    setTimeout(() => (one.disabled = false), SETTLE_MS);
+    one.onclick = async () => {
+      try {
+        await from.approvals.answer(id, choice);
+        settle(id, choice);
+      } catch (error) {
+        buttons.replaceChildren(make("p", "error", say(error)));
+      }
+    };
+    buttons.append(one);
+  };
+  button("Allow", "allow");
+  if (canAlways) button("Always", "always");
+  button("Deny", "deny");
+  const shown = typeof input === "string" ? input : JSON.stringify(input, null, 2);
+  row.append(make("div", "", tool), make("pre", "", shown), buttons);
+  $("approval-list").append(row);
+  $("approvals").hidden = false;
+}
+
+/** The row stays as high as it is, so that the next one's buttons don't move under the finger. */
+function settle(id: string, choice: keyof typeof SAID): void {
+  rowOf(id)?.querySelector(".buttons")?.replaceChildren(make("p", "quiet", SAID[choice]));
+}
+
+// --- tasks ---
+
+const runForm = $<HTMLFormElement>("run");
+const stop = $<HTMLButtonElement>("stop");
+
+runForm.onsubmit = async (event) => {
+  event.preventDefault();
+  if (!device) return;
+  const from = device;
+  const run = runForm.querySelector("button")!;
+  const answer = $("answer");
+  const folder = $<HTMLInputElement>("folder").value.trim();
+  run.disabled = true;
+  answer.textContent = $("run-error").textContent = "";
+  try {
+    const task = await from.run($<HTMLTextAreaElement>("prompt").value, folder ? { folder } : {});
+    stop.disabled = false;
+    stop.onclick = () => void task.cancel();
+    void showTasks(from);
+    task.onText((text, at) => (answer.textContent = answer.textContent!.slice(0, at) + text));
+    answer.textContent = await task.result();
+  } catch (error) {
+    if (from === device) $("run-error").textContent = say(error);
+  } finally {
+    run.disabled = false;
+    stop.disabled = true;
+    void showTasks(from);
+  }
+};
+
+/** Running tasks somebody here waits for already, to show their end. */
+const followed = new Set<string>();
+
+async function showTasks(from: Device): Promise<void> {
+  const tasks = await from.tasks().catch(() => undefined);
+  if (from !== device || !tasks) return;
+  const list = $("task-list");
+  const open = new Set([...list.querySelectorAll("details[open]")].map((d) => (d as HTMLElement).dataset.id));
+  $("no-tasks").hidden = tasks.length > 0;
+  list.replaceChildren(...tasks.map((task) => taskRow(task, open.has(task.id))));
+  for (const { id, state } of tasks) {
+    if ((state !== "running" && state !== "queued") || followed.has(id)) continue;
+    followed.add(id);
+    const ended = () => {
+      followed.delete(id);
+      if (from === device && from.state !== "ended") void showTasks(from);
+    };
+    from.task(id).result().then(ended, ended);
+  }
+}
+
+function taskRow({ id, state, createdAt, text, error }: TaskInfo, open: boolean): HTMLElement {
+  const details = make("details", "") as HTMLDetailsElement;
+  details.dataset.id = id;
+  details.open = open;
+  const summary = make("summary", "");
+  const time = new Date(createdAt).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
+  const all = error?.message ?? text ?? "";
+  summary.append(make("span", "quiet", time), make("span", "first", all.trim().split("\n")[0]), make("span", "quiet", state));
+  details.append(summary, make("div", "text", all));
+  const row = make("li", "");
+  row.append(details);
+  return row;
+}
+
+// --- start ---
+
+function start(): void {
+  const invited = location.hash.slice(1);
+  const stored = localStorage.getItem(STORED);
+  if (invited) {
+    // Out of the address bar and the history. It is only filled in: a link from a stranger must not pair by itself.
+    history.replaceState(null, "", location.pathname);
+    link.value = invited;
+    showPairing();
+  } else if (stored) {
+    showApp(JSON.parse(stored));
+  } else {
+    showPairing();
+  }
+}
+
+// A link opened while the page is already there.
+window.addEventListener("hashchange", start);
+start();

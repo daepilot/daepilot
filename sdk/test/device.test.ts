@@ -159,6 +159,12 @@ test("another daemon at the address learns nothing", async () => {
   assert.deepEqual(other.seen, []);
 });
 
+test("a key that anybody could answer for", async () => {
+  const key = "A".repeat(43);
+  await assert.rejects(pair({ ...daemon.invite("ide", ["run"]), key }, phone), { kind: "disconnected" });
+  assert.deepEqual(daemon.seen, []);
+});
+
 test("the plain address is never used: its token would be readable", async () => {
   const pairing = await paired([daemon.url]);
   const device = connected(pairing);
@@ -366,6 +372,7 @@ test("a device that is no longer paired", async () => {
 
 test("asked before the daemon can be reached, answered when it is", async () => {
   const pairing = await paired();
+  daemon.port = Number(new URL(daemon.url).port);
   await daemon.stop();
   const device = connected(pairing);
   const tasks = device.tasks();

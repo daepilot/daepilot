@@ -82,6 +82,8 @@ export class FakeDaemon {
   keys = generateKeyPairSync("x25519");
   /** Every address a device came to. */
   paths: string[] = [];
+  /** Where the next start listens. 0: anywhere. */
+  port = 0;
   /** The relay hangs up on a device with this code. */
   relayCloses: number | undefined;
   #codes = new Map<string, { app: string; grants: Grant[] }>();
@@ -89,8 +91,6 @@ export class FakeDaemon {
   #approvals = new Map<string, { app: string; approval: Approval; choice?: Choice; waiting: Set<() => void> }>();
   #conns = new Set<Conn>();
   #server: WebSocketServer | undefined;
-  /** The same after a restart, for the devices. */
-  #port = 0;
   #starter: Server | undefined;
   #requests = new Map<number, (answer: any) => void>();
   #ids = 0;
@@ -155,11 +155,10 @@ export class FakeDaemon {
   async start(): Promise<void> {
     if (this.#server) return;
     this.starts++;
-    const server = new WebSocketServer({ host: "127.0.0.1", port: this.#port, maxPayload: 16 * 1024 * 1024 });
+    const server = new WebSocketServer({ host: "127.0.0.1", port: this.port, maxPayload: 16 * 1024 * 1024 });
     await once(server, "listening");
     this.#server = server;
-    this.#port = (server.address() as AddressInfo).port;
-    server.shouldHandle = ({ url }) => url === "/v1" || url === "/v1/sealed" || `ws://127.0.0.1:${this.#port}${url}` === this.relayUrl;
+    server.shouldHandle = ({ url }) => ["/v1", "/v1/sealed", new URL(this.relayUrl).pathname].includes(url!);
     server.on("connection", (socket, request) => {
       const plain = request.url === "/v1";
       if (plain && request.headers.origin) return socket.terminate();

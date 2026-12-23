@@ -33,6 +33,7 @@ export class Sealed implements Wire {
   onclose: Wire["onclose"] = null;
   #ws: WebSocket;
   #handshake: Initiator;
+  #decoder = new TextDecoder("utf-8", { fatal: true });
   #send: Cipher | undefined;
   #receive: Cipher | undefined;
   #parts: Uint8Array[] = [];
@@ -55,7 +56,11 @@ export class Sealed implements Wire {
     ws.binaryType = "arraybuffer";
     ws.onopen = () => {
       this.why = `what answers at ${url} is not the computer this was paired with`;
-      ws.send(this.#handshake.start());
+      try {
+        ws.send(this.#handshake.start());
+      } catch {
+        this.#end();
+      }
     };
     ws.onmessage = ({ data }) => {
       let text: string | undefined;
@@ -127,7 +132,7 @@ export class Sealed implements Wire {
     if (this.#size > MAX_FRAME) throw new Error("too large");
     if (part.length) this.#parts.push(part);
     if (type === PART) return undefined;
-    const text = new TextDecoder("utf-8", { fatal: true }).decode(joined(this.#parts, this.#size));
+    const text = this.#decoder.decode(joined(this.#parts, this.#size));
     this.#parts = [];
     this.#size = 0;
     return text;

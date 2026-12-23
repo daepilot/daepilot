@@ -12,9 +12,10 @@ beforeEach(async () => void (daemon = await FakeDaemon.create()));
 afterEach(() => daemon.remove());
 
 function run(example: string, ...args: string[]) {
+  const file = example === "phone" ? "host.ts" : "main.ts";
   const cwd = join(daemon.home, "cwd");
   mkdirSync(cwd, { recursive: true });
-  const main = fileURLToPath(new URL(`../../examples/${example}/main.ts`, import.meta.url));
+  const main = fileURLToPath(new URL(`../../examples/${example}/${file}`, import.meta.url));
   const useSrc = new URL("./use-src.mjs", import.meta.url).href;
   const child = spawn(process.execPath, ["--import", useSrc, main, ...args], { cwd, stdio: ["ignore", "pipe", "pipe"] });
   const program = { child, out: "", err: "", ended: once(child, "close"), unfinished: join(cwd, `${example}.task`) };
@@ -22,6 +23,28 @@ function run(example: string, ...args: string[]) {
   child.stderr.on("data", (data) => (program.err += data));
   return program;
 }
+
+test("phone: the app at the computer opens daepilot once and shows a link", async () => {
+  const off = { enabled: false, urls: [], key: "k", lan: false, relay: null };
+  const relay = { url: "wss://relay.example", connected: false };
+  daemon.canned.set("remote.status", { remote: off });
+  daemon.canned.set("remote.enable", { remote: { ...off, enabled: true, relay } });
+  await daemon.start();
+  const invite = daemon.invite("phone-example", ["run"]);
+  daemon.canned.set("remote.invite", invite);
+  const first = run("phone", "--relay", relay.url, "--page", "http://10.0.0.2:8080/");
+  assert.equal((await first.ended)[0], 0, first.err);
+  assert.deepEqual(asked("remote.enable")[0]!.params, { relay: relay.url });
+  assert.ok(first.out.includes(`http://10.0.0.2:8080/#${invite.link.split("#")[1]}\n`));
+  assert.match(first.out, /Not connected to wss:\/\/relay\.example yet/);
+  assert.match(first.out, /[▀▄█]{5}/);
+
+  daemon.canned.set("remote.status", { remote: { ...off, enabled: true, lan: true } });
+  const second = run("phone");
+  assert.equal((await second.ended)[0], 0, second.err);
+  assert.equal(asked("remote.enable").length, 1);
+  assert.ok(second.out.includes(`${invite.link}\n`));
+});
 
 const asked = (method: string) => daemon.seen.filter((s) => s.method === method);
 

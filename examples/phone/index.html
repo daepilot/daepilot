@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>Phone example</title>
+    <link rel="icon" href="data:," />
+    <link rel="stylesheet" href="page.css" />
+    <script type="module" src="page.js"></script>
+  </head>
+  <body>
+    <header>
+      <h1>Phone example</h1>
+      <p id="state" role="status">Not paired</p>
+    </header>
+
+    <form id="pair" hidden>
+      <label for="link">Pairing link</label>
+      <textarea id="link" rows="4" required autocapitalize="off" autocomplete="off" spellcheck="false"></textarea>
+      <label for="name">Name of this device</label>
+      <input id="name" required maxlength="60" autocomplete="off" />
+      <button class="main">Pair</button>
+      <p id="pair-error" class="error" role="alert"></p>
+    </form>
+
+    <main id="app" hidden>
+      <section id="approvals" hidden>
+        <h2>Approvals</h2>
+        <ul id="approval-list"></ul>
+      </section>
+
+      <form id="run">
+        <label for="prompt">Prompt</label>
+        <textarea id="prompt" rows="3" required></textarea>
+        <label for="folder">Folder on the computer (optional)</label>
+        <input id="folder" autocapitalize="off" autocomplete="off" spellcheck="false" />
+        <div class="buttons">
+          <button class="main">Run</button>
+          <button id="stop" type="button" disabled>Stop</button>
+        </div>
+        <p id="run-error" class="error" role="alert"></p>
+        <div id="answer" class="text" aria-live="polite"></div>
+      </form>
+
+      <section>
+        <h2>Tasks</h2>
+        <p id="no-tasks">None yet</p>
+        <ul id="task-list"></ul>
+      </section>
+
+      <button id="forget" type="button">Forget this pairing</button>
+    </main>
+  </body>
+</html>

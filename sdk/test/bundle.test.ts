@@ -39,6 +39,12 @@ test("the device entry runs without anything of Node", async () => {
   assert.deepEqual(sockets, ["ws://a/v1/sealed", "wss://b/v1/to/x"]);
 });
 
+test("the page of the phone example is made for a browser", async () => {
+  const alias = { "@daepilot/sdk/device": fileURLToPath(new URL("../src/device.ts", import.meta.url)) };
+  const { text } = await bundle("../../examples/phone/page.ts", { platform: "browser", format: "esm", alias, define });
+  assert.deepEqual(text.match(/NODE_ONLY_\w+/g), null);
+});
+
 test("what isn't there for a browser is noticed", async () => {
   await assert.rejects(bundle("index.ts", { platform: "browser", format: "esm" }), /node:/);
   const { text } = await bundle("proof.ts", { platform: "node", format: "esm", define });

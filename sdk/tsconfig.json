@@ -15,7 +15,12 @@
     "skipLibCheck": true,
     "types": ["node"],
     "noEmit": true,
-    "paths": { "@daepilot/sdk": ["./src/index.ts"] }
+    "paths": {
+      "@daepilot/sdk": ["./src/index.ts"],
+      "@daepilot/sdk/device": ["./src/device.ts"],
+      "esbuild": ["./node_modules/esbuild/lib/main.d.ts"],
+      "uqr": ["./node_modules/uqr/dist/index.d.mts"]
+    }
   },
   "include": ["src", "test", "../examples/*/*.ts"]
 }
