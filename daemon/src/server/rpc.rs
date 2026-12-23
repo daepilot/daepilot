@@ -21,8 +21,15 @@ pub const OWN: [&str; 4] = ["daemon.status", "daemon.stop", "app.list", "app.rem
 const BEFORE_HELLO: [&str; 4] = ["daemon.prove", "hello", "app.register", "device.pair"];
 /// Refused while draining, as `app.register` is.
 const NEW_WORK: [&str; 3] = ["process.start", "task.run", "extension.start"];
-/// They ask the person or do who knows what: nobody can just call them again, so an update waits for them.
-const NOT_TWICE: [&str; 3] = ["extension.install", "extension.call", "remote.enable"];
+/// They ask the person, do who knows what, or end what kept the daemon from its update: nobody can just call them again,
+/// so that waits until they are answered. For new work too.
+const NOT_TWICE: [&str; 5] = [
+    "extension.install",
+    "extension.call",
+    "remote.enable",
+    "process.kill",
+    "task.cancel",
+];
 
 /// Connections waiting for their `hello`, by `Way`, and the largest message of one.
 const STRANGERS_MAX: [usize; 4] = [256, 32, 32, 32];
@@ -158,6 +165,7 @@ fn message(server: &Arc<Server>, conn: &Arc<Conn>, text: &str) {
         }
         let (s, c, i) = (server.clone(), conn.clone(), id.cloned());
         let started = spawn(move || {
+            let _once = once(&s, &method);
             let answer = run(&s, &c, module, &method, params);
             reply(&s, &c, i.as_ref(), &answer);
             answered(&s, &c, module, &method, &answer);
@@ -169,6 +177,7 @@ fn message(server: &Arc<Server>, conn: &Arc<Conn>, text: &str) {
         }
         return;
     }
+    let _once = once(server, &method);
     // events its call causes go out after its answer
     if id.is_some() {
         conn.hold();
@@ -178,6 +187,11 @@ fn message(server: &Arc<Server>, conn: &Arc<Conn>, text: &str) {
         conn.release(server.hub.answer(id, &answer));
     }
     answered(server, conn, module, &method, &answer);
+}
+
+fn once<'a>(server: &'a Server, method: &str) -> Option<Counted<'a>> {
+    let is = NOT_TWICE.contains(&method) || NEW_WORK.contains(&method);
+    is.then(|| Counted::new(&server.once))
 }
 
 fn reply(server: &Server, conn: &Conn, id: Option<&Value>, answer: &Answer) {
@@ -266,9 +280,6 @@ fn run(
 ) -> Answer {
     let call = || match (module, conn.caller()) {
         (Some(i), Some(who)) => {
-            let _once = NOT_TWICE
-                .contains(&method)
-                .then(|| Counted::new(&server.once));
             let _work = if NEW_WORK.contains(&method) {
                 Some(server.start_work()?)
             } else {
