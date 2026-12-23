@@ -541,10 +541,7 @@ fn what_the_others_are_told() {
     let a = told(&d, json!({ "agent": "copilot" }));
     assert!(a.iter().any(|x| x == "--available-tools=none"));
     let a = told(&d, json!({ "agent": "antigravity" }));
-    assert!(
-        a.iter()
-            .any(|x| x.contains("\"matcher\":\"*\"") && x.contains("deny"))
-    );
+    assert!(a.iter().any(|x| x.contains("|.*\"") && x.contains("deny")));
     let t = d.run(json!({ "prompt": "x", "agent": "opencode", "model": "none" }));
     assert!(t.error.unwrap().message.contains("big/m-1"));
 }

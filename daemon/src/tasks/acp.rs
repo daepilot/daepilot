@@ -9,6 +9,7 @@
 //! - Copilot 1.0.122: `--available-tools=none` leaves none. In a folder it reads AGENTS.md in spite of
 //!   `--no-custom-instructions`, runs the commands in `.github/hooks`, and doesn't ask for `echo` or `Get-ChildItem`
 //! - Antigravity 1.5.28 (with its real model): its `deny` settings don't hold, a hook of ours before every tool does
+//!   (tried with names; that `.*` fits the ones it may get later is what its documentation says)
 //!
 //! Droid 1.28.0 isn't logged in here and the others aren't installed. What they do is known only from their
 //! documentation and from Maestro, which drives them, so nothing is promised for them.
@@ -27,6 +28,8 @@ use std::time::Duration;
 
 /// How long it may take to start, and to make or load a conversation.
 const SETUP: Duration = Duration::from_secs(120);
+/// What some leave in the folder that is a task's own, and make again: megabytes each time.
+const WASTE: [&str; 2] = ["tmp", "antigravity-cli/builtin"];
 /// How often it is told to go on after it stopped at something that wasn't allowed.
 const NUDGES: usize = 5;
 
@@ -372,12 +375,13 @@ fn antigravity(job: &Job) -> io::Result<Setup> {
         };
         json!({ "matcher": tools, "hooks": [{ "type": "command", "command": command }] })
     };
+    let asked = "read_file|run_command|write_file|edit_file|search_web|manage_task";
+    let never = "send_message|schedule|invoke_subagent|define_subagent|manage_subagents|run_workflow|swarm|ask_question";
     let hooks = if job.folder.is_some() {
-        let asked = "read_file|run_command|write_file|edit_file|search_web";
-        let never = "send_message|schedule|invoke_subagent|define_subagent|manage_subagents|run_workflow|swarm|ask_question";
         json!([hook(asked, "force_ask"), hook(never, "deny")])
     } else {
-        json!([hook("*", "deny")])
+        // (`*` is said to fit every tool, but it also has an error for it; one that is wrong would let all through)
+        json!([hook(&format!("{asked}|{never}|.*"), "deny")])
     };
     let config = own.join("config");
     crate::safe::create_dir(&config)?;
@@ -479,6 +483,9 @@ impl Agent for Acp {
         let (text, data) = converse(job, &first, run, |p| talk.turn(p).map(|t| (t, None)))?;
         // it may save the conversation on its way out
         talk.rpc.child.leave(Duration::from_secs(5));
+        for waste in WASTE {
+            let _ = std::fs::remove_dir_all(job.file(store::OWN).join(waste));
+        }
         Ok(Answer {
             text,
             data,
