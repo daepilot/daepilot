@@ -372,17 +372,17 @@ impl Peer for Heard {
             "serverRequest/resolved" => rpc.withdraw(&params["requestId"]),
             // (a tool is one, wherever it runs)
             "item/completed" => self.done(rpc, params)?,
+            "item/commandExecution/terminalInteraction" if params["stdin"] != "" => {
+                return Err(failed(
+                    "Codex typed into a program without asking and was ended",
+                ));
+            }
             _ if self.elsewhere(params) => {}
             "rawResponseItem/completed" => self.item(&params["item"]),
             "item/started" if params["item"]["type"] == "fileChange" => {
                 let id = params["item"]["id"].as_str().unwrap_or("");
                 self.changes
                     .insert(id.into(), params["item"]["changes"].clone());
-            }
-            "item/commandExecution/terminalInteraction" if params["stdin"] != "" => {
-                return Err(failed(
-                    "Codex typed into a program without asking and was ended",
-                ));
             }
             "item/fileChange/patchUpdated" => {
                 let id = params["itemId"].as_str().unwrap_or("");
