@@ -35,7 +35,9 @@ test("approvals: ask in one connection, answer in another", async () => {
 test("extensions and remote say what the protocol says", async () => {
   const daepilot = await connect({ app: "ide", name: "IDE", grants });
   const one = { name: "phone", version: "1", app: "ide", state: "running", error: null, grants: [] };
-  const remote = { enabled: true, urls: ["ws://100.64.0.1:1/v1"] };
+  const relay = "wss://relay.example";
+  const remote = { enabled: true, urls: ["ws://100.64.0.1:1/v1"], key: "k", lan: true, relay: { url: relay, connected: false } };
+  const invite = { code: "ABCDEFGHJK", expiresAt: 1, urls: remote.urls, key: "k", link: "daepilot://pair#x" };
   const answers: Record<string, unknown> = {
     "extension.install": { extension: one },
     "extension.start": { extension: one },
@@ -46,7 +48,7 @@ test("extensions and remote say what the protocol says", async () => {
     "remote.enable": { remote },
     "remote.disable": { remote },
     "remote.status": { remote },
-    "remote.invite": { code: "ABCDEFGHJK", expiresAt: 1, urls: remote.urls },
+    "remote.invite": invite,
     "device.list": { devices: [] },
     "device.remove": {},
   };
@@ -58,10 +60,12 @@ test("extensions and remote say what the protocol says", async () => {
   assert.deepEqual(await daepilot.extensions.list(), [one]);
   assert.deepEqual(await daepilot.extensions.call<number[]>("phone", "m", { a: 1 }), [1, 2]);
   await daepilot.extensions.remove("phone");
-  assert.deepEqual(await daepilot.remote.enable({ port: 1 }), remote);
+  const options = { port: 1, lan: true, relay, relayToken: "t" };
+  assert.deepEqual(await daepilot.remote.enable(options), remote);
+  assert.deepEqual(daemon.seen.at(-1), { method: "remote.enable", params: options });
   assert.deepEqual(await daepilot.remote.status(), remote);
   assert.deepEqual(await daepilot.remote.disable(), remote);
-  assert.equal((await daepilot.remote.invite(["run"])).code, "ABCDEFGHJK");
+  assert.deepEqual(await daepilot.remote.invite(["run"]), invite);
   assert.deepEqual(await daepilot.remote.devices(), []);
   await daepilot.remote.removeDevice("d");
   assert.deepEqual(daemon.seen.find((s) => s.method === "extension.call")!.params, { name: "phone", method: "m", params: { a: 1 } });

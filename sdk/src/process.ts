@@ -1,4 +1,4 @@
-import { resolve } from "node:path";
+import { fromBase64, toBase64 } from "./bytes.ts";
 import { DaepilotError, hasKind } from "./error.ts";
 import type { Link } from "./link.ts";
 import { Listeners, quiet } from "./listeners.ts";
@@ -95,10 +95,10 @@ export class Process {
 
   /** Done when the daemon has it. After `disconnected` it may or may not have been written. */
   write(data: string | Uint8Array): Promise<void> {
-    const bytes = typeof data === "string" ? Buffer.from(data) : Buffer.from(data.buffer, data.byteOffset, data.length);
+    const bytes = typeof data === "string" ? new TextEncoder().encode(data) : data;
     const parts: Promise<void>[] = [];
     for (let i = 0; i < bytes.length; i += WRITE_BYTES) {
-      parts.push(this.#ask("process.write", { b64: bytes.toString("base64", i, Math.min(i + WRITE_BYTES, bytes.length)) }));
+      parts.push(this.#ask("process.write", { b64: toBase64(bytes.subarray(i, i + WRITE_BYTES)) }));
     }
     return quiet(Promise.all(parts).then(() => {}));
   }
@@ -183,7 +183,7 @@ export class Processes {
   }
 
   start(options: StartOptions): Promise<Process> {
-    const folder = options.folder === undefined ? undefined : resolve(options.folder);
+    const folder = options.folder === undefined ? undefined : this.#link.folder(options.folder);
     return this.#attach("process.start", { ...options, folder }, []);
   }
 
@@ -231,7 +231,7 @@ export class Processes {
 
   /** @internal */
   _output({ id, stream, at, b64 }: { id: string; stream: number; at: number; b64: string }): void {
-    const bytes = new Uint8Array(Buffer.from(b64, "base64"));
+    const bytes = fromBase64(b64);
     for (const p of [...this.#live]) if (p.id === id) p._output(stream, at, bytes);
   }
 

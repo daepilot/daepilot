@@ -1,6 +1,6 @@
-/** A daemon that follows docs/protocol.md without agents, programs or dialogs. */
+/** A daemon that follows docs/protocol.md without agents, programs or dialogs. It answers devices on the same port. */
 
-import { createHash, createHmac, randomBytes } from "node:crypto";
+import { createHash, createHmac, generateKeyPairSync, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -8,8 +8,9 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { WebSocketServer, type WebSocket } from "ws";
-import type { Approval, Choice, Grant, ProcessInfo, TaskInfo } from "../src/wire.ts";
+import { WebSocketServer } from "ws";
+import type { Approval, Choice, Grant, Invite, ProcessInfo, TaskInfo } from "../src/wire.ts";
+import { publicBytes, SealedEnd } from "./sealed-end.ts";
 
 class Refusal extends Error {
   kind: string;
@@ -19,9 +20,18 @@ class Refusal extends Error {
   }
 }
 
+/** The daemon's end of a connection: a WebSocket, or a sealed one. */
+interface End {
+  send(text: string): void;
+  terminate(): void;
+  pause(): void;
+}
+
 interface Conn {
-  ws: WebSocket;
+  ws: End;
+  sealed?: SealedEnd;
   app?: string;
+  device?: string;
   grants: Grant[];
   proved?: boolean;
   /** Slow requests it waits for now. */
@@ -67,10 +77,20 @@ export class FakeDaemon {
   tasks = new Map<string, { app: string; info: TaskInfo; waiting: Set<() => void> }>();
   processes: FakeProcess[] = [];
   extensionToken = "extension-token";
+  devices = new Map<string, { sha: string; app: string; grants: Grant[] }>();
+  /** The daemon's own key, for devices. */
+  keys = generateKeyPairSync("x25519");
+  /** Every address a device came to. */
+  paths: string[] = [];
+  /** The relay hangs up on a device with this code. */
+  relayCloses: number | undefined;
+  #codes = new Map<string, { app: string; grants: Grant[] }>();
   apps = new Map<string, { sha: string; grants: Grant[] }>();
   #approvals = new Map<string, { app: string; approval: Approval; choice?: Choice; waiting: Set<() => void> }>();
   #conns = new Set<Conn>();
   #server: WebSocketServer | undefined;
+  /** The same after a restart, for the devices. */
+  #port = 0;
   #starter: Server | undefined;
   #requests = new Map<number, (answer: any) => void>();
   #ids = 0;
@@ -102,6 +122,32 @@ export class FakeDaemon {
     return `ws://127.0.0.1:${(this.#server!.address() as AddressInfo).port}/v1`;
   }
 
+  get key(): string {
+    return publicBytes(this.keys.publicKey).toString("base64url");
+  }
+
+  /** Where devices come in: directly, or as if through a relay. */
+  get sealedUrl(): string {
+    return `${this.url}/sealed`;
+  }
+
+  get relayUrl(): string {
+    return `${this.url}/to/${createHash("sha256").update(publicBytes(this.keys.publicKey)).digest("base64url")}`;
+  }
+
+  invite(app: string, grants: Grant[], urls = [this.sealedUrl]): Invite {
+    const code = randomBytes(5).toString("hex");
+    this.#codes.set(code, { app, grants });
+    const { key } = this;
+    const link = `daepilot://pair#${Buffer.from(JSON.stringify({ v: 1, code, key, urls })).toString("base64url")}`;
+    return { code, expiresAt: Date.now() + 300_000, urls, key, link };
+  }
+
+  /** The sealed connections of now. */
+  get sealed(): SealedEnd[] {
+    return [...this.#conns].flatMap((conn) => conn.sealed ?? []);
+  }
+
   get connections(): number {
     return this.#conns.size;
   }
@@ -109,12 +155,19 @@ export class FakeDaemon {
   async start(): Promise<void> {
     if (this.#server) return;
     this.starts++;
-    const server = new WebSocketServer({ host: "127.0.0.1", port: 0, path: "/v1", maxPayload: 16 * 1024 * 1024 });
+    const server = new WebSocketServer({ host: "127.0.0.1", port: this.#port, maxPayload: 16 * 1024 * 1024 });
     await once(server, "listening");
     this.#server = server;
-    server.on("connection", (ws, request) => {
-      if (request.headers.origin) return ws.terminate();
-      const conn: Conn = { ws, grants: [], slow: 0 };
+    this.#port = (server.address() as AddressInfo).port;
+    server.shouldHandle = ({ url }) => url === "/v1" || url === "/v1/sealed" || `ws://127.0.0.1:${this.#port}${url}` === this.relayUrl;
+    server.on("connection", (socket, request) => {
+      const plain = request.url === "/v1";
+      if (plain && request.headers.origin) return socket.terminate();
+      if (!plain) this.paths.push(request.url!);
+      if (request.url!.startsWith("/v1/to/") && this.relayCloses) return socket.close(this.relayCloses);
+      const sealed = plain ? undefined : new SealedEnd(socket, this.keys);
+      const ws = sealed ?? socket;
+      const conn: Conn = { ws, grants: [], slow: 0, ...(sealed && { sealed }) };
       this.#conns.add(conn);
       ws.on("message", (data) => void this.#read(conn, JSON.parse(String(data))));
       ws.on("close", () => {
@@ -246,6 +299,18 @@ export class FakeDaemon {
   }
 
   async #call(conn: Conn, method: string, params: any, then: (run: () => void) => void): Promise<unknown> {
+    if (conn.sealed && conn.app === undefined && method !== "device.pair" && !(method === "hello" && params.device)) {
+      throw new Refusal("unauthorized");
+    }
+    if (method === "device.pair") {
+      const invite = this.#codes.get(params.code);
+      this.#codes.delete(params.code);
+      if (!invite) throw new Refusal("unauthorized");
+      const token = randomBytes(16).toString("hex");
+      const device = `d${++this.#ids}`;
+      this.devices.set(device, { sha: sha(token), ...invite });
+      return { device, token, ...invite };
+    }
     if (method === "daemon.prove") {
       if (conn.proved || Buffer.from(params.nonce, "base64url").length !== 32) throw new Refusal("invalid");
       conn.proved = true;
@@ -385,18 +450,22 @@ export class FakeDaemon {
     return { token, grants };
   }
 
-  #hello(conn: Conn, { protocol, app, extension, token }: any): object {
+  #hello(conn: Conn, { protocol, app, extension, device, token }: any): object {
     if (protocol !== 1) throw new Refusal("unsupported");
     if (extension) {
       if (token !== this.extensionToken) throw new Refusal("unauthorized");
       conn.app = `ext:${extension}`;
+    } else if (device) {
+      const known = this.devices.get(device);
+      if (!known || known.sha !== sha(token)) throw new Refusal("unauthorized");
+      Object.assign(conn, { app: known.app, device, grants: known.grants });
     } else {
       const known = this.apps.get(app);
       if (!known || known.sha !== sha(token)) throw new Refusal("unauthorized");
       conn.app = app;
       conn.grants = known.grants;
     }
-    return { protocol: 1, version: "0.0.0", app: conn.app, grants: conn.grants };
+    return { protocol: 1, version: "0.0.0", app: conn.app!, grants: conn.grants };
   }
 
   #task(app: string, id: string) {

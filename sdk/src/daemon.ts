@@ -5,6 +5,7 @@ import { homedir, userInfo } from "node:os";
 import { delimiter, dirname, isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
 import { DaepilotError, hasKind } from "./error.ts";
+import { proveDaemon } from "./proof.ts";
 import { Socket, type Handlers } from "./socket.ts";
 
 const START_MS = 30_000;
@@ -37,7 +38,7 @@ async function openRunning(handlers: Handlers, signal: AbortSignal): Promise<Soc
     // none, or half written: the same as no daemon
   }
   if (typeof port !== "number" || !key) throw new DaepilotError("disconnected", `no running daemon in ${file}`);
-  return Socket.open(`ws://127.0.0.1:${port}/v1`, handlers, signal, key);
+  return Socket.open(`ws://127.0.0.1:${port}/v1`, handlers, signal, proveDaemon(key, port));
 }
 
 function findBinary(): string {

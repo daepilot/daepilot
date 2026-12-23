@@ -96,15 +96,35 @@ export interface ExtensionInfo {
   grants: Grant[];
 }
 
+/** The ways in for devices. The computer's Tailscale addresses always are one. */
+export interface RemoteOptions {
+  /** Without it the daemon picks one, and keeps it. */
+  port?: number;
+  /** Also from the network the computer is in, at its private addresses. */
+  lan?: boolean;
+  /** Also through this `daepilot-relay`: its address, `wss://…`. */
+  relay?: string;
+  /** For a relay that takes only daemons that know it. */
+  relayToken?: string;
+}
+
 export interface RemoteInfo {
   enabled: boolean;
+  /** Best first. */
   urls: string[];
+  /** The daemon's public key, by which a device knows it. */
+  key: string;
+  lan: boolean;
+  relay: { url: string; connected: boolean } | null;
 }
 
 export interface Invite {
   code: string;
   expiresAt: number;
   urls: string[];
+  key: string;
+  /** All of it in one text, for `pair` in `@daepilot/sdk/device`. */
+  link: string;
 }
 
 export interface DeviceInfo {

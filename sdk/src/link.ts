@@ -1,7 +1,8 @@
-import { setTimeout as sleep } from "node:timers/promises";
 import { DaepilotError, hasKind } from "./error.ts";
+import { sleep } from "./sleep.ts";
 import { makeCall, type Call, type Handlers, type Socket } from "./socket.ts";
 
+const FIRST_RETRY_MS = 50;
 const SLOWEST_RETRY_MS = 5_000;
 /** How long calls wait for a daemon that doesn't come back. */
 const PATIENCE_MS = 60_000;
@@ -29,6 +30,9 @@ const REPEATABLE = new Set([
 /** Makes a connection that has said `hello`. `downMs`: how long there has been none, 0 at first. */
 export type Dial = (handlers: Handlers, signal: AbortSignal, downMs: number) => Promise<Socket>;
 
+/** `ended`: it won't come back. */
+export type ConnectionState = "connecting" | "connected" | "ended";
+
 /** A connection that comes back: what is asked meanwhile waits. */
 export class Link {
   /** The daemon's events. */
@@ -41,19 +45,38 @@ export class Link {
   onBack: () => void = () => {};
   /** It won't come back. Not called after `close()`. */
   onLost: (why: DaepilotError) => void = () => {};
+  /** Also after each try that failed. */
+  onState: (state: ConnectionState, why?: DaepilotError) => void = () => {};
+  /** A folder as the app gave it, for the daemon. An app beside the daemon makes it absolute. */
+  readonly folder: (folder: string) => string;
 
   #dial: Dial;
   #socket: Socket | undefined;
   #waiting: Call[] = [];
   #ended: DaepilotError | undefined;
   #abort = new AbortController();
+  #hurry = false;
+  #wake = () => {};
 
-  constructor(dial: Dial) {
+  constructor(dial: Dial, folder: (folder: string) => string = (folder) => folder) {
     this.#dial = dial;
+    this.folder = folder;
   }
 
   async start(): Promise<void> {
     this.#use(await this.#open(0));
+  }
+
+  /** Like `start`, but goes on until there is a connection. */
+  begin(): void {
+    void this.#comeBack(0);
+  }
+
+  /** The network or the device may have been away: tries now, and finds out whether a connection still works. */
+  nudge(): void {
+    this.#hurry = true;
+    this.#wake();
+    this.#socket?.check();
   }
 
   request<R = any>(method: string, params: object = {}, take: (result: any) => R = (r) => r as R): Promise<R> {
@@ -86,6 +109,7 @@ export class Link {
     if (this.#socket !== socket) return;
     this.onBack();
     for (const call of this.#waiting.splice(0)) socket.send(call);
+    this.onState("connected");
   }
 
   #dropped(unanswered: Call[]): void {
@@ -97,14 +121,19 @@ export class Link {
       else call.fail(new DaepilotError("disconnected", `${call.method}: the connection was lost before the answer`));
     }
     this.#waiting.unshift(...again);
-    if (!this.#ended) void this.#comeBack();
+    if (this.#ended) return;
+    void this.#comeBack();
+    this.onState("connecting");
   }
 
-  async #comeBack(): Promise<void> {
+  async #comeBack(first = FIRST_RETRY_MS): Promise<void> {
     const since = performance.now();
-    for (let wait = 50; !this.#ended; wait = Math.min(wait * 2, SLOWEST_RETRY_MS)) {
+    this.#hurry = false;
+    for (let wait = first; !this.#ended; wait = Math.min(wait * 2 || FIRST_RETRY_MS, SLOWEST_RETRY_MS)) {
       try {
-        await sleep(wait, undefined, { signal: this.#abort.signal });
+        if (!this.#hurry) await Promise.race([sleep(wait, this.#abort.signal), new Promise<void>((now) => (this.#wake = now))]);
+        if (this.#hurry) wait = 0;
+        this.#hurry = false;
         return this.#use(await this.#open(performance.now() - since));
       } catch (error) {
         if (this.#ended) return;
@@ -113,6 +142,7 @@ export class Link {
           this.#end(why);
           return this.onLost(why);
         }
+        this.onState("connecting", why);
         if (performance.now() - since > PATIENCE_MS) for (const call of this.#waiting.splice(0)) call.fail(why);
       }
     }
@@ -123,5 +153,6 @@ export class Link {
     this.#ended = why;
     this.#abort.abort();
     for (const call of this.#waiting.splice(0)) call.fail(why);
+    this.onState("ended", why);
   }
 }

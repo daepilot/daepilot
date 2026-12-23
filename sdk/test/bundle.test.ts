@@ -1,0 +1,52 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { runInNewContext } from "node:vm";
+import { build } from "esbuild";
+
+const bundle = async (file: string, options: object) => {
+  const { outputFiles, metafile } = await build({
+    entryPoints: [fileURLToPath(new URL(`../src/${file}`, import.meta.url))],
+    bundle: true,
+    write: false,
+    metafile: true,
+    logLevel: "silent",
+    ...options,
+  });
+  return { text: outputFiles![0]!.text, inputs: Object.keys(metafile!.inputs) };
+};
+
+// esbuild puts these in for the globals only, not for properties of the same name.
+const NODE_ONLY = ["Buffer", "process", "require", "global", "setImmediate", "__dirname", "__filename"];
+const define = Object.fromEntries(NODE_ONLY.map((name) => [name, `NODE_ONLY_${name}`]));
+
+test("the device entry runs without anything of Node", async () => {
+  const { text } = await bundle("device.ts", { platform: "browser", format: "iife", globalName: "sdk", define });
+  assert.deepEqual(text.match(/NODE_ONLY_\w+/g), null);
+
+  const sockets: string[] = [];
+  class WebSocket {
+    constructor(url: string) {
+      sockets.push(url);
+      throw new Error("not from this page");
+    }
+  }
+  const { crypto, TextEncoder, TextDecoder, AbortController, performance, setTimeout, clearTimeout, atob, btoa } = globalThis;
+  const page = { crypto, TextEncoder, TextDecoder, AbortController, performance, setTimeout, clearTimeout, atob, btoa, WebSocket };
+  const invite = { code: "c", key: "A".repeat(42) + "E", urls: ["ws://a/v1", "wss://b/v1/to/x"] };
+  const failed = runInNewContext(`${text}; sdk.pair(${JSON.stringify(invite)}, { name: "x" }).catch((error) => error)`, page);
+  assert.equal((await failed).message, "can't connect to wss://b/v1/to/x: not from this page");
+  assert.deepEqual(sockets, ["ws://a/v1/sealed", "wss://b/v1/to/x"]);
+});
+
+test("what isn't there for a browser is noticed", async () => {
+  await assert.rejects(bundle("index.ts", { platform: "browser", format: "esm" }), /node:/);
+  const { text } = await bundle("proof.ts", { platform: "node", format: "esm", define });
+  assert.match(text, /NODE_ONLY_Buffer/);
+});
+
+test("the Node entry doesn't load the crypto", async () => {
+  const { inputs } = await bundle("index.ts", { platform: "node", format: "esm" });
+  assert.ok(inputs.some((file) => file.endsWith("src/socket.ts")));
+  assert.deepEqual(inputs.filter((file) => /noble|noise|sealed|device\.ts/.test(file)), []);
+});
