@@ -61,6 +61,45 @@ fn a_signal_ends_it_in_order() {
     }
 }
 
+/// Its pipes are gone, but a program that doesn't use them, or has left, wouldn't notice.
+#[cfg(target_os = "linux")]
+#[test]
+fn what_a_killed_daemon_left_is_ended_by_the_next() {
+    let (home, mut daemon) = started(RUN);
+    let mut c = home.app("one", json!(["process"]));
+    let left = home.0.join("left");
+    let script = r#"(setsid sh -c 'echo $$ >"$0"; exec sleep 60' "$0" &); exec sleep 60"#;
+    let command = json!(["sh", "-c", script, left]);
+    let pid = process(&mut c, json!({ "command": command }));
+    let read = || fs::read_to_string(&left).ok()?.trim().parse::<u32>().ok();
+    wait_for("the one that left", || read().is_some());
+    let other = read().unwrap();
+
+    // a daemon of another home, and of a copy of this one
+    let copy = Home::new();
+    for f in ["daemon.lock", "daemon.json"] {
+        fs::copy(home.0.join(f), copy.0.join(f)).unwrap();
+    }
+    assert!(signal(daemon.id(), libc::SIGKILL));
+    daemon.wait().unwrap();
+    let start = |home: &Home| {
+        let said = sh(home, r#""$1" daemon start"#).output().unwrap();
+        assert!(said.status.success(), "{said:?}");
+        files::read_info(&home.0).unwrap().pid
+    };
+    let second = start(&copy);
+    assert!(signal(pid, 0) && signal(other, 0));
+
+    let next = start(&home);
+    // (this process is their parent no more: init waits for them)
+    wait_for("both to go", || !signal(pid, 0) && !signal(other, 0));
+    assert!(home.log().contains("the daemon before this one"));
+    for (home, pid) in [(&home, next), (&copy, second)] {
+        assert!(signal(pid, libc::SIGTERM));
+        wait_for("it to stop", || !files::lock_held(&home.0));
+    }
+}
+
 /// A script's background jobs have Ctrl+C ignored, `nohup` a closed terminal.
 #[test]
 fn what_was_ignored_before_it_started() {

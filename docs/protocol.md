@@ -105,7 +105,7 @@ An app's processes are its own. Another app's answer `not_found`, the same as on
 - Streams: a terminal has one (0). A piped process has stdout (0) and stderr (1).
 - Kept per stream: the last 1 MB of a terminal, the last 8 MB of a pipe. If `from` is older than that, output starts at the oldest kept byte: a client sees the jump in `at`.
 - `write` keeps its order. It is usually sent as a notification.
-- `kill` ends the whole process tree. To find what made itself independent, the daemon puts `DAEPILOT_TREE` in the environment of what it starts on Linux and macOS, terminals excepted: there `tmux` and the like stay, as in any terminal.
+- `kill` ends the whole process tree. To find what made itself independent, the daemon puts `DAEPILOT_TREE` in the environment of what it starts on Linux and macOS, terminals excepted: there `tmux` and the like stay, as in any terminal. What a daemon left when it crashed or was killed, the next one in that home ends there by the same means; on Windows it ends with the daemon.
 - Without `keep`, a process ends 10 s after the last connection attached to it is gone. With `keep` it runs until it ends or is killed.
 - An ended process stays listed, with its output, for 10 minutes or until `forget`; the oldest go sooner when an app's hold more than 64 MB together.
 - On Windows a terminal asks for the cursor position before it starts; the daemon answers, and leaves the question out of the output.

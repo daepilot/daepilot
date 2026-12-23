@@ -2,27 +2,65 @@
 //! daemon.
 
 use std::collections::BTreeSet;
+use std::path::Path;
 use std::process::{Child, Command};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
-/// In the environment of what is started: names the tree it belongs to.
+/// In the environment of what is started: names the daemon and the tree it belongs to, `<run>.<tree>`.
 pub const MARK: &str = "DAEPILOT_TREE";
 
 /// A process that leads a group of its own, and everything it starts: its group and session, the processes below it,
-/// and on Linux what has its mark, which also finds a program that left all of these (a double fork, `setsid`).
+/// and what has its mark, which also finds a program that left all of these (a double fork, `setsid`).
 ///
-/// What still gets away: a program with another user's rights or without its environment and, on macOS, every one that
-/// made itself a session and lost its parent.
+/// What still gets away: a program with another user's rights or without its environment, where it also left the rest.
+/// macOS doesn't tell the environment of its own programs (`/bin/sh`).
 pub struct Tree {
     root: i32,
+    /// what the variable begins with
     mark: Option<String>,
     /// the root was waited for and its group and session are empty: its number may be somebody else's by now
     let_go: AtomicBool,
 }
 
+/// This daemon, unlike the one before it and after it.
+fn run() -> &'static str {
+    static RUN: OnceLock<String> = OnceLock::new();
+    RUN.get_or_init(crate::safe::id)
+}
+
 /// Puts a mark on what `cmd` starts.
 pub fn mark(cmd: &mut Command) {
-    cmd.env(MARK, crate::safe::id());
+    cmd.env(MARK, format!("{}.{}", run(), crate::safe::id()));
+}
+
+/// Ends what the daemon before this one left when it crashed or was killed: nobody can reach that any more, and agents
+/// would go on working and paying. Which one that was is in the lock file, so this is for who holds the lock, before it
+/// starts anything. True: there was something.
+///
+/// The file's own number is in it too: in a copy of the home the run may be one that is still there.
+pub fn tidy(lock: &Path) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let file = std::fs::metadata(lock)?.ino();
+    let said = std::fs::read_to_string(lock)?;
+    let before = said.strip_suffix(&format!(" {file}"));
+    // the same: a daemon in this process, as in tests, that ended in order
+    let before = before.filter(|b| b.len() == run().len() && *b != run());
+    let there = before.is_some_and(|before| {
+        let left = Tree {
+            root: 0,
+            mark: Some(format!("{MARK}={before}.")),
+            let_go: AtomicBool::new(true),
+        };
+        let there = left.gone() == Some(false);
+        if there {
+            left.kill();
+        }
+        there
+    });
+    // written over, not replaced: it's locked
+    std::fs::write(lock, format!("{} {file}", run()))?;
+    Ok(there)
 }
 
 impl Tree {
@@ -147,7 +185,9 @@ impl Process {
         for n in 0..200 {
             match read("environ") {
                 Ok(env) if !env.is_empty() => {
-                    return env.split(|b| *b == 0).any(|v| v == mark.as_bytes());
+                    return env
+                        .split(|b| *b == 0)
+                        .any(|v| v.starts_with(mark.as_bytes()));
                 }
                 Ok(_) if n < 20 || read("cmdline").is_ok_and(|c| c.is_empty()) => {}
                 _ => return false,
@@ -161,9 +201,29 @@ impl Process {
         false
     }
 
-    #[cfg(not(target_os = "linux"))]
-    fn has(&self, _mark: &str) -> bool {
-        false
+    /// The kernel tells a process's arguments and environment in one piece, each ending in 0: this user's only, and
+    /// without the environment for some programs.
+    #[cfg(target_os = "macos")]
+    fn has(&self, mark: &str) -> bool {
+        // as much as there can be (ARG_MAX), and a little more
+        let mut buf = vec![0u8; 1024 * 1024 + 4096];
+        let mut len = buf.len();
+        let mut what = [libc::CTL_KERN, libc::KERN_PROCARGS2, self.pid];
+        // SAFETY: `what` has three numbers, and `len` is as long as the buffer
+        let done = unsafe {
+            libc::sysctl(
+                what.as_mut_ptr(),
+                3,
+                buf.as_mut_ptr().cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        done == 0
+            && buf[..len]
+                .split(|b| *b == 0)
+                .any(|v| v.starts_with(mark.as_bytes()))
     }
 }
 
@@ -191,7 +251,7 @@ fn processes() -> Vec<Process> {
     .collect()
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
 fn processes() -> Vec<Process> {
     let said = Command::new("/bin/ps")
         .args(["-A", "-o", "pid=,ppid=,pgid=,stat="])

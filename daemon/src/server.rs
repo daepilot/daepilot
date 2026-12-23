@@ -252,6 +252,13 @@ pub struct Daemon {
 pub fn serve(home: &Path, options: Options) -> Result<Daemon, Refused> {
     safe::create_dir(home)?;
     let held = files::take_lock(home)?.ok_or(Refused::Running)?;
+    #[cfg(unix)]
+    if crate::unix::tidy(&files::lock_file(home)).unwrap_or(false) {
+        files::log(
+            home,
+            "ended what the daemon before this one left when it crashed",
+        );
+    }
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let info = Info {
         pid: std::process::id(),
