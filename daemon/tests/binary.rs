@@ -224,6 +224,21 @@ fn what_an_app_may_not_do() {
     assert!(c.call("daemon.status", json!({})).is_ok());
 }
 
+/// Only what is changed about an app itself ends its connections.
+#[test]
+fn an_app_that_registers_ends_no_connection_of_another() {
+    let d = run();
+    let token = d.home.register("one", json!([]));
+    std::thread::scope(|s| {
+        let others = s.spawn(|| (0..150).for_each(|_| drop(d.home.register("two", json!([])))));
+        while !others.is_finished() {
+            let mut c = d.home.connect();
+            c.hello("one", &token).unwrap();
+            assert!(c.call("daemon.status", json!({})).is_ok(), "hung up on");
+        }
+    });
+}
+
 #[test]
 fn two_apps_and_removing_one() {
     let d = run();

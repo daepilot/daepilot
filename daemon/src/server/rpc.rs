@@ -357,9 +357,12 @@ fn hello(server: &Server, conn: &Conn, params: Value) -> Answer {
                 kind: w.kind,
                 grants: w.grants,
             };
+            let was = (who.app.clone(), who.grants.clone());
             conn.is(who);
             // an app that changed meanwhile closes its connections, and may not have seen this one yet
-            if server.hub.apps.changes() != before {
+            if server.hub.apps.changes() != before
+                && self::who(server, conn, &h).map(|w| (w.app, w.grants)) != Ok(was)
+            {
                 conn.close(1000);
             }
             Ok(result)
