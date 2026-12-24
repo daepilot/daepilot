@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -68,7 +68,9 @@ test("word-quiz: stopped and run again, it picks up its task", async () => {
 test("folder-notes: writes the text as it comes", async () => {
   const notes = run("folder-notes", "some-folder");
   await waitFor(() => /Waiting/.test(notes.err));
-  assert.equal(asked("task.run")[0]!.params.folder, join(daemon.home, "cwd", "some-folder"));
+  // (on macOS the folder for temporary files is a link)
+  const cwd = realpathSync(join(daemon.home, "cwd"));
+  assert.equal(asked("task.run")[0]!.params.folder, join(cwd, "some-folder"));
   const [id] = daemon.tasks.keys();
   daemon.writeText(id!, 0, "main.ts: ");
   await waitFor(() => notes.out === "\nmain.ts: ");
