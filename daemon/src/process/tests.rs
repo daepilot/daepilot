@@ -650,6 +650,26 @@ fn every_connection_of_the_app_hears_what_starts_changes_size_and_ends() {
     );
 }
 
+/// Two windows that resize it at once: what is told last is how it is.
+#[test]
+fn changes_are_told_in_their_order() {
+    let d = Daemon::new(LONG);
+    let size = |cols: usize| json!({ "cols": cols, "rows": 24 });
+    d.start(1, "t", "sleep", json!({ "terminal": size(80) }));
+    for round in 0..200 {
+        thread::scope(|s| {
+            for window in 1..=4 {
+                let mut to = size(round * 4 + window);
+                to["name"] = json!("t");
+                let d = &d;
+                s.spawn(move || d.all.call(&who(1, "app"), "process.resize", to).unwrap());
+            }
+        });
+        let told = d.sent.told.lock().unwrap().last().unwrap().1.clone();
+        assert_eq!(told["terminal"], d.get("t")["terminal"], "round {round}");
+    }
+}
+
 #[test]
 fn what_outlives_the_process_is_told_and_killed() {
     let d = Daemon::new(LONG);
@@ -690,6 +710,33 @@ fn a_kept_process_that_ended_can_be_read_much_longer() {
         let gone = d.ask(&who(1, "app"), "process.get", json!({ "name": "night" }));
         gone.is_err().then_some(())
     });
+}
+
+#[test]
+fn what_ended_goes_by_itself_when_it_holds_too_much() {
+    let d = Daemon::new(LONG);
+    // each keeps 8 MB
+    for i in 0..10 {
+        d.start(
+            1,
+            &format!("p{i}"),
+            "count and wait",
+            json!({ "keep": true }),
+        );
+    }
+    let list = || d.app(9, "process.list", json!({}))["processes"].clone();
+    wait_for("all of their output", || {
+        let full = |p: &Value| p["kept"][0][0] != 0;
+        list().as_array().unwrap().iter().all(full).then_some(())
+    });
+    for i in 0..10 {
+        d.app(1, "process.kill", json!({ "name": format!("p{i}") }));
+    }
+    // nothing is started any more that would make room
+    wait_for("the oldest to go", || {
+        (list().as_array().unwrap().len() == 7).then_some(())
+    });
+    assert_eq!(list()[0]["name"], "p3");
 }
 
 #[cfg(windows)]

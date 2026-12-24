@@ -169,7 +169,12 @@ impl Processes {
             self.me.clone(),
         );
         thread::spawn(move || {
-            if p.pump(&*out, times)
+            let ended = || {
+                if let Some(all) = me.upgrade() {
+                    all.trim(&p.app);
+                }
+            };
+            if p.pump(&*out, times, ended)
                 && let Some(all) = me.upgrade()
             {
                 all.forget(&p);

@@ -278,6 +278,8 @@ pub struct Proc {
     terminal: Mutex<Option<Terminal>>,
     /// None: not a terminal, or closed
     sizes: Mutex<Option<Sender<PtySize>>>,
+    /// held while its app is told how it is: what is told last is how it is now
+    telling: Mutex<()>,
     feed: Arc<Feed>,
 }
 
@@ -392,6 +394,7 @@ impl Proc {
             input,
             terminal: Mutex::new(req.terminal.clone()),
             sizes: Mutex::new(master.map(|m| hold_terminal(m, feed.clone()))),
+            telling: Mutex::default(),
             feed,
         });
         let p = proc.clone();
@@ -427,8 +430,8 @@ impl Proc {
     }
 
     /// Sends the attached connections their events, and ends what nobody needs any more. Returns once the process is
-    /// forgotten, or (true) when its time is up and it should be.
-    pub fn pump(&self, out: &dyn Outbox, times: Times) -> bool {
+    /// forgotten, or (true) when its time is up and it should be. `ended` is called once it has ended.
+    pub fn pump(&self, out: &dyn Outbox, times: Times, ended: impl Fn()) -> bool {
         let mut st = self.feed.lock();
         let mut until = vec![0; st.streams.len()];
         let mut last: Option<Instant> = None;
@@ -437,6 +440,7 @@ impl Proc {
             if st.ended.is_some() && !st.announced {
                 drop(st);
                 self.changed(out);
+                ended();
                 st = self.feed.lock();
                 st.announced = true;
                 self.feed.changed.notify_all();
@@ -496,6 +500,7 @@ impl Proc {
 
     /// Tells all of the app's connections what it is now, whether they are attached to it or not.
     pub fn changed(&self, out: &dyn Outbox) {
+        let _one = self.telling.lock().unwrap();
         out.to_app(
             &self.app,
             Some(Grant::Process),
