@@ -9,6 +9,7 @@ import { VERSION } from "./version.ts";
 import {
   PROTOCOL,
   type AgentInfo,
+  type AgentWay,
   type Answer,
   type Approval,
   type ApprovalAsk,
@@ -29,6 +30,8 @@ const REMOTE_OPTIONS: Record<keyof RemoteOptions, true> = { port: true, lan: tru
 const HELLO_MS = 10_000;
 const APPROVAL_WAIT_MS = 60_000;
 const LOOK_MS = 50;
+/** What is said of a kind of task that the daemon doesn't know. */
+const TOO_OLD: AgentWay = { hold: "no", why: "This daepilot is older than such tasks." };
 
 /** @internal `heard` gets the answer before any event that follows it. */
 export function sayHello(socket: Socket, who: object, heard = (_: Hello) => {}): Promise<Hello> {
@@ -158,7 +161,8 @@ export class Daepilot {
 
   /** The agents daepilot knows, installed or not. */
   agents(): Promise<AgentInfo[]> {
-    return this.#link.request("agent.list", {}, ({ agents }) => agents);
+    const known = (agent: object) => ({ readOnly: TOO_OLD, forks: false, ...agent }) as AgentInfo;
+    return this.#link.request("agent.list", {}, ({ agents }) => agents.map(known));
   }
 
   status(): Promise<DaemonStatus> {

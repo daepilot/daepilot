@@ -103,7 +103,7 @@ test("agents of each kind: what they are asked, what they answer, and what they 
     assert.deepEqual(await (await daepilot.run("list", { ...how, schema })).result(), ["a", "b"]);
     await assert.rejects(answer(daepilot, "limit", how), { kind: "agent_limit", message: /come back at noon/ });
     assert.equal(await answer(daepilot, "write", { ...how, folder: daemon.folder }), "done");
-    const plain = { agent, earlier: [], system: undefined, model: undefined, schema: undefined, folder: undefined };
+    const plain = { agent, earlier: [], system: undefined, model: undefined, schema: undefined, folder: undefined, readOnly: false };
     assert.deepEqual(turns, [
       { ...plain, prompt: "hi you", model: "big" },
       { ...plain, prompt: "and", earlier: ["hi you"], model: "big" },
@@ -114,6 +114,36 @@ test("agents of each kind: what they are asked, what they answer, and what they 
     assert.equal(await answer(daepilot, "x", { ...how, system: "Be short." }), agent === "droid" ? "Be short.\n\nx" : "x");
     assert.equal(turns.at(-1)!.system, agent === "droid" ? undefined : "Be short.");
   }
+});
+
+test("a task that may only read: what else the agent wants is refused, and the user isn't asked", async () => {
+  const read: Record<string, unknown>[] = [];
+  const daemon = await start({
+    agents: ["claude", "copilot", "droid"],
+    agent: async ({ use, readOnly, folder }) => {
+      read.push({ readOnly, folder });
+      const may = [await use("Read", { file_path: "a.txt" }), await use("Write", { file_path: "a.txt", content: "b" }), await use("Bash", { command: "ls" })];
+      return may.join();
+    },
+  });
+  // An app with `process` would be asked too.
+  for (const grants of [["run", "folder"], ["run", "folder", "process"]]) {
+    const daepilot = await app({ grants });
+    daepilot.approvals.onRequested(({ tool }) => assert.fail(tool));
+    const asked = daemon.asked.length;
+    assert.equal(await answer(daepilot, "x", { folder: daemon.folder, readOnly: true }), "true,false,false");
+    assert.equal(daemon.asked.length, asked);
+  }
+  assert.deepEqual(read[0], { readOnly: true, folder: daemon.folder });
+  const daepilot = await app({ grants: ["run", "folder", "process"] });
+  const holds = (await daepilot.agents()).filter((a) => a.installed).map((a) => [a.id, a.readOnly.hold, a.forks]);
+  assert.deepEqual(holds, [["claude", "strict", true], ["copilot", "loose", true], ["droid", "no", false]]);
+  // (what Copilot says of reading can't be relied on: where it asks, the answer is no)
+  const loose = { folder: daemon.folder, readOnly: true, loose: true };
+  assert.equal(await answer(daepilot, "x", { ...loose, agent: "copilot" }), "false,false,false");
+  assert.equal(read.at(-1)!.readOnly, true);
+  await assert.rejects(answer(daepilot, "x", { ...loose, agent: "droid" }), { kind: "unsupported", message: /change files/ });
+  await assert.rejects(answer(daepilot, "x", { readOnly: true }), { kind: "invalid", message: /readOnly/ });
 });
 
 test("a user who takes their time", async () => {

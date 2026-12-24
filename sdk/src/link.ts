@@ -32,6 +32,7 @@ const ROOM_TRIES = 6;
 /** What starts a daemon that the user stopped, and asks the user again who removed the app. */
 const NEW = new Set([
   "task.run",
+  "task.runReadOnly",
   "process.start",
   "approval.ask",
   "extension.install",
@@ -42,7 +43,7 @@ const NEW = new Set([
   "dashboard.open",
 ]);
 /** A daemon that makes room for a newer one has done all of these it was asked for, or never will. */
-const NOT_DONE = new Set(["task.run", "process.start", "approval.ask", "extension.start"]);
+const NOT_DONE = new Set(["task.run", "task.runReadOnly", "process.start", "approval.ask", "extension.start"]);
 
 /** Asking these twice does no harm, so they are asked again after a lost connection. */
 const REPEATABLE = new Set([

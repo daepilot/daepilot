@@ -123,6 +123,29 @@ test("an agent that does it only loosely", async () => {
   assert.equal(params.loose, true);
 });
 
+test("a task that may only read", async () => {
+  const task = await daepilot.run("look", { folder: "/x", readOnly: true });
+  const { params } = daemon.seen.find((s) => s.method === "task.runReadOnly")!;
+  assert.deepEqual([params.prompt, params.readOnly], ["look", true]);
+  daemon.finishTask(task.id, { text: "seen" });
+  assert.equal(await task.result(), "seen");
+  await daepilot.run("do", { folder: "/x", readOnly: false });
+  assert.equal(daemon.seen.filter((s) => s.method === "task.run").length, 1);
+});
+
+test("a daemon from before `readOnly`: it says so, and nothing runs", async () => {
+  daemon.unknown.add("task.runReadOnly");
+  const read = daepilot.run("look", { folder: "/x", readOnly: true });
+  await assert.rejects(read, { kind: "unknown_method", message: /older than `readOnly`, so the task wasn't started/ });
+  assert.equal(daemon.tasks.size, 0);
+  const strict = { hold: "strict", why: null };
+  const old = { id: "claude", name: "Claude Code", installed: true, version: "1", loggedIn: null, answers: strict, folder: strict };
+  daemon.canned.set("agent.list", { agents: [old] });
+  const [agent] = await daepilot.agents();
+  assert.deepEqual([agent!.folder.hold, agent!.readOnly.hold, agent!.forks], ["strict", "no", false]);
+  assert.match(agent!.readOnly.why!, /older/);
+});
+
 test("data with a JSON Schema", async () => {
   const schema = { type: "object", properties: { n: { type: "number" } } };
   const task = await daepilot.run<{ n: number }>("count", { schema });
