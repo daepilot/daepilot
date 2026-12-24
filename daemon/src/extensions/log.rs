@@ -38,9 +38,10 @@ impl Log {
         }
     }
 
-    /// A line of the daemon's.
+    /// A line of the daemon's. What the extension answered may be in it: no longer than a line of its own.
     pub fn say(&self, text: &str) {
-        self.add(DAEMON, &[text.replace('\n', " ")]);
+        let end = text.floor_char_boundary(LINE_MAX);
+        self.add(DAEMON, &[text[..end].replace('\n', " ")]);
     }
 
     pub fn add(&self, from: &str, lines: &[String]) {
@@ -192,6 +193,8 @@ mod tests {
         let line = &last(&w.home, "a", 9)[0];
         assert_eq!((&*line.from, &*line.text), ("daepilot", "one two"));
         assert!(safe::now_ms() - line.at < 60_000);
+        log.say(&"\u{e9}".repeat(LINE_MAX));
+        assert_eq!(last(&w.home, "a", 1)[0].text.len(), LINE_MAX);
         let many: Vec<String> = (0..100)
             .map(|i| format!("{i} {}", "x".repeat(8000)))
             .collect();

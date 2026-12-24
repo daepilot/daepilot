@@ -1,9 +1,10 @@
 //! Extensions: programs an app installs and the daemon keeps running, also while the app is closed.
 //!
 //! Protects against: a program the person at the computer didn't agree to (its command and grants are shown whole, and
-//! what was agreed to is what runs, whatever its folder says later); an extension with more than its app may do, now or
-//! when it was installed; another program saying `hello` for it (a new token at every start, good while it runs); an
-//! app using or seeing another app's extensions; what it started staying behind when it is stopped.
+//! what was agreed to is what runs, whatever its folder says later), or a start at login they weren't told of; an
+//! extension with more than its app may do, now or when it was installed; another program saying `hello` for it (a new
+//! token at every start, good while it runs); an app using or seeing another app's extensions; what it started staying
+//! behind when it is stopped.
 //! Doesn't protect against: the extension itself. It is no sandbox: it runs as the user and may do all the user may,
 //! its grants only limit what it asks of the daemon. Any program of this user can also change its files, or read its
 //! token from its environment. Grants its app loses while it is connected are gone at its next `hello`.
