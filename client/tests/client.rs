@@ -103,6 +103,19 @@ fn the_user_is_asked_once_and_the_token_is_kept() {
     d.client("app").close();
 }
 
+/// Tests run at once, and may well take their daemon from the same function.
+#[test]
+fn two_test_daemons_of_one_name_are_apart() {
+    let (one, two) = (TestDaemon::start("same"), TestDaemon::start("same"));
+    let (c, other) = (one.client("app"), two.client("app"));
+    let (_, o, e) = listen();
+    c.start(&echo("p"), o, e).unwrap();
+    assert_eq!((c.processes().unwrap().len(), one.asked()), (1, 1));
+    assert_eq!((other.processes().unwrap().len(), two.asked()), (0, 1));
+    c.close();
+    other.close();
+}
+
 /// Two running copies of one app: the one whose token is replaced takes up the new one instead of asking again.
 #[test]
 fn a_token_another_copy_of_the_app_replaced_is_read_again() {
@@ -458,6 +471,21 @@ fn a_stopped_daemon_says_that_it_ended_the_process() {
     d.stop();
     let exit = heard.exit();
     assert_eq!((exit.lost, exit.end), (false, Some(End::Daemon)));
+    c.close();
+}
+
+#[test]
+fn prompts_are_listed_the_oldest_first() {
+    let d = TestDaemon::start("oldest");
+    let c = d.client("app");
+    let ask = |i: usize| ApprovalAsk {
+        tool: format!("tool {i}"),
+        input: json!({}),
+        can_always: false,
+        context: Value::Null,
+    };
+    let asked: Vec<_> = (0..8).map(|i| c.ask(&ask(i)).unwrap()).collect();
+    assert_eq!(c.approvals().unwrap(), asked);
     c.close();
 }
 

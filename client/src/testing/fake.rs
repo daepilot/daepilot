@@ -405,13 +405,17 @@ impl Shared {
                     "connections": connections, "busy": busy, "draining": false }),
                 )
             }
-            "process.start" => serde_json::from_value(p.clone())
-                .map_err(Failure::invalid)
-                .and_then(|start| self.start(conn, app, start))
-                .map(|r| {
-                    self.changed(&r);
-                    json!({ "process": r.wire() })
-                }),
+            "process.start" => {
+                let start = serde_json::from_value(p.clone()).map_err(Failure::invalid);
+                match start.and_then(|start| self.start(conn, app, start)) {
+                    Ok(r) => {
+                        reply(Ok(json!({ "process": r.wire() })));
+                        self.changed(&r);
+                        return None;
+                    }
+                    Err(e) => Err(e),
+                }
+            }
             "process.open" => match find() {
                 Ok(r) => {
                     r.open(self, conn, &p["from"], reply);
@@ -490,7 +494,10 @@ impl Shared {
                 let open = prompts
                     .values()
                     .filter(|x| x.app == app && x.choice.is_none());
-                Ok(json!({ "approvals": open.map(|x| &x.approval).collect::<Vec<_>>() }))
+                let mut open: Vec<_> = open.map(|x| &x.approval).collect();
+                // the oldest first: they are numbered
+                open.sort_by_key(|a| (a.id.len(), &a.id));
+                Ok(json!({ "approvals": open }))
             }
             _ => self.task_call(app, method, p),
         })

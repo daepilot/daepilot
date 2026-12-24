@@ -161,7 +161,7 @@ Events, to attached connections:
 
 To every connection of the app that holds `process`:
 
-- `process.changed {process}`: one was started, resized or has ended, whoever asked for it. The one that starts it hears it too, before the answer.
+- `process.changed {process}`: one was started, resized or has ended, whoever asked for it. The one that starts it hears it too, after the answer.
 
 ## Tasks: `run`
 

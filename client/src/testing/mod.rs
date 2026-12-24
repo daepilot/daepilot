@@ -29,6 +29,7 @@ use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 /// A daemon that ends with this value, and its home with it.
@@ -83,7 +84,10 @@ pub(crate) fn starts(home: &Path, cmd: &mut Command) -> Result<(), Error> {
 impl TestDaemon {
     /// `name`: of the test; its home is a temporary folder.
     pub fn start(name: &str) -> TestDaemon {
-        let home = std::env::temp_dir().join(format!("daepilot-{name}-{}", std::process::id()));
+        // tests run at once, and more than one may use the name
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let (pid, n) = (std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        let home = std::env::temp_dir().join(format!("daepilot-{name}-{pid}-{n}"));
         let _ = std::fs::remove_dir_all(&home);
         let folder = home.with_extension("folder");
         let _ = std::fs::remove_dir_all(&folder);

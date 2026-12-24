@@ -194,7 +194,6 @@ fn tries(told: &Mutex<Vec<Link>>) -> usize {
     told.lock().unwrap().iter().filter(stopped).count()
 }
 
-/// It lost the daemon in a crash, and wasn't there when the user stopped the next one.
 /// Not a test: a process that is asked to end. It says so and ends with 3, or takes no notice.
 #[cfg(windows)]
 #[test]
@@ -281,6 +280,7 @@ fn a_process_that_is_asked_to_end_can_tidy_up_first() {
     c.close();
 }
 
+/// It lost the daemon in a crash, and wasn't there when the user stopped the next one.
 #[test]
 fn a_stop_holds_for_a_client_that_was_not_connected() {
     let p = Place::new();
