@@ -4,7 +4,7 @@
 mod common;
 mod running;
 
-use common::site::{PING, Phone, Site, frame};
+use common::site::{BINARY, PING, Phone, Site, TEXT, frame};
 use common::{Client, kind, wait_for};
 use daepilot::server::line::Transport;
 use daepilot::server::{Limits, ws};
@@ -438,14 +438,14 @@ fn addresses_behind_a_proxy() {
     };
     // each holds a place only until it's closed: one that stays, first
     let relay = Running::new(&["--address", "1", "--proxy"]);
-    let stays = held(&relay, "9.9.9.9, 1.1.1.1");
+    let stays = counted(&relay, "9.9.9.9, 1.1.1.1");
     let got = codes(
         &relay,
         &["1.1.1.1", "9.9.9.9", "2.2.2.2, 1.1.1.1", "2001:db8::1"],
     );
     assert_eq!(got, [Some(4429), Some(4404), Some(4429), Some(4404)]);
     drop(stays);
-    let stays = held(&relay, "2001:db8::1");
+    let stays = counted(&relay, "2001:db8::1");
     // a home's network is a /56
     let got = codes(&relay, &["2001:db8:0:ff::2", "2001:db8:0:100::1"]);
     assert_eq!(got, [Some(4429), Some(4404)]);
@@ -464,6 +464,17 @@ fn held(relay: &Running, from: &str) -> TcpStream {
     let more = format!("X-Forwarded-For: {from}\r\n");
     s.set_read_timeout(Some(common::MAX)).unwrap();
     ws::upgrade(&s, &s, "x", "/v1/host", &more).unwrap();
+    s
+}
+
+/// `held`, once the relay has counted it: behind a proxy that is after the handshake, and before it answers a hello.
+fn counted(relay: &Running, from: &str) -> TcpStream {
+    let mut s = held(relay, from);
+    let hello = Daemon::new().hello().to_string();
+    s.write_all(&frame(TEXT, hello.as_bytes(), true)).unwrap();
+    let mut first = [0];
+    s.read_exact(&mut first).unwrap();
+    assert_eq!(first, [0x80 | BINARY]);
     s
 }
 
