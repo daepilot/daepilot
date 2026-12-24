@@ -149,7 +149,7 @@ impl Lines {
 }
 
 fn text(line: &[u8]) -> String {
-    String::from_utf8_lossy(line).trim_end_matches('\r').into()
+    safe::said(line).trim_end_matches('\r').into()
 }
 
 #[cfg(test)]

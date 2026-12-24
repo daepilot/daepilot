@@ -247,6 +247,12 @@ impl Child {
                 tail.extend_from_slice(&buf[..n]);
                 let over = tail.len().saturating_sub(STDERR_MAX);
                 tail.drain(..over);
+                if over > 0 {
+                    // not from inside a character
+                    let inside = |b: &&u8| **b & 0xC0 == 0x80;
+                    let half = tail.iter().take(3).take_while(inside).count();
+                    tail.drain(..half);
+                }
             }
             let _ = tx.send(());
         });
@@ -271,7 +277,7 @@ impl Child {
     /// The end of what it has written to stderr so far.
     pub fn tail(&self) -> String {
         let tail = self.tail.lock().unwrap();
-        String::from_utf8_lossy(&tail).trim().to_string()
+        safe::said(&tail).trim().to_string()
     }
 
     /// Ends its input, gives it `max` to leave by itself (it may be saving the conversation), then ends the tree.
@@ -338,7 +344,7 @@ fn reads(mut from: impl Read + Send + 'static) -> mpsc::Receiver<String> {
     thread::spawn(move || {
         let mut s = vec![];
         let _ = from.read_to_end(&mut s);
-        let _ = tx.send(String::from_utf8_lossy(&s).into_owned());
+        let _ = tx.send(safe::said(&s));
     });
     rx
 }
@@ -378,6 +384,22 @@ mod tests {
             let _ = tx.send(());
         });
         assert!(rx.recv_timeout(Duration::from_secs(20)).is_ok());
+    }
+
+    /// It says so in the user's language and in the code page of the console, as when `node` isn't in the PATH of an npm
+    /// program.
+    #[cfg(windows)]
+    #[test]
+    fn what_cmd_complains_of_can_be_read() {
+        let dir = crate::tasks::fake::temp();
+        let command = ["cmd.exe", "/d", "/c", "no-such-program"].map(String::from);
+        let said = Child::start(&command, &[], dir.path(), &[])
+            .unwrap()
+            .complaint();
+        assert!(
+            said.contains("no-such-program") && !said.contains('\u{fffd}'),
+            "{said}"
+        );
     }
 
     fn names(v: &[&str]) -> impl Iterator<Item = String> {

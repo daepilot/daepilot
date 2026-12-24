@@ -60,6 +60,35 @@ pub fn visible_lines(s: &str) -> String {
     s.split('\n').map(visible).collect::<Vec<_>>().join("\n")
 }
 
+/// What a program wrote for people. A line that isn't UTF-8 is taken as text in the code page of this Windows' consoles:
+/// `cmd.exe` writes so, among lines of others that don't.
+pub fn said(bytes: &[u8]) -> String {
+    let lines = bytes.split(|b| *b == b'\n').map(|line| {
+        #[cfg(windows)]
+        // (one that only stops in the middle of a character is UTF-8)
+        if std::str::from_utf8(line).is_err_and(|e| e.error_len().is_some())
+            && let Some(text) = of_console(line)
+        {
+            return text;
+        }
+        String::from_utf8_lossy(line).into_owned()
+    });
+    lines.collect::<Vec<_>>().join("\n")
+}
+
+/// None: it isn't text in that code page either.
+#[cfg(windows)]
+fn of_console(line: &[u8]) -> Option<String> {
+    use windows_sys::Win32::Globalization::{CP_OEMCP, MB_ERR_INVALID_CHARS, MultiByteToWideChar};
+    // no code page has characters with more units than bytes
+    let mut wide = vec![0u16; line.len()];
+    let len = i32::try_from(line.len()).ok()?;
+    let (from, to) = (line.as_ptr(), wide.as_mut_ptr());
+    // SAFETY: both are ours, and `len` long
+    let n = unsafe { MultiByteToWideChar(CP_OEMCP, MB_ERR_INVALID_CHARS, from, len, to, len) };
+    (n > 0).then(|| String::from_utf16_lossy(&wide[..n as usize]))
+}
+
 /// Writes `value` as JSON, whole or not at all, readable by this user only.
 pub fn write(path: &Path, value: &impl Serialize) -> Result<(), Failure> {
     serde_json::to_vec_pretty(value)
@@ -580,6 +609,19 @@ pub mod fakes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_a_program_said() {
+        let whole = "한 줄\r\n\u{1f600}\n";
+        assert_eq!(said(whole.as_bytes()), whole);
+        assert_eq!(said(&"한글".as_bytes()[..5]), "한\u{fffd}");
+        // a line of another kind changes nothing about those around it
+        let mixed = said(&["가\n".as_bytes(), b"a\xff\xff", "\n나".as_bytes()].concat());
+        assert!(
+            mixed.starts_with("가\na") && mixed.ends_with("\n나"),
+            "{mixed}"
+        );
+    }
 
     #[test]
     fn half_a_character_is_read_as_a_mark() {
