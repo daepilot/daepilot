@@ -152,11 +152,10 @@ describe("the code in docs/guide.md, run", { skip: unready }, () => {
 
   test("many: the question goes before the parts that wait", async () => {
     const order: string[] = [];
-    let go = () => {};
-    const wait = new Promise<void>((done) => (go = done));
+    const go: (() => void)[] = [];
     answers(async ({ prompt }) => {
       order.push(prompt);
-      if (prompt.startsWith("fill")) await wait;
+      if (prompt.startsWith("fill")) await new Promise<void>((done) => go.push(done));
       return "x";
     });
     const filler = await connect({ app: "filler", name: "Filler" });
@@ -164,7 +163,11 @@ describe("the code in docs/guide.md, run", { skip: unready }, () => {
     for (let i = 0; i < 4; i++) await filler.run(`fill ${i}`);
     const app = start("many");
     await until(() => app.out.includes('["question","queued"]') || app.child.exitCode !== null);
-    go();
+    await until(() => go.length === 4);
+    // One place first: those that begin together may be heard in any order.
+    go.shift()!();
+    await until(() => order.length > 4);
+    for (const end of go) end();
     assert.equal((await app.ended)[0], 0, app.err);
     assert.equal(order[4], "What is a lighthouse?");
     assert.match(app.out, /^\["part 0","queued"\]$/m);
