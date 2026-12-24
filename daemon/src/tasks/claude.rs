@@ -456,6 +456,11 @@ fn under(path: &Path, folder: &Path) -> bool {
 /// touched: on Windows, looking at one can sign in to a server.
 pub fn is_inside(folder: &Path, path: &str) -> bool {
     let folder = plain(folder);
+    // (Claude Code, for one, takes spaces around a path away before it reads)
+    leads_inside(&folder, path) && (path.trim() == path || leads_inside(&folder, path.trim()))
+}
+
+fn leads_inside(folder: &Path, path: &str) -> bool {
     let mut full = PathBuf::new();
     for part in folder.join(path).components() {
         match part {
@@ -466,13 +471,13 @@ pub fn is_inside(folder: &Path, path: &str) -> bool {
             p => full.push(p),
         }
     }
-    if path.starts_with('~') || !under(&full, &folder) {
+    if path.starts_with('~') || !under(&full, folder) {
         return false;
     }
     // what doesn't exist yet is where its nearest existing folder is
     full.ancestors()
         .find_map(|a| a.canonicalize().ok())
-        .is_some_and(|real| under(&plain(&real), &folder))
+        .is_some_and(|real| under(&plain(&real), folder))
 }
 
 /// A canonical path the way programs write it (Windows: without `\\?\`).
@@ -511,6 +516,9 @@ mod tests {
         let read = |p: &str| reads_inside("Read", &json!({ "file_path": p }), &folder);
         assert!(read("a.txt") && read("sub/../a.txt") && read(&here.join("sub").to_string_lossy()));
         assert!(!read("../out.txt") && !read("sub/../../out.txt") && !read("../in-not/x"));
+        // some agents take the spaces around a path away
+        assert!(!read(" ../out.txt") && !read(&format!("\t{}", out.display())) && !read(" ~/x"));
+        assert!(read(" a.txt "));
         assert!(!read(&out.to_string_lossy()) && !read("~/x") && !read("//server/share/x"));
         assert!(!reads_inside("Read", &json!({}), &folder));
         assert!(reads_inside("Grep", &json!({ "pattern": "../x" }), &folder));
