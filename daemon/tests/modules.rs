@@ -136,7 +136,8 @@ impl Module for Fake {
         self.busy.load(Ordering::SeqCst)
     }
     fn stop(&self) {
-        self.saw("stop".into());
+        let there = self.ctx.out.connections("ext:x") > 0;
+        self.saw(if there { "stop with x" } else { "stop" }.into());
     }
 }
 
@@ -494,6 +495,22 @@ fn an_update_waits_for_a_call_at_work() {
         t.daemon.take().unwrap().wait();
         assert!(c.ended());
         t.fake.go.store(true, Ordering::SeqCst);
+    }
+}
+
+/// An extension is told before it is ended, for an update too. Everybody else goes to the next daemon at once.
+#[test]
+fn an_extension_is_still_connected_when_the_parts_stop() {
+    for how in ["restart", "whenIdle"] {
+        let mut t = start(Limits::default());
+        let mut x = t.home.connect();
+        let hello = json!({ "protocol": 1, "extension": "x", "token": "good" });
+        x.call("hello", hello).unwrap();
+        let stop = json!({ how: true });
+        t.home.cli().call("daemon.stop", stop).unwrap();
+        t.daemon.take().unwrap().wait();
+        assert!(t.fake.has_seen("stop with x"), "{how}");
+        assert!(x.ended());
     }
 }
 

@@ -11,7 +11,7 @@ pub mod line;
 mod rpc;
 pub mod ws;
 
-use crate::module::{Accept, Consent, Ctx, DeviceGate, ExtensionGate, Module, Opens, Way};
+use crate::module::{Accept, Consent, Ctx, DeviceGate, ExtensionGate, Kind, Module, Opens, Way};
 use crate::safe;
 use daepilot_protocol::{ErrorKind, Failure, Grant, PROTOCOL};
 use files::Info;
@@ -207,7 +207,7 @@ impl Server {
                     if s.idle() {
                         // at once: who asks for something while the parts stop is served by the next daemon
                         if s.makes_room() {
-                            s.hub.close_all(s.goodbye(), Duration::ZERO);
+                            s.send_on();
                         }
                         return s.stop_now();
                     }
@@ -217,6 +217,17 @@ impl Server {
                 s.rest(Duration::from_millis(200));
             }
         });
+    }
+
+    /// Everybody to the next daemon. Extensions stay: they are told before their part ends them.
+    fn send_on(&self) {
+        let stays = |c: &Arc<hub::Conn>| {
+            let who = c.caller();
+            who.is_some_and(|w| matches!(w.kind, Kind::Extension(_)))
+        };
+        for c in self.hub.all().iter().filter(|c| !stays(c)) {
+            c.close(self.goodbye());
+        }
     }
 
     fn idle(&self) -> bool {
