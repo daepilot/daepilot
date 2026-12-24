@@ -119,6 +119,11 @@ describe("the code in docs/guide.md, run", { skip: unready }, () => {
     assert.deepEqual(lines.slice(2).sort(), ["Written.", "[[]]"]);
   });
 
+  test("read-only", async () => {
+    answers(async ({ use, readOnly }) => `${readOnly} ${await use("Write", write)}`);
+    assert.equal(await run("read-only"), "true false\n");
+  });
+
   test("errors", async () => {
     answers(({ prompt }) => {
       throw new DaepilotError(prompt as "agent_login", `it is ${prompt}`);

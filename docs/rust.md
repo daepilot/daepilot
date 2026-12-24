@@ -152,9 +152,9 @@ fn name_a_bakery(daepilot: &Client) -> Result<String, Error> {
 }
 ```
 
-- `continues` goes on from an earlier task that is done, with the same agent and folder. Without it, a task knows nothing of the others.
+- `continues` goes on from an earlier task that is done, with the same agent and folder; from the same one twice, if the agent's `forks` is true. Without it, a task knows nothing of the others.
 - Without `agent`, daepilot takes an installed one that can be held to all its limits.
-- `agents()` lists what daepilot knows, for a choice in your settings. `answers` is for tasks without a folder, `folder` for those with one; `why` says in a sentence what the agent can't be held to.
+- `agents()` lists what daepilot knows, for a choice in your settings. `answers` is for tasks without a folder, `folder` for those with one, `read_only` for those that may only read there; `why` says in a sentence what the agent can't be held to.
 - An agent that is `Hold::Loose` runs only when it is named and with `loose: true`, and after the user agreed in a dialog of the system. `run` waits for their answer.
 
 ### Work in a folder
@@ -193,7 +193,9 @@ fn clicked(daepilot: &Client, prompt: &Approval, yes: bool) -> Result<(), Error>
 }
 ```
 
-`on_waiting` gives all that wait: now, after each change, and after a lost connection. Show all of `ask.input`: it is what the user agrees to. `Choice::Always` holds for the same tool in the same conversation. After a no the agent goes on without it, and usually says so.
+`on_waiting` gives all that wait: now, after each change, and after a lost connection. Show all of `ask.input`: it is what the user agrees to. `Choice::Always` holds for the same tool in the same conversation. After a no the agent goes on without it, and usually says so. What is in `ask.input` depends on the agent: [the guide](guide.md#what-an-approval-is-about) has a table.
+
+With `read_only: true` beside `folder` the agent only reads there. Whatever else it wants is refused, and nobody is asked. An agent that can't be held to that is `Unsupported`, and a daemon that is older than this runs nothing: `UnknownMethod`.
 
 ### Tasks that outlive the app
 
