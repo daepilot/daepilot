@@ -125,7 +125,7 @@ export class Link {
         return this.#use(await this.#open(0));
       } catch (error) {
         const makesRoom = this.#code === RESTARTS || hasKind(error, "draining");
-        if (!makesRoom || tries === ROOM_TRIES) throw error;
+        if (!makesRoom || tries === ROOM_TRIES) throw (hasKind(error, "disconnected") && this.#why()) || error;
         await sleep(wait, this.#abort.signal);
       }
     }
@@ -222,7 +222,7 @@ export class Link {
       if (call.signal?.aborted) call.fail(cancelled());
       else if (this.#ended) call.fail(this.#ended);
       else if (!call.sent || repeatable(call.method)) again.push(call);
-      else call.fail(new DaepilotError("disconnected", `${call.method}: the connection was lost before the answer`));
+      else call.fail(new DaepilotError("disconnected", `${call.method}: the connection was lost before the answer`, this.#off));
     }
     for (const call of again) call.sent = false;
     this.#waiting.unshift(...again);

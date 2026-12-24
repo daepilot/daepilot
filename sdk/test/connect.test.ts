@@ -306,6 +306,20 @@ test("a stop while the user is asked, too", async () => {
   await daepilot.close();
 });
 
+test("a stop in the middle of a call: the error says that it was one", async () => {
+  daemon.onRequest = (method) => {
+    if (method === "app.register") void daemon.end(4000);
+  };
+  await assert.rejects(connect(quiz), { kind: "disconnected", reason: "stopped" });
+  daemon.onRequest = () => {};
+  const daepilot = await connect({ ...quiz, grants: ["run", "process"] });
+  daemon.onRequest = (method) => {
+    if (method === "approval.ask") void daemon.end(4000);
+  };
+  await assert.rejects(daepilot.approvals.ask({ tool: "x", input: {} }), { kind: "disconnected", reason: "stopped" });
+  await daepilot.close();
+});
+
 test("what a daemon that makes room didn't do is asked of the next one", async () => {
   const daepilot = await connect(quiz);
   daemon.onRequest = (method) => {
