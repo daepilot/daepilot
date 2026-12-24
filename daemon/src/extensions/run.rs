@@ -198,8 +198,16 @@ impl Extensions {
     /// It has run for a while: the version before it goes.
     fn settled(&self, name: &str) {
         let trial = self.lock().all.get(name).is_some_and(|e| e.trial);
-        if trial {
-            self.settle(name);
+        if !trial {
+            return;
+        }
+        self.settle(name);
+        // not from here: who holds `ops` may wait for this thread to end
+        if let Some(me) = self.me.upgrade() {
+            std::thread::spawn(move || {
+                let _op = me.ops.take();
+                me.starts_at_login(None);
+            });
         }
     }
 

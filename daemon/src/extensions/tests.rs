@@ -1367,3 +1367,55 @@ fn what_is_being_stopped_does_not_go_on_after_an_update() {
     next.started("ws://127.0.0.1:2/v1");
     assert!(next.lock().all["a-0"].is == Is::Stopped);
 }
+
+/// Nothing is left that needs it, or its version that does is back.
+#[test]
+fn the_start_at_login_goes_and_comes_back_with_what_needs_it() {
+    static ON: Mutex<bool> = Mutex::new(false);
+    let login: System = (
+        || Ok(*ON.lock().unwrap()),
+        |on| {
+            *ON.lock().unwrap() = on;
+            Ok(())
+        },
+    );
+    let starts = || *ON.lock().unwrap();
+    let s = Scene::new(FAST);
+    s.x.stop();
+    let new = || {
+        let x = Extensions::with(s.w.ctx(), FAST, Some(login));
+        x.started("ws://127.0.0.1:1/v1");
+        x
+    };
+    let x = new();
+    let install = |manifest| {
+        let p = json!({ "path": s.folder(manifest) });
+        x.call(&app("a"), "extension.install", p).unwrap()
+    };
+    install(json!({ "version": "1" }));
+    let kid = s.kid();
+    let Who {
+        app: name,
+        kind,
+        grants,
+    } = x.hello("phone", kid.token()).unwrap();
+    x.came(&Caller {
+        conn: 7,
+        app: name,
+        kind,
+        grants,
+    });
+    assert!(starts());
+    // one that doesn't need it, and fails
+    install(json!({ "version": "2", "autostart": false, "command": ["./not-there"] }));
+    until("the version before", || version(&x).0 == "1");
+    s.kid();
+    let list = x.call(&cli(9), "extension.list", json!({})).unwrap();
+    assert!(starts() && list["extensions"][0]["startsAtLogin"] == true);
+    // its app was removed, and the daemon ended before it came to this
+    x.stop();
+    s.w.out.apps.lock().unwrap().remove("a");
+    let x = new();
+    assert!(!starts() && !s.w.home.join(crate::autostart::PARTS).exists());
+    x.stop();
+}

@@ -301,7 +301,6 @@ impl Extensions {
 
     /// The daemon answers on `url`: starts those that start by themselves, or after an update those that ran.
     pub fn started(&self, url: &str) {
-        self.look_at_login();
         let names: Vec<(String, String)> = {
             let mut st = self.lock();
             st.url = url.into();
@@ -314,6 +313,8 @@ impl Extensions {
             own.map(|r| (r.name.clone(), r.app.clone())).collect()
         };
         let _op = self.ops.take();
+        // it may have ended before it came to this, or it didn't work then
+        self.starts_at_login(None);
         for (name, app) in names {
             // the daemon may have ended while its app was being removed
             if self.most(&app).is_some() {
@@ -484,9 +485,15 @@ impl Extensions {
     fn starts_at_login(&self, agreed: Option<&str>) {
         let (one, any) = {
             let st = self.lock();
-            let mut all = st.all.values().filter(|e| e.record.login);
-            let one = all.clone().find(|e| Some(&*e.record.name) == agreed);
-            (one.map(|e| e.log.clone()), all.next().is_some())
+            let one = agreed.and_then(|name| st.all.get(name));
+            let one = one.filter(|e| e.record.login);
+            // the version before may come back, and the person agreed to it for that one
+            let back = |e: &Ext| {
+                let last = safe::read::<Record>(&before(&self.dir, &e.record.name).1);
+                e.trial && last.is_some_and(|r| r.login)
+            };
+            let needs = |e: &Ext| (e.record.login || back(e)) && self.most(&e.record.app).is_some();
+            (one.map(|e| e.log.clone()), st.all.values().any(needs))
         };
         if let Some(log) = one {
             if let Err(e) = self.login.wants() {
