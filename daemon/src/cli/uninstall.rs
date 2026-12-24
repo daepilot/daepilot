@@ -9,7 +9,7 @@ use std::time::Duration;
 
 /// What daepilot has in its folder (docs/protocol.md, "Files"), without `bin` and the lock. The folder may have been
 /// there before and have something else in it.
-const FILES: [&str; 10] = [
+const FILES: [&str; 11] = [
     "daemon.json",
     "daemon.token",
     "daemon.log",
@@ -18,6 +18,7 @@ const FILES: [&str; 10] = [
     "install.lock",
     "apps.json",
     "apps.json.bad",
+    "autostart.json",
     "devices.json",
     "remote.key",
 ];

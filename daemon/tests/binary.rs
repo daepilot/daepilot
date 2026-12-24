@@ -486,6 +486,35 @@ fn a_start_while_the_last_daemon_still_stops() {
     assert!(ok, "{text}");
 }
 
+/// Nobody ends one whose starter is gone: it waits for its turn, and the user stops the daemon meanwhile.
+#[test]
+fn one_that_waited_does_not_run_after_a_stop() {
+    let mut d = run();
+    let child = daepilot(&d.home, &["daemon", "run"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    // the first one is ended with `d`, this one here
+    let first = std::mem::replace(&mut d.child, child);
+    let mut first = Running {
+        child: first,
+        home: Home::new(),
+    };
+    let begun = || d.home.log().matches("CONSENT COMES").count() == 2;
+    wait_for("the second", begun);
+    std::thread::sleep(Duration::from_millis(100));
+    d.home.cli().call("daemon.stop", json!({})).unwrap();
+    first.child.wait().unwrap();
+    let mut code = None;
+    wait_for("the second to end", || {
+        code = d.child.try_wait().unwrap();
+        code.is_some()
+    });
+    assert_eq!(code.unwrap().code(), Some(3));
+    assert!(files::stopped_file(&d.home.0).exists());
+}
+
 #[test]
 fn a_file_answers_only_in_a_home_of_its_own() {
     let mut c = Command::new(env!("CARGO_BIN_EXE_daepilot"));

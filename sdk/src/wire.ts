@@ -119,7 +119,21 @@ export interface ExtensionInfo {
   app: string;
   state: "stopped" | "starting" | "running" | "failed";
   error: string | null;
+  /** Why it ended last, or didn't start, since the daemon started. Stays when it runs again. */
+  lastError?: { at: number; message: string } | null;
   grants: Grant[];
+  /** The folder it keeps things in, as `Extension.data`. */
+  data?: string;
+  /** It has `autostart`, and the daemon starts when the user logs in. False: it waits until an app is opened. */
+  startsAtLogin?: boolean;
+}
+
+/** A line of an extension's log. */
+export interface LogLine {
+  at: number;
+  /** `daepilot`: what the daemon did with it, and why. */
+  from: "stdout" | "stderr" | "daepilot";
+  text: string;
 }
 
 /** The ways in for devices. The computer's Tailscale addresses always are one. What is left out stays as it is. */

@@ -52,16 +52,27 @@ pub fn read_token(home: &Path) -> Option<String> {
 pub fn log(home: &Path, line: &str) {
     static ONE: Mutex<()> = Mutex::new(());
     let _g = super::lock(&ONE);
-    let file = log_file(home);
-    if std::fs::metadata(&file).is_ok_and(|m| m.len() > LOG_MAX) {
-        let _ = std::fs::rename(&file, home.join("daemon.log.1"));
+    let line = safe::visible(line);
+    append(&log_file(home), &format!("{} {line}\n", safe::now_ms()));
+}
+
+/// Adds to a log. Once it's too long it goes on in a new one, and only the one `before` that is kept.
+pub fn append(file: &Path, text: &str) {
+    if std::fs::metadata(file).is_ok_and(|m| m.len() > LOG_MAX) {
+        let _ = std::fs::rename(file, before(file));
     }
     // for this user only, when it's the first line
-    let _ = safe::create(&file);
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&file) {
-        let line = safe::visible(line);
-        let _ = f.write_all(format!("{} {line}\n", safe::now_ms()).as_bytes());
+    let _ = safe::create(file);
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(file) {
+        let _ = f.write_all(text.as_bytes());
     }
+}
+
+/// `daemon.log.1` of `daemon.log`.
+pub fn before(log: &Path) -> PathBuf {
+    let mut name = log.as_os_str().to_owned();
+    name.push(".1");
+    name.into()
 }
 
 pub fn lock_file(home: &Path) -> PathBuf {

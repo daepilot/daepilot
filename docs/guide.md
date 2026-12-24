@@ -302,7 +302,7 @@ Call `shell.resize(cols, rows)` when the window changes. Output from before was 
 
 ## An extension: your code while the app is closed
 
-An extension is a program of yours that the daemon starts, and starts again when it ends. It has the same SDK. This one is `digest.ts`:
+An extension is a program of yours that the daemon starts, and starts again when it ends. With `autostart` that begins when the user logs in, before any app is opened. It has the same SDK. This one is `digest.ts`:
 
 ```ts extension
 import { extension } from "@daepilot/sdk";
@@ -332,19 +332,71 @@ Beside that file, `extension/daepilot.json`:
 
 `node` must be on the user's computer. If you can't count on that, ship a program that needs nothing, and name it as `./program`.
 
-Your app installs it, with the `extension` grant. The user is asked each time, so look first whether this version is there:
+Your app installs it, with the `extension` grant, whenever it starts. The user is asked, also whether it may start when they log in; with `ifChanged` only when a file is another one than those installed:
 
 ```ts install part
-const all = await daepilot.extensions.list();
-if (all.find(({ name }) => name === "my-app-digest")?.version !== "1.0.0") {
-  await daepilot.extensions.install("extension");
-}
 daepilot.extensions.onEvent((name, event, params) => console.log(name, event, params));
+await daepilot.extensions.install("extension", { ifChanged: true });
 const { summary } = await daepilot.extensions.call<{ summary: string }>("my-app-digest", "digest", { text: "…" });
 console.log(summary);
 ```
 
-Its tasks are its own: the app doesn't see them in `tasks()`.
+- Its tasks are its own: the app doesn't see them in `tasks()`.
+- What it sends with `emit` while your app isn't connected is lost. Let the event say only that there is something new, keep the rest in the extension, and `call` for it when your app starts.
+- `call` waits while the extension starts. `unsupported`: it is stopped or failed, and the message says why. `interrupted`: it ended or was updated before it answered, and may have done some of it; ask again if that does no harm.
+- `stop` lasts until `start`, over a restart and an update too. So `install` can answer `stopped`, without an error: after a `stop`, and without `autostart`. That the program in `command` isn't there shows only once it is started.
+- `onChanged` tells your app when one runs, ends or fails. `startsAtLogin` in `list` is false when the daemon doesn't start at login, maybe because the user turned that off: the extension then waits until an app is opened.
+
+### What it keeps
+
+It runs in a copy of your folder, and an update is a new copy. What it wants to find again belongs in `data`, a folder that stays until the extension is removed:
+
+```ts keep
+import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { extension } from "@daepilot/sdk";
+
+const daepilot = await extension();
+const file = join(daepilot.data, "notes.json");
+const notes: string[] = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : [];
+
+function save() {
+  // Renamed, so that the file is whole whenever the computer is turned off.
+  writeFileSync(`${file}.new`, JSON.stringify(notes));
+  renameSync(`${file}.new`, file);
+}
+
+daepilot.onStop(save);
+daepilot.onCall((method, note) => {
+  if (method === "add") notes.push(note);
+  return notes;
+});
+```
+
+`onStop` is called before it is stopped, updated or removed, and when the daemon stops. It has three seconds. After a crash, or when the computer is turned off, nothing calls it: save at once what must not be lost.
+
+### Developing and debugging one
+
+Bundle it and run this. With other code it is installed again, under the same version too, and the user, you, is asked:
+
+```ts develop part
+const { state, error } = await daepilot.extensions.install("extension", { ifChanged: true });
+console.log(state, error ?? "");
+for (const { at, from, text } of await daepilot.extensions.log("my-app-digest", { lines: 50 })) {
+  console.log(new Date(at).toLocaleTimeString(), from, text);
+}
+```
+
+The log has what the extension wrote with `console.log` and `console.error`, and when the daemon started it, why it ended and when it starts again. `lastError` in `list` says why it ended last, also when it runs again. The user has the same in the terminal, and it works when nothing runs:
+
+```sh
+daepilot extensions                      # what is installed, and how it is
+daepilot extensions log my-app-digest    # stop and start work like this too
+```
+
+- After five ends in five minutes it is `failed`, until `start` or another version. If it is an update that didn't run for a minute, the version before it is put back: `version` is the old one again, and `lastError` says why. Installing the same files again with `ifChanged` does nothing then.
+- To use a debugger, make the command `["node", "--inspect", "main.mjs"]` and open `chrome://inspect`. While it stands at a breakpoint it can't answer the daemon: after a minute and a half its `error` says so, and after ten minutes it is started again. `--inspect-brk` waits before the extension has said hello, which it has to within 30 seconds.
+- In your app's tests, the test daemon below runs extensions too.
 
 ## The app on a phone
 
@@ -409,11 +461,12 @@ daepilot status            # what runs, for which app; --watch keeps it up to da
 daepilot tasks             # tasks stop <id>
 daepilot usage             # by app and agent: 24 hours, 7 days, 30 days
 daepilot apps              # apps remove <id>
+daepilot extensions        # extensions stop <name>, start <name>, log <name>
 daepilot devices           # devices remove <id>, remote off
 daepilot open              # the dashboard
 ```
 
-`status`, `tasks`, `usage`, `apps` and `devices` take `--json`. On a computer you reach over SSH, `daepilot open --url` prints the address: forward its port (`ssh -L <port>:127.0.0.1:<port> …`) and open it within a minute.
+`status`, `tasks`, `usage`, `apps`, `extensions` and its `log`, and `devices` take `--json`. On a computer you reach over SSH, `daepilot open --url` prints the address: forward its port (`ssh -L <port>:127.0.0.1:<port> …`) and open it within a minute.
 
 ## Tests for your app
 

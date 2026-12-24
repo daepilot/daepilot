@@ -9,7 +9,7 @@ use daepilot_protocol::{ErrorKind, Failure, Grant};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::thread;
@@ -61,9 +61,17 @@ pub struct Conn {
     /// when the wait for its `hello` began, and when it was last heard
     pub since: Mutex<Instant>,
     pub heard: Mutex<Instant>,
+    /// pings since it was last heard
+    pub unanswered: AtomicU32,
 }
 
 impl Conn {
+    /// Something came from it.
+    pub fn hear(&self) {
+        *lock(&self.heard) = Instant::now();
+        self.unanswered.store(0, Ordering::SeqCst);
+    }
+
     /// Who it said it is. None before `hello`.
     pub fn caller(&self) -> Option<&Caller> {
         self.caller.get()
@@ -207,7 +215,7 @@ impl Conn {
     /// Reads what the client sends. It counts as heard with every piece: a large message may take long.
     pub fn receive(&self, buf: &mut [u8]) -> std::io::Result<usize> {
         let n = self.socket.read(buf)?;
-        *lock(&self.heard) = Instant::now();
+        self.hear();
         Ok(n)
     }
 
@@ -265,6 +273,7 @@ impl Hub {
             slow_done: Condvar::new(),
             since: Mutex::new(now),
             heard: Mutex::new(now),
+            unanswered: AtomicU32::new(0),
         });
         let (c, writing) = (conn.clone(), self.writing.clone());
         writing.fetch_add(1, Ordering::SeqCst);
@@ -366,6 +375,11 @@ impl Outbox for Hub {
             let o = lock(&c.out);
             if o.closing.is_some() { 0 } else { o.bytes }
         })
+    }
+
+    fn unanswered(&self, conn: u64) -> u32 {
+        self.get(conn)
+            .map_or(0, |c| c.unanswered.load(Ordering::SeqCst))
     }
 
     fn waiting_app(&self, app: &str, needs: Option<Grant>) -> usize {

@@ -1,6 +1,7 @@
 //! "Tailscale" in these tests is 127.0.0.1: nothing here listens on a network.
 
 use super::*;
+use crate::autostart::System;
 use crate::safe::fakes::*;
 use std::net::Ipv4Addr;
 use std::sync::mpsc::{Receiver, channel};
@@ -360,7 +361,7 @@ fn starting_over() {
     let (id, token) = phone;
     let key = s.r.key().unwrap().public.clone();
     s.r.stop();
-    assert_eq!(reset(&s.w.home, WORKS.1).unwrap(), 1);
+    assert_eq!(reset(&s.w.home, Some(WORKS)).unwrap(), 1);
     // the old daemon's last connection ends only now: it leaves the files alone
     s.r.gone(&there);
     let (r, _came) = remote(&s.w, &s.ips, |ip| ip.is_loopback());
@@ -378,7 +379,7 @@ fn starting_over() {
     // files nobody can read any more
     std::fs::write(s.w.home.join("devices.json"), "{").unwrap();
     std::fs::write(s.w.home.join("remote.key"), "?").unwrap();
-    assert_eq!(reset(&s.w.home, WORKS.1).unwrap(), 0);
+    assert_eq!(reset(&s.w.home, Some(WORKS)).unwrap(), 0);
 }
 
 #[test]
@@ -518,7 +519,7 @@ fn starts() -> bool {
 }
 
 /// Off; "Tailscale" is nowhere, 127.0.0.1 is a private address.
-fn wide(w: &World, autostart: Autostart) -> Arc<Remote> {
+fn wide(w: &World, autostart: System) -> Arc<Remote> {
     let quick = Duration::from_millis(5);
     let of_it: fn(IpAddr) -> bool = |ip| ip.is_loopback();
     let around = Around {
@@ -542,7 +543,7 @@ fn wide(w: &World, autostart: Autostart) -> Arc<Remote> {
     r
 }
 
-const WORKS: Autostart = (
+const WORKS: System = (
     || Ok(starts()),
     |on| {
         *STARTS.lock().unwrap() = on;
@@ -707,19 +708,39 @@ fn it_starts_with_the_computer_while_it_is_on() {
     off(&r);
     assert!(starts());
     WORKS.1(false).unwrap();
+    // an extension needs it still
+    let other = Part::new("extensions", &w.home, Some(WORKS));
+    enable(&r, json!({ "lan": true })).unwrap();
+    other.wants().unwrap();
+    off(&r);
+    assert!(starts());
+    other.leaves().unwrap();
+    assert!(!starts());
     // starting over leaves nothing that starts, but what the user wanted
     for (mine, after) in [(false, false), (true, true)] {
         WORKS.1(mine).unwrap();
         enable(&r, json!({ "lan": true })).unwrap();
         r.stop();
-        reset(&w.home, WORKS.1).unwrap();
+        reset(&w.home, Some(WORKS)).unwrap();
         assert_eq!(starts(), after);
         r = wide(&w, WORKS);
     }
     WORKS.1(false).unwrap();
+    // an earlier daemon had turned it on, and kept that with the devices
+    enable(&r, json!({ "lan": true })).unwrap();
+    r.stop();
+    crate::autostart::forget(&w.home);
+    let file = w.home.join("devices.json");
+    let mut saved: Value = safe::read(&file).unwrap();
+    saved["autostart"] = json!(true);
+    safe::write(&file, &saved).unwrap();
+    let r = wide(&w, WORKS);
+    assert!(starts());
+    off(&r);
+    assert!(!starts());
     r.stop();
     // it can't: remote is on all the same
-    let unable: Autostart = (|| Ok(false), |_| Err(Io::Unsupported.into()));
+    let unable: System = (|| Ok(false), |_| Err(Io::Unsupported.into()));
     let r = wide(&w, unable);
     assert_eq!(enable(&r, json!({ "lan": true })).unwrap()["enabled"], true);
     assert_eq!(off(&r)["remote"]["enabled"], false);

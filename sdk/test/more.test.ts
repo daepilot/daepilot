@@ -49,6 +49,7 @@ test("extensions and remote say what the protocol says", async () => {
     "extension.stop": { extension: one },
     "extension.list": { extensions: [one] },
     "extension.remove": {},
+    "extension.log": { lines: [{ at: 1, from: "stderr", text: "oops" }] },
     "extension.call": [1, 2],
     "remote.enable": { remote },
     "remote.disable": { remote },
@@ -67,6 +68,8 @@ test("extensions and remote say what the protocol says", async () => {
   assert.deepEqual(await daepilot.extensions.stop("phone"), one);
   assert.deepEqual(await daepilot.extensions.list(), [one]);
   assert.deepEqual(await daepilot.extensions.call<number[]>("phone", "m", { a: 1 }), [1, 2]);
+  assert.deepEqual(await daepilot.extensions.log("phone", { lines: 5 }), [{ at: 1, from: "stderr", text: "oops" }]);
+  assert.deepEqual(daemon.seen.at(-1), { method: "extension.log", params: { name: "phone", lines: 5 } });
   await daepilot.extensions.remove("phone");
   const options = { port: 1, lan: true, relay, relayToken: "t" };
   assert.deepEqual(await daepilot.remote.enable(options), remote);
@@ -83,6 +86,12 @@ test("extensions and remote say what the protocol says", async () => {
   const event = new Promise((done) => daepilot.extensions.onEvent((...args) => done(args)));
   daemon.event("ide", "extension.event", { name: "phone", event: "rang", params: 5 });
   assert.deepEqual(await event, ["phone", "rang", 5]);
+  const changed = new Promise((done) => daepilot.extensions.onChanged(done));
+  daemon.event("ide", "extension.changed", { extension: { ...one, state: "failed" } });
+  assert.deepEqual(await changed, { ...one, state: "failed" });
+  // It was removed while it started.
+  daemon.canned.set("extension.list", { extensions: [] });
+  await assert.rejects(daepilot.extensions.install("."), { kind: "not_found" });
   await daepilot.close();
 });
 
@@ -101,6 +110,18 @@ test("an extension: hello from its environment, invoke, emit, and the end", asyn
   assert.equal((await invoke("add", { a: 1, b: 2 })).result, 3);
   assert.deepEqual((await invoke("refuse")).error, { code: -32000, message: "nothing for ide", data: { kind: "not_found" } });
   assert.equal((await invoke("x")).error.data.kind, "internal");
+  const stopping = () => daemon.request("ext:phone", "extension.stopping", { ms: 3000 });
+  assert.equal((await stopping()).error.data.kind, "unknown_method");
+  let told = 0;
+  self.onStop(async (ms) => {
+    await new Promise(setImmediate);
+    told = ms;
+  });
+  assert.deepEqual((await stopping()).result, {});
+  assert.equal(told, 3000);
+  assert.throws(() => self.data, { kind: "unsupported" });
+  process.env.DAEPILOT_DATA = "there";
+  assert.equal(self.data, "there");
   daemon.canned.set("extension.emit", {});
   await self.emit("rang", { by: "me" });
   assert.deepEqual(daemon.seen.at(-1), { method: "extension.emit", params: { event: "rang", params: { by: "me" } } });

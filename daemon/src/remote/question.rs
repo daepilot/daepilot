@@ -100,7 +100,7 @@ impl Remote {
                 "It is on for every app you allowed to connect devices, not only for this one.",
             ),
         ];
-        if self.net.autostart.is_some() {
+        if self.login.can() {
             then.push(say(
                 "켜 둔 동안에는 컴퓨터를 켜면 daepilot도 함께 시작돼요.",
                 "While this is on, daepilot starts with the computer.",

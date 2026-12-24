@@ -2,6 +2,7 @@
 
 use super::NOT_RUNNING;
 use super::link::Link;
+use crate::extensions::log as ext_log;
 use crate::overview::overview;
 use crate::safe::{now_ms, visible};
 use crate::server::files;
@@ -14,6 +15,8 @@ use std::time::Duration;
 const HOUR_MS: u64 = 60 * 60 * 1000;
 /// Ended tasks that are listed; `--json` has all there are.
 const ENDED_MAX: usize = 20;
+/// Lines of an extension's log.
+const LINES: usize = 200;
 const WATCH: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -22,6 +25,7 @@ pub enum What {
     Apps,
     Tasks,
     Usage,
+    Extensions,
     Devices,
 }
 
@@ -31,6 +35,10 @@ pub fn show(home: &Path, what: What, as_json: bool) -> Result<String, String> {
     }
     let mut link = Link::open(home)?;
     let mut all = overview(|m| link.call(m, json!({})))?;
+    if what == What::Extensions {
+        // not in the overview: what an extension writes as it fails is for the app and for who asks here
+        all["extensions"] = link.call("extension.list", json!({}))?["extensions"].take();
+    }
     if !as_json {
         return Ok(text(what, &all, now_ms()));
     }
@@ -43,9 +51,25 @@ pub fn show(home: &Path, what: What, as_json: bool) -> Result<String, String> {
         What::Apps => part("apps", &mut all),
         What::Tasks => part("tasks", &mut all),
         What::Usage => part("usage", &mut all),
+        What::Extensions => part("extensions", &mut all),
         What::Devices => part("devices", &mut all),
     }
     .to_string())
+}
+
+/// The log of an extension, from its file: it is wanted most when the daemon doesn't run.
+pub fn log(home: &Path, name: &str, as_json: bool) -> Result<String, String> {
+    let lines = ext_log::of(home, name, LINES).ok_or_else(|| format!("no extension {name}"))?;
+    if as_json {
+        return Ok(json!({ "lines": lines }).to_string());
+    }
+    let now = now_ms();
+    let rows = lines.into_iter().map(|l| {
+        let text: Vec<String> = l.text.split('\t').map(visible).collect();
+        let ago = format!("{} ago", long(now.saturating_sub(l.at)));
+        vec![ago, visible(&l.from), text.join("\t")]
+    });
+    Ok(or("nothing yet", rows_of(rows.collect())))
 }
 
 /// Until Ctrl+C, or until nobody reads it any more.
@@ -135,6 +159,7 @@ fn text(what: What, all: &Value, now: u64) -> String {
         What::Apps => apps(all),
         What::Tasks => tasks(all, now),
         What::Usage => usage(all, now),
+        What::Extensions => extensions(all, now),
         What::Devices => devices(all, now),
     }
 }
@@ -239,6 +264,40 @@ fn or(none: &str, lines: Vec<String>) -> String {
     }
 }
 
+fn extensions(all: &Value, now: u64) -> String {
+    let first = |v: &Value| visible(v.as_str().unwrap_or("").lines().next().unwrap_or(""));
+    let row = |e: &Value| {
+        let why = match (&e["error"], &e["lastError"]) {
+            (Value::String(_), _) => first(&e["error"]),
+            (_, Value::Object(last)) => format!(
+                "{} ago: {}",
+                long(now.saturating_sub(n(&last["at"]))),
+                first(&last["message"])
+            ),
+            _ => String::new(),
+        };
+        vec![
+            say(&e["name"]),
+            say(&e["version"]),
+            say(&e["state"]),
+            name_of(all, &e["app"]),
+            why,
+        ]
+    };
+    let rows = list(&all["extensions"]).map(row).collect();
+    or("no extensions", rows_of(rows))
+}
+
+/// An app as the user knows it.
+fn name_of(all: &Value, app: &Value) -> String {
+    let known = list(&all["apps"]).find(|a| a["app"] == *app);
+    known.map_or(say(app), |a| say(&a["name"]))
+}
+
+fn rows_of(rows: Vec<Vec<String>>) -> Vec<String> {
+    table(rows).lines().map(String::from).collect()
+}
+
 fn task(t: &Value, now: u64) -> Vec<String> {
     let (began, ended) = (t["startedAt"].as_u64(), t["endedAt"].as_u64());
     let ran = began.map(|b| long(ended.unwrap_or(now).saturating_sub(b)));
@@ -269,7 +328,7 @@ fn tasks(all: &Value, now: u64) -> String {
         t["endedAt"].is_null() || ended <= ENDED_MAX
     });
     let rows: Vec<_> = shown.map(|t| task(t, now)).collect();
-    or("no tasks", table(rows).lines().map(String::from).collect())
+    or("no tasks", rows_of(rows))
 }
 
 /// Tasks and how long they ran in the last `hours`, by app and agent.
@@ -324,18 +383,13 @@ fn device(d: &Value, now: u64) -> Vec<String> {
 
 fn devices(all: &Value, now: u64) -> String {
     let row = |d: &Value| {
-        let app = list(&all["apps"]).find(|a| a["app"] == d["app"]);
-        let app = app.map_or(say(&d["app"]), |a| say(&a["name"]));
         let mut row = vec![say(&d["id"])];
         row.extend(device(d, now));
-        row.insert(2, app);
+        row.insert(2, name_of(all, &d["app"]));
         row
     };
     let rows: Vec<_> = list(&all["devices"]).map(row).collect();
-    or(
-        "no devices",
-        table(rows).lines().map(String::from).collect(),
-    )
+    or("no devices", rows_of(rows))
 }
 
 /// None is nothing to say.
@@ -431,6 +485,10 @@ mod tests {
                 { "at": NOW - 3 * DAY, "app": "m", "name": "Maestro", "agent": "Claude Code", "tasks": 2, "ms": HOUR_MS },
                 { "at": NOW - 9 * DAY, "app": "quiz", "name": "단어장", "agent": "Codex", "tasks": 1, "ms": 0 }
             ],
+            "extensions": [
+                { "name": "digest", "version": "1.0.0", "app": "m", "state": "running", "error": null, "lastError": { "at": NOW - 5000, "message": "it ended (exit code: 1): boom\n  at x" } },
+                { "name": "tidy", "version": "2", "app": "quiz", "state": "failed", "error": "it can't be started\u{1b}[2J", "lastError": null }
+            ],
             "devices": [{ "id": "d1", "app": "m", "name": "Pixel", "seenAt": NOW - DAY, "connected": false }],
             "remote": { "enabled": true, "lan": false, "relay": { "url": "wss://r.example", "connected": false } }
         })
@@ -456,6 +514,11 @@ mod tests {
             t(What::Tasks)
                 .ends_with("t33  failed: agent limit  Maestro  Claude Code  2 s  1 h ago")
         );
+        assert_eq!(
+            t(What::Extensions),
+            "digest  1.0.0  running  Maestro  5 s ago: it ended (exit code: 1): boom\n\
+             tidy    2      failed   단어장   it can't be started\\u{1b}[2J"
+        );
         assert_eq!(t(What::Devices), "d1  Pixel  Maestro  seen 1 d ago");
         // a path can't change what is around it
         assert!(t(What::Apps).contains(r"/x\u{1b}[2J\u{202e}y"));
@@ -468,8 +531,21 @@ mod tests {
         let t = |w| text(w, &none, NOW);
         assert!(t(What::Status).ends_with("remote access: off"));
         assert_eq!(
-            [What::Apps, What::Tasks, What::Usage, What::Devices].map(t),
-            ["no apps", "no tasks", "no tasks in 30 days", "no devices"]
+            [
+                What::Apps,
+                What::Tasks,
+                What::Usage,
+                What::Extensions,
+                What::Devices
+            ]
+            .map(t),
+            [
+                "no apps",
+                "no tasks",
+                "no tasks in 30 days",
+                "no extensions",
+                "no devices"
+            ]
         );
     }
 

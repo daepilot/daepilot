@@ -7,8 +7,10 @@
 
 use daepilot_protocol::{Failure, Grant};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 pub const MANIFEST: &str = "daepilot.json";
@@ -100,8 +102,8 @@ pub struct Limit {
 const DEEPEST: usize = 64;
 
 /// Copies the folder `from` to `to`, which isn't there yet. A link is replaced by what it points at, inside `from`
-/// only.
-pub fn copy(from: &Path, to: &Path, limit: Limit) -> Result<(), Failure> {
+/// only. Returns a hash of all that was copied: the same for the same names and contents.
+pub fn copy(from: &Path, to: &Path, limit: Limit) -> Result<String, Failure> {
     let cant =
         |e: std::io::Error| Failure::invalid(format!("{} can't be read: {e}", from.display()));
     let root = from.canonicalize().map_err(cant)?;
@@ -117,8 +119,10 @@ pub fn copy(from: &Path, to: &Path, limit: Limit) -> Result<(), Failure> {
         above: vec![root.clone()],
         root,
         left: limit,
+        hash: Sha256::new(),
     };
-    copy.folder(&to)
+    copy.folder(&to)?;
+    Ok(crate::safe::hex(&copy.hash.finalize()))
 }
 
 struct Copy {
@@ -126,9 +130,32 @@ struct Copy {
     left: Limit,
     /// the folder being copied and those it is in, links resolved
     above: Vec<PathBuf>,
+    hash: Sha256,
+}
+
+/// A file as it is written, and its hash.
+struct Hashed(fs::File, Sha256);
+
+impl Write for Hashed {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let n = self.0.write(data)?;
+        self.1.update(&data[..n]);
+        Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
 }
 
 impl Copy {
+    /// Adds an entry to the hash: no two folders give the same bytes.
+    fn add(&mut self, kind: &[u8], name: &OsStr) {
+        let name = name.as_encoded_bytes();
+        self.hash.update(kind);
+        self.hash.update((name.len() as u64).to_le_bytes());
+        self.hash.update(name);
+    }
+
     fn folder(&mut self, to: &Path) -> Result<(), Failure> {
         let from = self.above.last().unwrap().clone();
         let at = |p: &Path, e: std::io::Error| {
@@ -138,9 +165,12 @@ impl Copy {
         #[cfg(unix)]
         fs::set_permissions(to, std::os::unix::fs::PermissionsExt::from_mode(0o700))
             .map_err(|e| at(to, e))?;
-        for entry in fs::read_dir(&from).map_err(|e| at(&from, e))? {
-            let entry = entry.map_err(|e| at(&from, e))?;
-            let (mut path, to) = (entry.path(), to.join(entry.file_name()));
+        // in the same order everywhere, for the hash
+        let names = fs::read_dir(&from).and_then(|all| all.map(|e| Ok(e?.file_name())).collect());
+        let mut names: Vec<OsString> = names.map_err(|e| at(&from, e))?;
+        names.sort();
+        for name in names {
+            let (mut path, to) = (from.join(&name), to.join(&name));
             self.left.files = self
                 .left
                 .files
@@ -166,9 +196,12 @@ impl Copy {
                     )));
                 }
                 self.above.push(path);
+                self.add(b"folder", &name);
                 self.folder(&to)?;
+                self.hash.update(b"end");
                 self.above.pop();
             } else if meta.is_file() {
+                self.add(b"file", &name);
                 self.file(&path, &to).map_err(|e| at(&path, e))?;
                 if self.left.bytes == 0 {
                     return Err(Failure::invalid("the folder is too big"));
@@ -183,17 +216,21 @@ impl Copy {
     fn file(&mut self, from: &Path, to: &Path) -> std::io::Result<()> {
         // no further than the limit, even when the file grows meanwhile
         let mut source = fs::File::open(from)?.take(self.left.bytes);
-        let mut target = fs::OpenOptions::new()
+        let target = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(to)?;
+        let mut target = Hashed(target, Sha256::new());
         self.left.bytes -= std::io::copy(&mut source, &mut target)?;
+        self.hash.update(target.1.finalize());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             // may it be run; nothing else (setuid)
             let mode = source.get_ref().metadata()?.permissions().mode();
-            target.set_permissions(fs::Permissions::from_mode(0o600 | (mode & 0o100)))?;
+            let mode = 0o600 | (mode & 0o100);
+            target.0.set_permissions(fs::Permissions::from_mode(mode))?;
+            self.hash.update(mode.to_le_bytes());
         }
         Ok(())
     }
@@ -225,7 +262,7 @@ mod tests {
         }
     }
 
-    fn says(r: Result<(), Failure>, what: &str) {
+    fn says(r: Result<String, Failure>, what: &str) {
         let message = r.unwrap_err().message;
         assert!(message.contains(what), "{message}");
     }
@@ -319,6 +356,33 @@ mod tests {
         says(copy(&from, &w.home.join("to3"), LIMIT), "circles");
         // the place it is copied to inside of what is copied
         says(copy(&w.home, &w.home.join("to4"), LIMIT), "daepilot's own");
+    }
+
+    /// Only what is the same is taken for the same: its hash decides whether the person is asked.
+    #[test]
+    fn a_copys_hash_is_of_names_and_contents() {
+        let w = World::new(None);
+        let make = |files: &[(&str, &str)]| {
+            let [from, to] = [(), ()].map(|()| w.home.join(crate::safe::id()));
+            for (name, text) in files {
+                let file = from.join(name);
+                fs::create_dir_all(file.parent().unwrap()).unwrap();
+                fs::write(file, text).unwrap();
+            }
+            copy(&from, &to, LIMIT).unwrap()
+        };
+        let all = [
+            make(&[("a", "1"), ("b", "2")]),
+            make(&[("a", "2"), ("b", "1")]),
+            make(&[("a", "12"), ("b", "")]),
+            make(&[("a", "1"), ("c", "2")]),
+            make(&[("a", "1"), ("b", "2"), ("c", "")]),
+            make(&[("d/a", "1"), ("d/b", "2")]),
+            make(&[("d/a", "1"), ("b", "2")]),
+        ];
+        assert_eq!(make(&[("b", "2"), ("a", "1")]), all[0]);
+        let different: std::collections::HashSet<_> = all.iter().collect();
+        assert_eq!(different.len(), all.len());
     }
 
     #[test]

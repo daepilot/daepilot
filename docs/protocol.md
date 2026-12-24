@@ -35,6 +35,7 @@ All apps share one daemon, and it is as new as the newest of them. So a daemon s
 | `bin/daepilot[.exe]`, `install.lock` | the installed program; one install at a time |
 | `bin/daepilotw.exe` | Windows, with autostart on: starts the daemon without a console window |
 | `apps.json` | registered apps: id, name, executable, grants, SHA-256 of the token. One that can't be read is kept as `apps.json.bad`, and the apps ask again |
+| `autostart.json` | which parts of the daemon it starts at login for, `remote` and `extensions`; not there when it doesn't, or when the user turned that on |
 | `clients/<app>.token` | where the SDKs keep an app's token, readable by this user only |
 | `tasks/<app>/<id>.json` | tasks and their answers |
 | `usage.json` | how many tasks each app gave each agent and how long they ran, by the hour, for 30 days |
@@ -42,6 +43,9 @@ All apps share one daemon, and it is as new as the newest of them. So a daemon s
 | `tasks/<app>/<id>.agent/`, `tasks/<app>/<id>.pi.jsonl` | what an agent needs to go on from a task, prompts included, when it can keep it apart from its own. Claude Code can't: it keeps it in `~/.claude/projects`, where it stays when the app is removed |
 | `tasks/<app>/loose.json` | what the user agreed to for each agent that is only loosely held |
 | `extensions/<name>/`, `extensions/<name>.json` | installed extensions; what the user agreed to for each |
+| `extensions/<name>.log`, `extensions/<name>.log.1` | what it wrote, and what the daemon did with it: at most 1 MB, and the 1 MB before that |
+| `extensions/<name>.data/` | what an extension keeps |
+| `extensions/<name>.before/`, `extensions/<name>.before.json` | the version before, until the new one has run for a minute |
 | `devices.json` | paired devices, SHA-256 of their tokens; whether `remote` is on, its port and other options |
 | `remote.key` | the private half of the daemon's key for sealed connections, readable by this user only |
 
@@ -64,6 +68,8 @@ After a crash `daemon.json` stays, and any program, another user's too, may list
 An app brings the program with it: the TypeScript SDK in `@daepilot/bin-<platform>-<arch>` or by a path the app gives (`connect({ program })`), the Rust client by a path (`Options::program`). Before starting the daemon, or when the one that runs is older than what it brought, a client runs `install` of its own copy. When that fails it goes on with what is there. `DAEPILOT_BIN` turns this off.
 
 `daepilot autostart on|off|status`: start the installed program when the user logs in, without administrator rights: a value under the user's `Run` key on Windows, a LaunchAgent on macOS, a systemd user unit on Linux or, on a desktop that doesn't tell systemd about itself, an XDG autostart entry. Each home has an entry of its own.
+
+Remote access and extensions that start by themselves turn it on, once the user agreed to it in the question for them; `autostart.json` says for which of them it is on. With the last of them it goes off again, unless the user had turned it on; when an update of an extension doesn't need it any more, once the version before can't come back. After `daepilot autostart on` or `off` it is as the user said, until somebody is asked again. In an automated run with `DAEPILOT_CONSENT` it is never turned on, and no question speaks of it.
 
 ## Before `hello`
 
@@ -229,9 +235,10 @@ A program of its own that the daemon keeps running, so it works while the app is
 
 | Method | Params | Result |
 |---|---|---|
-| `extension.install` | `{path}` | `{extension}` |
+| `extension.install` | `{path, ifChanged?}` | `{extension}` |
 | `extension.remove` | `{name}` | `{}` |
 | `extension.list` | `{}` | `{extensions}` |
+| `extension.log` | `{name, lines?}` | `{lines: [{at, from, text}]}` |
 | `extension.start`, `extension.stop` | `{name}` | `{extension}` |
 | `extension.call` | `{name, method, params}` | what the extension answers |
 
@@ -239,14 +246,21 @@ A program of its own that the daemon keeps running, so it works while the app is
 - `version` is 1 to 64 of `a-z A-Z 0-9 . + - _`.
 - `command` is at most 500 characters. Its first part is looked for in `PATH`, or in the folder when it has a `/`.
 - An extension's grants are part of its app's, never `extension` or `remote`.
-- The folder is at most 256 MB and 50000 files, without links that lead out of it. Installing again replaces it.
-- An extension: `{name, version, app, state: "stopped" \| "starting" \| "running" \| "failed", error, grants}`.
-- `install` copies the folder and asks the person at the computer, naming the command and its grants. One at a time per app: a second one meanwhile is `exists`. It belongs to the app that installed it; only that app and the command line see it.
-- It is started in its folder with `DAEPILOT_URL`, `DAEPILOT_EXTENSION` and `DAEPILOT_TOKEN` (new at every start), and says `hello` with them within 30 s. It has its own tasks and processes, as an app named `ext:<name>`.
-- `autostart`: it starts with the daemon. When a newer daemon takes over, those that ran go on there and the others don't start, whatever `autostart` says.
+- The folder is at most 256 MB and 50000 files, without links that lead out of it. Installing again replaces it, whatever its version. With `ifChanged: true` nobody is asked and nothing happens when the files are those that are installed: the answer is the extension as it is, `stopped` or `failed` ones too.
+- An extension: `{name, version, app, state: "stopped" \| "starting" \| "running" \| "failed", error, lastError, grants, data, startsAtLogin}`. `data` is its folder `DAEPILOT_DATA`. `error` is why it doesn't run now, or that it doesn't answer. `lastError`: `{at, message}`, why it ended last, or didn't start, or null; it stays when it runs again, until the daemon ends. `startsAtLogin`: it has `autostart`, the user agreed to the start at login, and that is on.
+- `extension.log`: the last 200 lines, or `lines` of them, at most 10000, the oldest first. `from` is `stdout`, `stderr` or `daepilot`, which says when it was started, stopped and ended, and why. The log goes on over updates and restarts, and goes with the extension. The extension's token is left out of it and of the errors. A line of more than 8 KB is cut in several.
+- `install` copies the folder and asks the person at the computer, naming the command and its grants, and with `autostart` that it starts when they log in, and the daemon with it. One at a time per app: a second one meanwhile is `exists`. It belongs to the app that installed it; only that app and the command line see it.
+- It is started in its folder with `DAEPILOT_URL`, `DAEPILOT_EXTENSION`, `DAEPILOT_TOKEN` (new at every start) and `DAEPILOT_DATA`, and says `hello` with them within 30 s. It has its own tasks and processes, as an app named `ext:<name>`.
+- `DAEPILOT_DATA` is a folder of its own for what it wants to find again. It stays over updates and goes when the extension is removed. The folder the extension runs in doesn't: an update is a new one.
+- Before the daemon ends an extension it asks it `extension.stopping {ms}`: `stop`, `remove`, another version, the daemon itself stopping, for a newer one too. The extension answers when it is done, and is ended then, or after `ms` (3000). An error is an answer too. It isn't asked when its app was removed or lost a grant that the extension has, or when it doesn't answer pings.
+- `autostart`: it starts with the daemon, and when it is installed; and the daemon starts when the user logs in, so it runs after a restart of the computer before any app is opened. One installed by an earlier daemon does that from its next `install` on. When a newer daemon takes over, those that ran go on there and the others don't start, whatever `autostart` says.
+- `extension.stop` lasts until `extension.start`: over a restart of the daemon, and another version doesn't start either.
 - One that ends by itself is started again after 1, 2, 4… up to 60 s. After 5 ends within 5 minutes it is `failed`.
+- An update that is `failed` before it has run for a minute is taken back, if the version before it had said `hello` once: that one is put in its place and started, and `lastError` says why. What the new one wrote to `DAEPILOT_DATA` stays. `ifChanged` with the files that failed does nothing then either.
 - One whose last connection is gone has 30 s to say `hello` again.
-- The daemon asks it `extension.invoke {app, method, params}`; it answers within 60 s. When it has no connection, `extension.call` is `unsupported`.
+- `extension.call`: the daemon asks the extension `extension.invoke {app, method, params}`, and it answers within 60 s. While it is `starting`, or replaced by another version, the call waits, up to 60 s, then it is `timeout`. When it is `stopped` or `failed` the call is `unsupported`, and the message says why it doesn't run. `interrupted`: it ended before it answered, and may have done some of it.
+- An extension answers the pings of its WebSocket, as every client does; that is all it takes to count as alive. One that left three unanswered (90 s) stays `running`, with an `error` that says so, until it is heard again: it may only be busy. After twenty (10 minutes) it is ended and started again. Work that keeps it from answering for longer belongs in a process or thread of its own.
+- `extension.changed {extension}` goes to the owning app's connections that hold `extension`, when the state, the error or the version is another one. Nothing is sent when one is removed.
 - It sends `extension.emit {event, params}`; the owning app gets `extension.event {name, event, params}`. An extension that emits faster than the app reads waits for its answers.
 
 ## Devices: `remote`
@@ -268,7 +282,7 @@ Off until an app turns it on.
 - `urls`, best first: `ws://<tailscale>:<port>/v1/sealed`, `ws://<private>:<port>/v1/sealed`, `wss://<relay>/v1/to/<host>`. All of them are for sealed connections: outside the tailnet somebody else may have a 100.64.0.0/10 address. Tailscale's addresses, which encrypt by themselves, take the plain `/v1` too, but not from a web page. The relay is among them whether it's connected or not.
 - A device keeps up with them: the result of its `hello` has `urls`, and while it's connected it gets `remote.changed {urls}` when they change. It isn't sent when there are none, and an empty `urls` in `hello` says nothing either: a device keeps those it has. A device that can't reach any of them pairs again.
 - Turning it on asks the person at the computer once, naming the ways in and what a yes means: the app can connect devices from then on without another question, a device can do what the app may do, and it is on for all apps. Asking again meanwhile is `exists`. After a no, `remote.enable` of the same app is `consent_denied` for 5 minutes without a question. It stays on, on the same port, when the daemon starts again, and the daemon then starts with the computer. Without `port` the daemon picks one. On already with other options: it asks again, naming the ways that go away too, and the new ones take the place of the old. When that takes a way in away or changes the port, the codes are gone and every device's connection is closed, after `remote.changed`. With `relay` the answer waits up to 5 s for the relay, so `connected` says whether it can be reached; the way in is there as soon as it can.
-- It turns starting with the computer off again only if it turned that on.
+- Off, it turns starting with the computer off again only if the user hadn't turned that on, and no extension needs it.
 - It is on or off for all apps. Turning it off closes every device's connection with 4001; they stay paired. A device that isn't connected then finds out nothing: to it the computer is just not there.
 - A code is 16 random bytes, base64url. It works once and for 5 minutes, and wrong tries don't change that. An app has one at a time. A refused `device.pair` takes a second. Without an address to connect to, `invite` is `unsupported`.
 - `link` holds all a device needs, for a QR code: `daepilot://pair#` and the base64url of `{"v":1,"code","key","urls"}`.

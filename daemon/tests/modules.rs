@@ -57,6 +57,7 @@ impl Module for Fake {
         &[
             ("process.start", Some(Grant::Process)),
             ("fake.echo", None),
+            ("fake.conn", None),
             ("fake.wait", None),
             ("extension.call", None),
             ("fake.events", None),
@@ -81,6 +82,7 @@ impl Module for Fake {
                 Ok(json!({}))
             }
             "fake.echo" | "fake.replay" => Ok(params),
+            "fake.conn" => Ok(json!(who.conn)),
             "fake.wait" | "extension.call" => {
                 self.saw("waits".into());
                 wait_for("go", || self.go.load(Ordering::SeqCst));
@@ -134,7 +136,8 @@ impl Module for Fake {
         self.busy.load(Ordering::SeqCst)
     }
     fn stop(&self) {
-        self.saw("stop".into());
+        let there = self.ctx.out.connections("ext:x") > 0;
+        self.saw(if there { "stop with x" } else { "stop" }.into());
     }
 }
 
@@ -495,6 +498,22 @@ fn an_update_waits_for_a_call_at_work() {
     }
 }
 
+/// An extension is told before it is ended, for an update too. Everybody else goes to the next daemon at once.
+#[test]
+fn an_extension_is_still_connected_when_the_parts_stop() {
+    for how in ["restart", "whenIdle"] {
+        let mut t = start(Limits::default());
+        let mut x = t.home.connect();
+        let hello = json!({ "protocol": 1, "extension": "x", "token": "good" });
+        x.call("hello", hello).unwrap();
+        let stop = json!({ how: true });
+        t.home.cli().call("daemon.stop", stop).unwrap();
+        t.daemon.take().unwrap().wait();
+        assert!(t.fake.has_seen("stop with x"), "{how}");
+        assert!(x.ended());
+    }
+}
+
 #[test]
 fn an_extension_and_a_device() {
     let t = start(Limits::default());
@@ -674,6 +693,22 @@ fn pings_and_a_silent_network() {
             .call("app.remove", json!({ "app": "one" }))
             .unwrap();
     });
+}
+
+/// What tells a program that hangs from one that is quiet.
+#[test]
+fn unanswered_pings_are_counted_until_it_is_heard() {
+    let t = start(Limits {
+        ping: Duration::from_millis(200),
+        ..Limits::default()
+    });
+    let mut app = t.home.app("one", json!([]));
+    let conn = app.call("fake.conn", json!({})).unwrap().as_u64().unwrap();
+    let count = || t.fake.ctx.out.unanswered(conn);
+    wait_for("some pings", || count() >= 5);
+    // reading answers them
+    app.call("fake.echo", json!(1)).unwrap();
+    assert!(count() < 5);
 }
 
 #[test]

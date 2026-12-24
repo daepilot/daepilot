@@ -98,7 +98,7 @@ pub fn speak(server: &Arc<Server>, opens: Opens, way: Way) {
         if !conn.open() {
             break 1000;
         }
-        *lock(&conn.heard) = Instant::now();
+        conn.hear();
         match got {
             Ok(Message::Text(t)) => {
                 message(server, &conn, &t);

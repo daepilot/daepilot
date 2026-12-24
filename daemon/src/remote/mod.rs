@@ -40,7 +40,7 @@ pub mod sealed;
 mod tailscale;
 mod watch;
 
-use crate::autostart;
+use crate::autostart::{self, Part};
 use crate::module::*;
 use crate::safe;
 use crate::server::files;
@@ -96,14 +96,12 @@ pub struct Around {
     pub look: Duration,
     /// how often to look for new connections
     pub tick: Duration,
-    /// starting with the computer: whether it does, and turning it on or off. None: it isn't this daemon's to say.
-    pub autostart: Option<Autostart>,
+    /// starting with the computer. None: it isn't this daemon's to say.
+    pub autostart: Option<autostart::System>,
 }
 
-pub type Autostart = (
-    fn() -> std::io::Result<bool>,
-    fn(bool) -> std::io::Result<()>,
-);
+/// Its name among the parts that need the start at login.
+const PART: &str = "remote";
 
 /// `devices.json`.
 #[derive(Default, Serialize, Deserialize)]
@@ -119,10 +117,20 @@ struct Saved {
     relay: Option<String>,
     #[serde(default, rename = "relayToken")]
     relay_token: Option<String>,
-    /// it starts with the computer because remote was turned on
-    #[serde(default)]
+    /// an earlier daemon turned on the start at login for this: `autostart.json` says so now
+    #[serde(default, skip_serializing)]
     autostart: bool,
     devices: Vec<Device>,
+}
+
+/// `devices.json`. Unreadable: off, and nobody paired.
+fn load(home: &Path, login: &Part) -> Saved {
+    let file = home.join("devices.json");
+    let saved: Saved = safe::read(&file).unwrap_or_default();
+    if saved.autostart && login.had().is_ok() {
+        let _ = safe::write(&file, &saved);
+    }
+    saved
 }
 
 impl Saved {
@@ -236,14 +244,12 @@ impl State {
         std::mem::take(&mut self.over).store(true, Ordering::SeqCst);
     }
 
-    /// Off. Whether the daemon starts with the computer only for this.
-    fn off(&mut self, end: &dyn Fn(u64)) -> bool {
+    fn off(&mut self, end: &dyn Fn(u64)) {
         self.saved.enabled = false;
         self.saved.lan = false;
         (self.saved.relay, self.saved.relay_token) = (None, None);
         self.doors.clear();
         self.cut(end);
-        std::mem::take(&mut self.saved.autostart)
     }
 
     /// The connections of the devices that aren't there any more.
@@ -260,6 +266,7 @@ pub struct Remote {
     accept: Accept,
     net: Around,
     key: OnceLock<Arc<Key>>,
+    login: Part,
     state: Mutex<State>,
 }
 
@@ -289,20 +296,20 @@ impl Remote {
             clock: Box::new(SystemTime::now),
             look: Duration::from_secs(5),
             tick: Duration::from_millis(100),
-            autostart: autostart::known().then_some((autostart::is_on, autostart::set)),
+            autostart: Part::system(),
         };
         Remote::with(ctx, accept, around)
     }
 
     #[doc(hidden)]
     pub fn with(ctx: Ctx, accept: Accept, net: Around) -> Arc<Remote> {
-        // unreadable: off, and nobody paired
-        let saved = safe::read(&ctx.home.join("devices.json")).unwrap_or_default();
+        let login = Part::new(PART, &ctx.home, net.autostart);
         let state = Mutex::new(State {
-            saved,
+            saved: load(&ctx.home, &login),
             ..State::default()
         });
         Arc::new_cyclic(|me| Remote {
+            login,
             ctx,
             me: me.clone(),
             accept,
@@ -630,7 +637,7 @@ impl Remote {
         let had_relay = std::mem::replace(&mut st.saved.relay, url);
         st.saved.relay_token = relay.as_ref().and_then(|r| r.token.clone());
         let saved = self.save(&st);
-        let ours = match &saved {
+        match &saved {
             Ok(()) => {
                 self.tell(&mut st);
                 let gone = port != st.saved.port
@@ -642,13 +649,14 @@ impl Remote {
                 }
                 st.turn_over();
                 self.begin(&st);
-                false
             }
             Err(_) => st.off(&self.end_off()),
-        };
+        }
         let turn = st.turn;
         drop(st);
-        self.stay_off(ours);
+        if saved.is_err() {
+            self.stay_off();
+        }
         saved?;
         self.start_with_computer(turn);
         if relay.is_some() {
@@ -710,48 +718,37 @@ impl Remote {
         })
     }
 
-    /// A phone finds the daemon after the computer was off, too. Remembers whether it was turned on for this.
+    /// A phone finds the daemon after the computer was off, too.
     fn start_with_computer(&self, turn: u64) {
-        let Some((is_on, set)) = self.net.autostart else {
-            return;
-        };
-        if is_on().unwrap_or(false) {
-            return;
-        }
-        if let Err(e) = set(true) {
+        if let Err(e) = self.login.wants() {
             return files::log(
                 &self.ctx.home,
                 &format!("remote is on, but it doesn't start with the computer: {e}"),
             );
         }
-        let mut st = self.lock();
-        if st.turn == turn {
-            st.saved.autostart = true;
-            let _ = self.save(&st);
-        } else if !st.saved.enabled {
+        let st = self.lock();
+        if st.turn != turn && !st.saved.enabled {
             // turned off meanwhile
             drop(st);
-            self.stay_off(true);
+            self.stay_off();
         }
     }
 
-    /// Undoes `start_with_computer`, if it was that.
-    fn stay_off(&self, ours: bool) {
-        if let Some((_, set)) = self.net.autostart.filter(|_| ours)
-            && let Err(e) = set(false)
-        {
+    /// Undoes `start_with_computer`.
+    fn stay_off(&self) {
+        if let Err(e) = self.login.leaves() {
             let why = format!("it still starts with the computer: {e}");
             files::log(&self.ctx.home, &why);
         }
     }
 
     fn disable(&self) -> Result<Value, Failure> {
-        let (ours, saved, view) = {
+        let (saved, view) = {
             let mut st = self.lock();
-            let ours = st.off(&self.end_off());
-            (ours, self.save(&st), self.view(&st))
+            st.off(&self.end_off());
+            (self.save(&st), self.view(&st))
         };
-        self.stay_off(ours);
+        self.stay_off();
         saved.map(|()| json!({ "remote": view }))
     }
 
@@ -922,11 +919,11 @@ struct Enable {
 }
 
 /// For `daepilot remote reset`, while no daemon runs in `home`: remote access is off, no device is paired, and there is
-/// a new key, so what is known of the old one is worth nothing. How many devices there were. `start`: turns starting with
-/// the computer on or off.
-pub fn reset(home: &Path, start: fn(bool) -> std::io::Result<()>) -> Result<usize, Failure> {
+/// a new key, so what is known of the old one is worth nothing. How many devices there were.
+pub fn reset(home: &Path, autostart: Option<autostart::System>) -> Result<usize, Failure> {
     let file = home.join("devices.json");
-    let old: Saved = safe::read(&file).unwrap_or_default();
+    let login = Part::new(PART, home, autostart);
+    let old = load(home, &login);
     safe::write(&file, &Saved::default())?;
     let io = |e: std::io::Error| Failure::internal(format!("remote.key: {e}"));
     match std::fs::remove_file(home.join("remote.key")) {
@@ -934,9 +931,7 @@ pub fn reset(home: &Path, start: fn(bool) -> std::io::Result<()>) -> Result<usiz
         _ => {}
     }
     Key::load(home).map_err(io)?;
-    if old.autostart
-        && let Err(e) = start(false)
-    {
+    if let Err(e) = login.leaves() {
         files::log(home, &format!("it still starts with the computer: {e}"));
     }
     Ok(old.devices.len())
@@ -1047,24 +1042,26 @@ impl Module for Remote {
     }
 
     fn removed(&self, app: &str) {
-        let (conns, ours) = {
+        let (conns, off) = {
             let mut st = self.lock();
             st.invites.retain(|i| i.app != app);
             st.refused.remove(app);
             st.saved.devices.retain(|d| d.app != app);
             let conns = st.orphans();
-            let mut ours = false;
             // nobody is left who wanted it open: the app that turned it on may have gone before the last device did
             let by = &st.saved.by;
             let gone = by == app || !by.is_empty() && self.ctx.out.app(by).is_none();
-            if st.saved.enabled && gone && st.saved.devices.is_empty() {
-                ours = st.off(&self.end_off());
+            let off = st.saved.enabled && gone && st.saved.devices.is_empty();
+            if off {
+                st.off(&self.end_off());
             }
             let _ = self.save(&st);
-            (conns, ours)
+            (conns, off)
         };
         self.close_removed(conns);
-        self.stay_off(ours);
+        if off {
+            self.stay_off();
+        }
     }
 
     fn stop(&self) {

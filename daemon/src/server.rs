@@ -11,7 +11,7 @@ pub mod line;
 mod rpc;
 pub mod ws;
 
-use crate::module::{Accept, Consent, Ctx, DeviceGate, ExtensionGate, Module, Opens, Way};
+use crate::module::{Accept, Consent, Ctx, DeviceGate, ExtensionGate, Kind, Module, Opens, Way};
 use crate::safe;
 use daepilot_protocol::{ErrorKind, Failure, Grant, PROTOCOL};
 use files::Info;
@@ -207,7 +207,7 @@ impl Server {
                     if s.idle() {
                         // at once: who asks for something while the parts stop is served by the next daemon
                         if s.makes_room() {
-                            s.hub.close_all(s.goodbye(), Duration::ZERO);
+                            s.send_on();
                         }
                         return s.stop_now();
                     }
@@ -217,6 +217,17 @@ impl Server {
                 s.rest(Duration::from_millis(200));
             }
         });
+    }
+
+    /// Everybody to the next daemon. Extensions stay: they are told before their part ends them.
+    fn send_on(&self) {
+        let stays = |c: &Arc<hub::Conn>| {
+            let who = c.caller();
+            who.is_some_and(|w| matches!(w.kind, Kind::Extension(_)))
+        };
+        for c in self.hub.all().iter().filter(|c| !stays(c)) {
+            c.close(self.goodbye());
+        }
     }
 
     fn idle(&self) -> bool {
@@ -288,6 +299,7 @@ impl Server {
                 pinged = Instant::now();
                 let ping = Arc::new(ws::ping());
                 for c in self.hub.all() {
+                    c.unanswered.fetch_add(1, Ordering::SeqCst);
                     c.push(ping.clone());
                 }
             }
@@ -329,8 +341,14 @@ pub struct Daemon {
 /// Starts serving `home`: `daemon.json` is there once this returns.
 pub fn serve(home: &Path, options: Options) -> Result<Daemon, Refused> {
     safe::create_dir(home)?;
+    let stopped = files::stopped_file(home);
+    let was = stopped.exists();
     let held = files::take_lock(home)?.ok_or(Refused::Running)?;
-    let _ = std::fs::remove_file(files::stopped_file(home));
+    // it waited for one that the user stopped since: whoever started it did so before that
+    if !was && stopped.exists() {
+        return Err(Refused::Running);
+    }
+    let _ = std::fs::remove_file(stopped);
     #[cfg(unix)]
     if crate::unix::tidy(&files::lock_file(home)).unwrap_or(false) {
         files::log(
