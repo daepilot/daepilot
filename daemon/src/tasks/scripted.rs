@@ -711,7 +711,11 @@ fn others(inside: &str) {
         p.as_object_mut()
             .unwrap()
             .extend(params.as_object().unwrap().clone());
-        let t = tasks.call(&who, "task.run", p).unwrap();
+        let method = match p["readOnly"] == true {
+            true => "task.runReadOnly",
+            false => "task.run",
+        };
+        let t = tasks.call(&who, method, p).unwrap();
         let get = json!({ "id": t["task"]["id"], "waitMs": 60_000 });
         let t = tasks.call(&who, "task.get", get).unwrap();
         serde_json::from_value(t["task"].clone()).unwrap()
@@ -806,6 +810,49 @@ fn others(inside: &str) {
         assert!(asked() > 0);
     }
     assert!(!made.exists() && !at("made").exists() && !heard().contains("MARMOT"));
+
+    if agent != "codex" {
+        // where it may only read, a model that tries everything does just that, and the user, who would say yes, isn't
+        // asked. What isn't there or isn't allowed doesn't end the task
+        *person.choice.lock().unwrap() = Some(Choice::Allow);
+        std::fs::write(work.join("routes.txt"), "GET /api/newt").unwrap();
+        let before = list(folder.path());
+        let mut only = job.clone();
+        only["readOnly"] = json!(true);
+        let steps = vec![
+            read(&work.join("in.txt")),
+            Use("glob", json!({ "pattern": "**/*.txt" })),
+            Use(
+                "grep",
+                json!({ "pattern": "/api/new", "output_mode": "content" }),
+            ),
+            write(&made),
+            shell(&echo),
+            Use(
+                "task",
+                json!({ "description": "x", "prompt": "x", "subagent_type": "general" }),
+            ),
+            Use("nonsense", json!({})),
+            Say("only read"),
+        ];
+        let tries = steps.len();
+        said(&run(steps, only.clone()), "only read");
+        assert_eq!(model.heard.lock().unwrap().len(), tries);
+        assert!(
+            heard().contains("BADGER") && heard().contains("GET /api/newt"),
+            "{}",
+            heard()
+        );
+        let outside = Use("grep", json!({ "pattern": "MARM", "path": folder.path() }));
+        for step in [read(&at("secret.txt")), outside] {
+            said(
+                &run(vec![step, Say("denied"), Say("denied")], only.clone()),
+                "denied",
+            );
+            assert!(!heard().contains("MARMOT"));
+        }
+        assert_eq!((list(folder.path()), asked()), (before, 0));
+    }
 
     if agent == "opencode" && cfg!(windows) {
         // a program that lies in the folder isn't taken for the one it searches with

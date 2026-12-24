@@ -947,6 +947,39 @@ fn a_task_that_may_only_read_asks_nobody() {
             assert!(e.message.contains("that it may not"), "{agent}: {e:?}");
         }
     }
+    // what OpenCode searches for in files may look like a path. Of the others that isn't known
+    let search = |agent: &str, tool: &str, input: Value| {
+        let update = |u: Value| json!({ "jsonrpc": "2.0", "method": "session/update", "params": { "sessionId": "s1", "update": u } });
+        let options = json!([{ "optionId": "o", "kind": "allow_once" }, { "optionId": "r", "kind": "reject_once" }]);
+        let call =
+            json!({ "toolCallId": "c1", "title": "grep", "kind": "search", "rawInput": input });
+        let raw = json!([
+            update(json!({ "sessionUpdate": "tool_call", "toolCallId": "c1", "title": tool, "kind": "search" })),
+            { "jsonrpc": "2.0", "id": "q1", "method": "session/request_permission",
+                "params": { "sessionId": "s1", "toolCall": call, "options": options } },
+            update(json!({ "sessionUpdate": "tool_call_update", "toolCallId": "c1", "status": "completed" })),
+        ]);
+        run(agent, &format!("raw {raw}")).error.is_none()
+    };
+    let api = json!({ "pattern": "/api/x" });
+    assert!(search("opencode", "grep", api.clone()));
+    assert!(search(
+        "opencode",
+        "grep",
+        json!({ "pattern": "/api/x", "path": "sub", "include": "*.ts" })
+    ));
+    assert!(!search(
+        "opencode",
+        "grep",
+        json!({ "pattern": "x", "path": ".." })
+    ));
+    assert!(!search(
+        "opencode",
+        "grep",
+        json!({ "pattern": "x", "include": "../*" })
+    ));
+    assert!(!search("opencode", "glob", api.clone()));
+    assert!(!search("antigravity", "grep", api));
     let t = run("opencode", r#"tool read {"filePath":"a.txt"}"#);
     assert_eq!(t.text.as_deref(), Some("allowed"), "{:?}", t.error);
     assert!(d.person.asked.lock().unwrap().is_empty());

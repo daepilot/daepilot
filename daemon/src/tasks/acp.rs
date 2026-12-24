@@ -13,8 +13,8 @@
 //!   hook that fails or takes too long lets the tool through, and what it did is known only afterwards: not strict
 //!
 //! For a task that may only read, these three are given only what reads, and whatever else they ask for is refused. If
-//! they do it all the same, by what they say of it, the task ends. That was tried with stand-ins only, not with the
-//! programs.
+//! they do it all the same, by what they say of it, the task ends. OpenCode and Copilot were tried with a scripted
+//! model, Antigravity with a stand-in only.
 //!
 //! Droid 1.28.0 isn't logged in here and the others aren't installed. What they do is known only from their
 //! documentation and from Maestro, which drives them, so nothing is promised for them.
@@ -989,7 +989,17 @@ impl Peer for Heard<'_> {
             yes: yes.unwrap_or_default(),
             no,
         };
-        let inside = |f: &PathBuf| self.agent.reads && reads_inside(&call, f, &self.job.home);
+        let mut looks = call.clone();
+        // what OpenCode's `grep` looks for is no path, and without one it looks in the whole folder. (Its question has
+        // another title, the tool it is about has its name)
+        if self.agent.id == "opencode"
+            && (&first["title"], &first["kind"]) == (&json!("grep"), &json!("search"))
+            && let Some(input) = looks["rawInput"].as_object_mut()
+        {
+            input.remove("pattern");
+            input.entry("path").or_insert(json!("."));
+        }
+        let inside = |f: &PathBuf| self.agent.reads && reads_inside(&looks, f, &self.job.home);
         match folder {
             None => rpc.answer(q, false),
             Some(f) if self.job.read_only => rpc.answer(q, !part && inside(f)),
