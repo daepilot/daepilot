@@ -280,8 +280,8 @@ describe("against the real daemon and relay", { skip: unready }, () => {
       const asked = daemon.asked.length;
       if (!crash) {
         // What waits is told soon, through the relay too, and the app doesn't start it again.
-        await assert.rejects(device.tasks(), { kind: "disconnected", message: "daepilot was stopped" });
-        await assert.rejects(daepilot.tasks(), { kind: "disconnected", message: "daepilot was stopped" });
+        await assert.rejects(device.tasks(), { kind: "disconnected", reason: "stopped" });
+        await assert.rejects(daepilot.tasks(), { kind: "disconnected", reason: "stopped" });
       }
       const tasks = crash && device.tasks();
       await daemon.start();
@@ -313,18 +313,24 @@ describe("against the real daemon and relay", { skip: unready }, () => {
   test("remote access is turned off, then the app is removed: a connected device knows which it is", async () => {
     const { daepilot, relay, device } = await phone();
     const why: string[] = [];
-    device.onState((_, error) => error && why.push(error.message));
+    device.onState((_, error) => error && why.push(`${error.reason}`));
     await device.tasks();
     await daepilot.remote.disable();
-    const off = "remote access was turned off at the computer";
-    await assert.rejects(device.tasks(), { kind: "disconnected", message: off });
-    assert.deepEqual([...new Set(why)], [off]);
+    await assert.rejects(device.tasks(), { kind: "disconnected", reason: "remote_off" });
+    assert.deepEqual([...new Set(why)], ["remote_off"]);
     await daepilot.remote.enable({ relay: relay.url, relayToken: relay.token });
     device.resume();
     assert.deepEqual(await device.tasks(), []);
+    const asked = daemon.asked.length;
     await command("apps", "remove", "real-test");
     await until(() => device.state === "ended");
     assert.equal(device.states.at(-1), "ended: unauthorized");
+    assert.equal(why.at(-1), "removed");
+    // The app is quiet too, until it wants something.
+    await assert.rejects(daepilot.tasks(), { kind: "unauthorized", reason: "removed" });
+    assert.equal(daemon.asked.length, asked);
+    assert.equal(await (await daepilot.run("say again")).result(), "again");
+    assert.equal(daemon.asked.length, asked + 1);
   });
 
   test("all of remote access is reset", async () => {

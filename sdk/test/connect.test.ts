@@ -6,6 +6,7 @@ import { rm } from "node:fs/promises";
 import { createServer, type AddressInfo } from "node:net";
 import { join } from "node:path";
 import { afterEach, beforeEach, test } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
 import { WebSocketServer } from "ws";
 import { saveToken } from "../src/daemon.ts";
 import { connect, VERSION } from "../src/index.ts";
@@ -215,8 +216,8 @@ test("a daemon the user stopped stays so until the app wants something new", asy
   const daepilot = await connect(quiz);
   await daemon.end(4000);
   // it was looked for longer than a daemon that restarts would take
-  await assert.rejects(daepilot.agents(), { kind: "disconnected", message: "daepilot was stopped" });
-  await assert.rejects(daepilot.agents(), { kind: "disconnected", message: "daepilot was stopped" });
+  await assert.rejects(daepilot.agents(), { kind: "disconnected", reason: "stopped", message: "daepilot was stopped" });
+  await assert.rejects(daepilot.agents(), { kind: "disconnected", reason: "stopped" });
   assert.equal(daemon.starts, 1);
   await daepilot.run("hi");
   assert.equal(daemon.starts, 2);
@@ -295,7 +296,8 @@ test("a stop while the user is asked, too", async () => {
     if (method === "app.register") stopped = daemon.end(4000);
   };
   daemon.drop();
-  await assert.rejects(daepilot.agents(), { kind: "disconnected", message: "daepilot was stopped" });
+  await waitFor(() => daemon.connections === 0);
+  await assert.rejects(daepilot.run("hi"), { kind: "disconnected", reason: "stopped" });
   await stopped;
   assert.equal(daemon.starts, 1);
   await daepilot.close();
@@ -347,14 +349,43 @@ test("a lost answer: asked again when that does no harm, else an error", async (
   await daepilot.close();
 });
 
-test("a no while coming back ends everything, without asking twice", async () => {
+test("an app that the user removed asks again when it wants something, not before", async () => {
   const daepilot = await connect(quiz);
+  const states: string[] = [];
+  daepilot.onState((state, why) => states.push([state, why?.kind, why?.reason].join(" ")));
   const result = (await daepilot.run("hi")).result();
+  daemon.apps.clear();
+  daemon.drop();
+  await assert.rejects(result, { kind: "unauthorized", reason: "removed" });
+  await assert.rejects(daepilot.agents(), { kind: "unauthorized", reason: "removed" });
+  assert.equal(states.at(-1), "connecting unauthorized removed");
+  // nor does it go on knocking
+  const hellos = () => daemon.seen.filter((s) => s.method === "hello").length;
+  const before = hellos();
+  await sleep(1_500);
+  assert.deepEqual([daemon.asked.length, hellos()], [1, before]);
+  await daepilot.run("hi");
+  assert.equal(daemon.asked.length, 2);
+  assert.equal(states.at(-1), "connected  ");
+
+  // a no then is the end
   daemon.apps.clear();
   daemon.consent = "no";
   daemon.drop();
-  await assert.rejects(result, { kind: "consent_denied" });
+  await waitFor(() => daemon.connections === 0);
+  await assert.rejects(daepilot.run("hi"), { kind: "consent_denied" });
   await assert.rejects(daepilot.agents(), { kind: "consent_denied" });
+  assert.deepEqual([daemon.asked.length, daepilot.state], [3, "ended"]);
+  await daepilot.close();
+});
+
+test("a removed app comes back with the yes that another copy of it got", async () => {
+  const daepilot = await connect(quiz);
+  daemon.apps.clear();
+  daemon.drop();
+  await assert.rejects(daepilot.agents(), { reason: "removed" });
+  await (await connect(quiz)).close();
+  await waitFor(() => daepilot.state === "connected");
   assert.equal(daemon.asked.length, 2);
   await daepilot.close();
 });

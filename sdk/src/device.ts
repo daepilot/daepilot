@@ -72,6 +72,7 @@ export function connectDevice({ device, token, key, urls }: Pairing): Device {
       return socket;
     } catch (error) {
       void socket.close();
+      if (hasKind(error, "unauthorized")) throw new DaepilotError(error.kind, "this device was removed at the computer", "removed");
       throw error;
     }
   });
@@ -219,7 +220,7 @@ const sealedUrl = (url: string): string => url.replace(/\/v1$/, "/v1/sealed");
 
 export { VERSION } from "./version.ts";
 export { DaepilotError } from "./error.ts";
-export type { ErrorKind } from "./error.ts";
+export type { ErrorKind, Reason } from "./error.ts";
 export type { ConnectionState } from "./link.ts";
 export type { Approvals, Daepilot, Extensions, Question, Remote } from "./daepilot.ts";
 export type { Output, Process, Processes, StartOptions } from "./process.ts";

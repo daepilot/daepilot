@@ -106,10 +106,12 @@ export class Daepilot {
   /**
    * - `connected`: also after each reconnect. Events of the time between are not made up for, so lists the app shows are
    *   to be asked for again.
-   * - `connecting`: with the reason after each try that failed.
+   * - `connecting`: with the error after each try that failed. Its `reason` says what the user did, if that is why:
+   *   `stopped`, `remote_off`, or `removed`. An app that was stopped or removed stays so until it asks for something
+   *   new, such as a task: then daepilot is started, or the user asked again.
    * - `ended`: it won't come back; `connect` makes a new one. With `closed` the app called `close()`; with
-   *   `consent_denied` the user removed the app and said no when it asked again; with `unauthorized` a device is no
-   *   longer paired.
+   *   `consent_denied` the user removed the app and said no when it asked again; with `unauthorized` and `removed` a
+   *   device is no longer paired.
    */
   onState(listener: (state: ConnectionState, why?: DaepilotError) => void): () => void {
     return this.#onState.add(listener);

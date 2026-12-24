@@ -25,13 +25,25 @@ export type ErrorKind =
   /** `close()` was called */
   | "closed";
 
+/** What the user did so that there is no connection. */
+export type Reason =
+  /** stopped daepilot */
+  | "stopped"
+  /** turned remote access off: this is a device */
+  | "remote_off"
+  /** removed the app, or this device */
+  | "removed";
+
 export class DaepilotError extends Error {
   override readonly name = "DaepilotError";
   readonly kind: ErrorKind;
+  /** When there is no connection because the user wanted it so. Without it: a crash, or the network. */
+  readonly reason?: Reason;
 
-  constructor(kind: ErrorKind, message: string) {
+  constructor(kind: ErrorKind, message: string, reason?: Reason) {
     super(message || kind);
     this.kind = kind;
+    if (reason) this.reason = reason;
   }
 }
 

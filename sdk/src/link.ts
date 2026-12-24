@@ -1,4 +1,4 @@
-import { DaepilotError, hasKind } from "./error.ts";
+import { DaepilotError, hasKind, type Reason } from "./error.ts";
 import { sleep } from "./sleep.ts";
 import { makeCall, type Call, type Handlers, type Socket } from "./socket.ts";
 
@@ -17,14 +17,19 @@ const RESTARTS = 1012;
 /** The device isn't paired any more. */
 const REMOVED = 4002;
 /** The user turned it off, and may turn it on again. */
-const OFF = new Map([
-  [STOPPED, "daepilot was stopped"],
-  [4001, "remote access was turned off at the computer"],
+const OFF = new Map<number | undefined, Reason>([
+  [STOPPED, "stopped"],
+  [4001, "remote_off"],
 ]);
+export const REASONS: Record<Reason, () => DaepilotError> = {
+  stopped: () => new DaepilotError("disconnected", "daepilot was stopped", "stopped"),
+  remote_off: () => new DaepilotError("disconnected", "remote access was turned off at the computer", "remote_off"),
+  removed: () => new DaepilotError("unauthorized", "the user removed this app from daepilot", "removed"),
+};
 /** How often something is asked of a daemon that makes room for a newer one. */
 const ROOM_TRIES = 6;
 
-/** What starts a daemon that the user stopped. */
+/** What starts a daemon that the user stopped, and asks the user again who removed the app. */
 const NEW = new Set([
   "task.run",
   "process.start",
@@ -62,6 +67,7 @@ const REPEATABLE = new Set([
 /**
  * Makes a connection that has said `hello`. `downMs`: how long there has been none, 0 at first. `stopped`: by the user,
  * so the daemon is not to be started. `wanted`: whether the app asked for something new since there was none.
+ * With the reason `removed` an app fails until it is wanted, and a device for good.
  */
 export type Dial = (
   handlers: Handlers,
@@ -99,8 +105,8 @@ export class Link {
   #abort = new AbortController();
   /** What the last connection was closed with. */
   #code: number | undefined;
-  /** Of `OFF`, since there is no connection. */
-  #off: number | undefined;
+  /** What the user did, since there is no connection. */
+  #off: Reason | undefined;
   /** Something new was asked for since there is no connection. */
   #wanted = false;
   #hurry = false;
@@ -137,11 +143,11 @@ export class Link {
     this.#socket?.check();
   }
 
-  /** The app wants something new: a daemon that the user stopped may be started for it. */
+  /** The app wants something new: for it a daemon that the user stopped is started, and one who removed the app asked. */
   restart(): void {
     if (this.#socket || !this.#starts) return;
     this.#wanted = true;
-    if (this.#off !== STOPPED) return;
+    if (!this.#off) return;
     this.#off = undefined;
     this.#hurry = true;
     this.#wake();
@@ -181,10 +187,10 @@ export class Link {
       request: (method, params) => this.onRequest(method, params),
       closed: (code) => {
         this.#code = code;
-        if (OFF.has(code!)) this.#off = code;
+        this.#off = OFF.get(code) ?? this.#off;
       },
     };
-    return this.#dial(handlers, this.#abort.signal, downMs, this.#off === STOPPED, () => this.#wanted);
+    return this.#dial(handlers, this.#abort.signal, downMs, this.#off === "stopped", () => this.#wanted);
   }
 
   #use(socket: Socket): void {
@@ -202,7 +208,7 @@ export class Link {
 
   #dropped(unanswered: Call[]): void {
     this.#socket = undefined;
-    if (this.#code === REMOVED) this.#lose(new DaepilotError("unauthorized", "this device was removed at the computer"));
+    if (this.#code === REMOVED) this.#lose(new DaepilotError("unauthorized", "this device was removed at the computer", "removed"));
     const again: Call[] = [];
     const repeatable = (method: string) => REPEATABLE.has(method) || (this.#code === RESTARTS && NOT_DONE.has(method));
     for (const call of unanswered) {
@@ -232,7 +238,9 @@ export class Link {
         if (this.#ended) return;
         let why = error instanceof DaepilotError ? error : new DaepilotError("internal", String(error));
         if (hasKind(why, "disconnected")) why = this.#why() ?? why;
-        if (!hasKind(why, "disconnected", "daemon_missing", "timeout", "draining", "internal")) {
+        const asksAgain = why.reason === "removed" && this.#starts;
+        if (asksAgain) this.#off = "removed";
+        if (!asksAgain && !hasKind(why, "disconnected", "daemon_missing", "timeout", "draining", "internal")) {
           return this.#lose(why);
         }
         this.onState("connecting", why);
@@ -242,10 +250,8 @@ export class Link {
     }
   }
 
-  /** Why the daemon hung up, if the user turned something off. */
   #why(): DaepilotError | undefined {
-    const text = OFF.get(this.#off!);
-    return text ? new DaepilotError("disconnected", text) : undefined;
+    return this.#off && REASONS[this.#off]();
   }
 
   #lose(why: DaepilotError): void {

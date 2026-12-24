@@ -200,6 +200,8 @@ function explain(error: unknown): string | undefined {
       return "daepilot can't be reached right now. Try again in a minute.";
     case "disconnected":
       return "The connection was lost. Look whether it was done before you start it again.";
+    case "unauthorized":
+      return "This app was removed in daepilot. Try again, and allow it once more.";
     case "cancelled":
     case "closed":
       return undefined;
@@ -217,7 +219,6 @@ What is left is for you, not for the user:
 | `forbidden` | a grant is missing in `connect` |
 | `not_found`, `exists` | no task or process of that name, or one that still runs |
 | `unsupported` | this agent, or this computer, can't do that |
-| `unauthorized` | on a phone: it is no longer paired |
 | `unknown_method`, `internal` | a bug, or a daemon older than the SDK |
 
 After `agent_limit`, wait or let the user choose: the same task again at once fails again.
@@ -251,7 +252,17 @@ try {
 - `task.cancel()` ends one.
 - A task doesn't outlive the computer, or the daemon: it is then `failed`, with `interrupted`.
 
-When the daemon restarts or was updated, the connection comes back by itself. What you ask meanwhile waits, up to a minute. When the user stopped the daemon, your app doesn't start it again by itself: what waits fails after a few seconds with `disconnected`, and the daemon starts when your app asks for something new, such as a task or a process. `daepilot.onState` tells you, if you want to show it. After the state `ended` it doesn't come back: call `connect` again when the user wants something.
+When the daemon restarts or was updated, the connection comes back by itself. What you ask meanwhile waits, up to a minute. `daepilot.onState` tells you, if you want to show it. After the state `ended` it doesn't come back: call `connect` again when the user wants something.
+
+The user may also not want it to come back. Then the state stays `connecting`, what waits fails after a few seconds, and the `reason` of the error says what they did:
+
+| `reason` | `kind` | The user |
+|---|---|---|
+| `stopped` | `disconnected` | stopped daepilot |
+| `removed` | `unauthorized` | removed your app; on a phone, the app or the phone |
+| `remote_off` | `disconnected` | turned remote access off; only on a phone |
+
+Without a `reason` it was a crash or the network. A stopped daemon starts, and a user who removed your app is asked, when your app wants something new: `run`, a process, an approval, an extension, an invite, the dashboard, or another `connect`. So don't call these by yourself, only when the user does something. Reading, such as `tasks()`, neither starts nor asks.
 
 ## Processes and terminals
 
@@ -381,7 +392,7 @@ task.onText((text) => show(text));
 - `onPairing` is important: when the computer's addresses change, only the new pairing finds it.
 - `device` has what the app at the computer has, except `extensions` and `remote`. Without the `process` grant it sees approvals but can't answer them.
 - State `ended` with `unauthorized`: the user removed the device or your app, or reset remote access. Pair again.
-- State `connecting` with a reason: `why.message` says when the user stopped daepilot or turned remote access off. The phone comes back by itself when it is on again.
+- State `connecting`: `why.reason` says when the user stopped daepilot or turned remote access off. The phone comes back by itself when it is on again.
 - Only a phone that is connected at that moment is told. To any other the computer is just not there, whether it is off, asleep, reset or without your app. So when `connecting` stays, offer to pair again.
 - Removing a device ends its access. It doesn't undo what it did: with the `process` grant it could start any program. After a lost phone, `daepilot remote reset` on the computer removes all devices and makes a new key.
 - Call `device.resume()` when the app comes back to the foreground.
