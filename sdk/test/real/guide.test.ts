@@ -95,7 +95,7 @@ describe("the code in docs/guide.md, run", { skip: unready }, () => {
       await until(() => app.out.includes("(y/n)") || app.child.exitCode !== null);
       app.child.stdin.write(`${key}\n`);
       assert.equal((await app.ended)[0], 0, app.err);
-      assert.match(app.out, /^Write \{\n {2}"content": "# Hello"/);
+      assert.match(app.out, /^Write \{\n {2}"file_path": "README.md",\n {2}"content": "# Hello"/);
       assert.ok(app.out.endsWith(`${said}\n`), app.out);
     }
   });

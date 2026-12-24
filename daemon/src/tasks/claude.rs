@@ -79,7 +79,12 @@ impl Agent for Claude {
             sound: false,
         };
         talk.child.input.line(&initialize(job));
-        let (text, data) = converse(job, &job.prompt, run, |p| talk.turn(p))?;
+        // (the tool it answers with takes only an object)
+        let first = match job.schema.as_ref().filter(|s| !s.is_object()) {
+            Some(s) => format!("{}\n\n{}", job.prompt, s.instruction()),
+            None => job.prompt.clone(),
+        };
+        let (text, data) = converse(job, &first, run, |p| talk.turn(p))?;
         // it saves the conversation on its way out
         talk.child.leave(Duration::from_secs(5));
         Ok(Answer {
@@ -133,10 +138,10 @@ fn initialize(job: &Job) -> Value {
     } else if let Some(s) = &job.system {
         request["appendSystemPrompt"] = json!(s);
     }
-    if let Some(s) = job.schema.as_ref().filter(|s| s.raw["type"] == "object") {
+    if let Some(s) = job.schema.as_ref().filter(|s| s.is_object()) {
         let mut schema = s.raw.clone();
         // it silently drops a schema that names a draft
-        schema.as_object_mut().unwrap().remove("$schema");
+        schema.as_object_mut().unwrap().shift_remove("$schema");
         request["jsonSchema"] = schema;
     }
     json!({ "type": "control_request", "request_id": "init", "request": request })

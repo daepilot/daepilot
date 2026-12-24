@@ -193,6 +193,39 @@ describe("against the real daemon and relay", { skip: unready }, () => {
     assert.equal(await task.result(), "[true,false,false,true,true]");
   });
 
+  test("text cut in the middle of a character, both ways, and what is nested too deeply", async () => {
+    const half = "변경: 😀".slice(0, -1);
+    const asked: string[] = [];
+    daemon.agent = ({ prompt }) => (asked.push(prompt), half);
+    const daepilot = await app();
+    assert.equal(await (await daepilot.run(half)).result(), "변경: \ufffd");
+    assert.deepEqual(asked, ["변경: \ufffd"]);
+    let schema: object = { type: "string" };
+    for (let i = 0; i < 200; i++) schema = { items: schema };
+    await assert.rejects(daepilot.run("x", { schema: { ...schema } }), { kind: "invalid", message: /can't be read: recursion limit/ });
+  });
+
+  test("keys keep their order: in a schema, and in what a tool wants to do", async () => {
+    const input = { file_path: "a.ts", old_string: "z", new_string: "b" };
+    const names = ["reason", "severity", "file"];
+    let schema: any;
+    daemon.agent = async (turn) => {
+      schema = turn.schema;
+      await turn.use("Edit", input);
+      return { reason: "r", severity: "s", file: "f" };
+    };
+    const daepilot = await app();
+    const shown: string[][] = [];
+    daepilot.approvals.onRequested(({ id, input }) => {
+      shown.push(Object.keys(input as object));
+      void daepilot.approvals.answer(id, "allow");
+    });
+    const properties = Object.fromEntries(names.map((name) => [name, { type: "string" }]));
+    const task = await daepilot.run("x", { schema: { type: "object", properties, required: names }, folder });
+    assert.deepEqual(Object.keys((await task.result()) as object), names);
+    assert.deepEqual([shown, Object.keys(schema.properties)], [[Object.keys(input)], names]);
+  });
+
   /** Writes its lines while nobody may be listening, and echoes what it is told. */
   const lines = `
     let n = 0;
