@@ -726,6 +726,18 @@ fn it_starts_with_the_computer_while_it_is_on() {
         r = wide(&w, WORKS);
     }
     WORKS.1(false).unwrap();
+    // an earlier daemon had turned it on, and kept that with the devices
+    enable(&r, json!({ "lan": true })).unwrap();
+    r.stop();
+    crate::autostart::forget(&w.home);
+    let file = w.home.join("devices.json");
+    let mut saved: Value = safe::read(&file).unwrap();
+    saved["autostart"] = json!(true);
+    safe::write(&file, &saved).unwrap();
+    let r = wide(&w, WORKS);
+    assert!(starts());
+    off(&r);
+    assert!(!starts());
     r.stop();
     // it can't: remote is on all the same
     let unable: System = (|| Ok(false), |_| Err(Io::Unsupported.into()));

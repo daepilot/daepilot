@@ -117,7 +117,20 @@ struct Saved {
     relay: Option<String>,
     #[serde(default, rename = "relayToken")]
     relay_token: Option<String>,
+    /// an earlier daemon turned on the start at login for this: `autostart.json` says so now
+    #[serde(default, skip_serializing)]
+    autostart: bool,
     devices: Vec<Device>,
+}
+
+/// `devices.json`. Unreadable: off, and nobody paired.
+fn load(home: &Path, login: &Part) -> Saved {
+    let file = home.join("devices.json");
+    let saved: Saved = safe::read(&file).unwrap_or_default();
+    if saved.autostart && login.had().is_ok() {
+        let _ = safe::write(&file, &saved);
+    }
+    saved
 }
 
 impl Saved {
@@ -290,14 +303,13 @@ impl Remote {
 
     #[doc(hidden)]
     pub fn with(ctx: Ctx, accept: Accept, net: Around) -> Arc<Remote> {
-        // unreadable: off, and nobody paired
-        let saved = safe::read(&ctx.home.join("devices.json")).unwrap_or_default();
+        let login = Part::new(PART, &ctx.home, net.autostart);
         let state = Mutex::new(State {
-            saved,
+            saved: load(&ctx.home, &login),
             ..State::default()
         });
         Arc::new_cyclic(|me| Remote {
-            login: Part::new(PART, &ctx.home, net.autostart),
+            login,
             ctx,
             me: me.clone(),
             accept,
@@ -910,7 +922,8 @@ struct Enable {
 /// a new key, so what is known of the old one is worth nothing. How many devices there were.
 pub fn reset(home: &Path, autostart: Option<autostart::System>) -> Result<usize, Failure> {
     let file = home.join("devices.json");
-    let old: Saved = safe::read(&file).unwrap_or_default();
+    let login = Part::new(PART, home, autostart);
+    let old = load(home, &login);
     safe::write(&file, &Saved::default())?;
     let io = |e: std::io::Error| Failure::internal(format!("remote.key: {e}"));
     match std::fs::remove_file(home.join("remote.key")) {
@@ -918,7 +931,7 @@ pub fn reset(home: &Path, autostart: Option<autostart::System>) -> Result<usize,
         _ => {}
     }
     Key::load(home).map_err(io)?;
-    if let Err(e) = Part::new(PART, home, autostart).leaves() {
+    if let Err(e) = login.leaves() {
         files::log(home, &format!("it still starts with the computer: {e}"));
     }
     Ok(old.devices.len())

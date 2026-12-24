@@ -91,6 +91,16 @@ impl Part {
         })
     }
 
+    /// It was turned on for this part, by a daemon that kept that elsewhere.
+    pub fn had(&self) -> Result<()> {
+        self.change(|mut parts, is_on, _| {
+            if is_on()? && !parts.iter().any(|p| p == self.name) {
+                parts.push(self.name.into());
+            }
+            Ok(parts)
+        })
+    }
+
     pub fn leaves(&self) -> Result<()> {
         self.change(|mut parts, _, set| {
             let had = parts.len();
