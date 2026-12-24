@@ -117,6 +117,17 @@ describe("extensions of the real daemon", { skip: unready }, () => {
     assert.throws(() => readFileSync(join(data!, "count")), { code: "ENOENT" });
   });
 
+  test("one that opens what it needs before it takes calls", async () => {
+    const code = `
+      const self = await extension();
+      await new Promise((done) => setTimeout(done, 500));
+      self.onCall((method) => method + "!");`;
+    const { extensions } = daepilot;
+    await extensions.install(await make(code));
+    assert.equal(await extensions.call("one", "early"), "early!");
+    await extensions.remove("one");
+  });
+
   test("an update that doesn't run gives way to the version that did, and nobody is asked twice", async () => {
     const { extensions } = daepilot;
     const good = await make('(await extension()).onCall(() => "good");');
