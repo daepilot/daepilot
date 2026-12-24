@@ -121,7 +121,7 @@ impl Extensions {
                         Ok(Msg::Stop(how)) => {
                             // the daemon that stops says it to all, and then to each
                             if how == Stop::Warned && !stopped {
-                                self.warn(name, &log);
+                                self.warn(name, &token, &log);
                             }
                             stopped = true;
                             tree.kill();
@@ -172,7 +172,7 @@ impl Extensions {
 
     /// Tells it that it is about to be ended, and waits for it to be done, not for long. One that doesn't know the
     /// request says so at once.
-    fn warn(&self, name: &str, log: &Log) {
+    fn warn(&self, name: &str, token: &str, log: &Log) {
         let conn = {
             let st = self.lock();
             st.all.get(name).and_then(|e| e.conns.last().copied())
@@ -187,7 +187,8 @@ impl Extensions {
                 log.say("it is ended before it was done stopping");
             }
             Err(e) if e.kind == ErrorKind::Internal => {
-                log.say(&format!("it failed as it stopped: {}", e.message));
+                let why = e.message.replace(token, "***");
+                log.say(&format!("it failed as it stopped: {why}"));
             }
             _ => {}
         }

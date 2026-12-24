@@ -480,7 +480,6 @@ fn why_it_ended_is_still_known_when_it_runs_again() {
     for part in [
         "daepilot: version 1.0.0 is installed",
         "daepilot: version 1.0.0 starts",
-        "stdout: running 1 test",
         "stderr: bye 3 ***",
         "daepilot: it ended (exit ",
         "daepilot: it starts again in ",
@@ -490,6 +489,8 @@ fn why_it_ended_is_still_known_when_it_runs_again() {
     ] {
         assert!(lines.any(|l| l.starts_with(part)), "{part} in {log:?}");
     }
+    // each of the two is read on its own: in no order between them
+    assert!(log.iter().any(|l| l == "stdout: running 1 test"));
     // its token is nowhere
     let file = std::fs::read_to_string(s.x.dir.join("phone.log")).unwrap();
     assert!(!file.contains(kid.token()));
@@ -1112,4 +1113,19 @@ fn it_starts_when_the_user_logs_in_if_the_person_agreed() {
     assert_eq!(list["extensions"][0]["startsAtLogin"], false);
     assert!(!starts());
     x.stop();
+}
+
+#[test]
+fn its_token_is_not_in_what_it_answers_as_it_stops() {
+    let s = Scene::new(FAST);
+    s.install(&app("a"), &s.folder(json!({}))).unwrap();
+    let kid = s.kid();
+    s.hello(&kid, 7);
+    let why = Failure::internal(format!("no: {}", kid.token()));
+    s.w.out.refuse.lock().unwrap().insert(7, Some(why));
+    s.call(&app("a"), "extension.stop", json!({ "name": "phone" }))
+        .unwrap();
+    let log = log(&s);
+    assert!(log.iter().any(|l| l.contains("it failed as it stopped: ")));
+    assert!(log.iter().all(|l| !l.contains(kid.token())), "{log:?}");
 }

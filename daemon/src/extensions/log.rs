@@ -137,14 +137,14 @@ impl Lines {
         lines
     }
 
-    /// What was left without a line break.
+    /// What was left. A line break is in it when it came just behind where a long line is cut.
     pub fn end(&mut self) -> Vec<String> {
         let rest = std::mem::take(&mut self.rest);
         if rest.is_empty() {
-            vec![]
-        } else {
-            vec![text(&rest)]
+            return vec![];
         }
+        let rest = rest.strip_suffix(b"\n").unwrap_or(&rest);
+        rest.split(|b| *b == b'\n').map(text).collect()
     }
 }
 
@@ -164,6 +164,12 @@ mod tests {
         assert_eq!(l.take(b"llo SEC"), Vec::<String>::new());
         assert_eq!(l.take(b"RET, SECRET\nrest"), ["h\u{e9}llo ***, ***"]);
         assert_eq!((l.end(), l.end()), (vec!["rest".to_string()], vec![]));
+        // a break just behind where a long line is cut, and then the end
+        let long = "x".repeat(LINE_MAX + 1);
+        let mut got = l.take(format!("{long}\n1 a").as_bytes());
+        got.extend(l.end());
+        assert_eq!(got.last().unwrap(), "1 a");
+        assert!(got.iter().all(|t| !t.contains('\n')));
         // wherever a long line is cut, and however it comes
         for before in LINE_MAX - 8..LINE_MAX + 3 {
             let whole = format!(

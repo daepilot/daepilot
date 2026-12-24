@@ -318,7 +318,7 @@ pub fn read<T: DeserializeOwned>(path: &Path) -> Option<T> {
 #[cfg(test)]
 pub mod fakes {
     use crate::module::*;
-    use daepilot_protocol::{Failure, Grant};
+    use daepilot_protocol::{ErrorKind, Failure, Grant};
     use serde_json::{Value, json};
     use std::collections::HashMap;
     use std::path::PathBuf;
@@ -340,6 +340,8 @@ pub mod fakes {
         pub forgotten: Mutex<Vec<String>>,
         /// pings each connection didn't answer
         pub unanswered: Mutex<HashMap<u64, u32>>,
+        /// connections that refuse every request with this, or never answer
+        pub refuse: Mutex<HashMap<u64, Option<Failure>>>,
     }
 
     impl Out {
@@ -382,7 +384,15 @@ pub mod fakes {
                 .lock()
                 .unwrap()
                 .push((conn, method.into(), params, max));
-            Ok(json!({ "answered": conn }))
+            let refuses = self.refuse.lock().unwrap().get(&conn).cloned();
+            match refuses {
+                Some(Some(failure)) => Err(failure),
+                Some(None) => {
+                    std::thread::sleep(max);
+                    Err(Failure::new(ErrorKind::Timeout, "no answer"))
+                }
+                None => Ok(json!({ "answered": conn })),
+            }
         }
         fn close(&self, conn: u64) {
             self.close_with(conn, 1000);
