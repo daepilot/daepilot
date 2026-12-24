@@ -43,6 +43,8 @@ const RAN: &str = ".ran.json";
 #[derive(Clone, Copy)]
 struct Times {
     hello: Duration,
+    /// between two looks at whether it still answers
+    look: Duration,
     /// the first pause before it is started again; doubled up to 60 of them
     pause: Duration,
     window: Duration,
@@ -81,6 +83,13 @@ enum Msg {
 struct Trouble {
     at: u64,
     message: String,
+}
+
+impl Trouble {
+    fn now(message: String) -> Trouble {
+        let at = safe::now_ms();
+        Trouble { at, message }
+    }
 }
 
 struct Ext {
@@ -177,6 +186,7 @@ impl Extensions {
             ctx,
             Times {
                 hello: secs(30),
+                look: secs(5),
                 pause: secs(1),
                 window: secs(300),
             },

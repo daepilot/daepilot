@@ -10,6 +10,10 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 
 /// This many ends within `Times::window`: it is failed.
 pub(super) const ENDS: usize = 5;
+/// Pings it leaves unanswered, one every 30 s, until that is told; and until it is ended. One that is only busy has
+/// minutes: nobody can tell it from one that hangs.
+const QUIET: u32 = 3;
+const HANGS: u32 = 20;
 /// The end of what it wrote to stderr, kept to say why it ended.
 const TAIL: usize = 600;
 
@@ -32,10 +36,7 @@ impl Extensions {
             }
             let pause = self.times.pause * pauses;
             if let Some(ext) = self.lock().all.get_mut(name) {
-                ext.last_error = Some(Trouble {
-                    at: safe::now_ms(),
-                    message: why.clone(),
-                });
+                ext.last_error = Some(Trouble::now(why.clone()));
                 ext.log.say(&if failed {
                     format!("it ended {ENDS} times in a short time, and isn't started again")
                 } else {
@@ -85,13 +86,12 @@ impl Extensions {
                 let mut until = Instant::now() + self.times.hello;
                 let mut connected = false;
                 loop {
-                    // with a connection there's nothing to be late for
-                    let msg = if connected {
-                        rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
+                    let wait = if connected {
+                        self.times.look
                     } else {
-                        rx.recv_timeout(until.saturating_duration_since(Instant::now()))
+                        until.saturating_duration_since(Instant::now())
                     };
-                    match msg {
+                    match rx.recv_timeout(wait) {
                         Ok(Msg::Conns) => {
                             let now = self
                                 .lock()
@@ -111,10 +111,17 @@ impl Extensions {
                             stopped = true;
                             tree.kill();
                         }
+                        Err(RecvTimeoutError::Timeout) if connected && self.answers(name) => {}
                         Err(RecvTimeoutError::Timeout) => {
-                            let late = "it didn't say hello in time";
-                            log.say(late);
-                            why.get_or_insert(late.into());
+                            let late = if connected {
+                                "it didn't answer for minutes, and was ended"
+                            } else {
+                                "it didn't say hello in time"
+                            };
+                            if why.is_none() {
+                                log.say(late);
+                                why = Some(late.into());
+                            }
                             tree.kill();
                             // `Ended` is next; if not, once more
                             until = Instant::now() + Duration::from_secs(1);
@@ -138,6 +145,33 @@ impl Extensions {
             self.ctx.out.close(conn);
         }
         if stopped { None } else { why }
+    }
+
+    /// Looks whether it still answers, and tells when that changes. False: it hangs.
+    fn answers(&self, name: &str) -> bool {
+        let mut st = self.lock();
+        let Some(ext) = st.all.get_mut(name).filter(|e| e.is == Is::Running) else {
+            return true;
+        };
+        let quiet = ext.conns.iter().map(|c| self.ctx.out.unanswered(*c));
+        let quiet = quiet.min().unwrap_or(0);
+        if quiet >= HANGS {
+            return false;
+        }
+        match (quiet >= QUIET, ext.error.is_some()) {
+            (true, false) => {
+                let why = "it doesn't answer: it is busy, or hangs";
+                ext.log.say(why);
+                ext.last_error = Some(Trouble::now(why.into()));
+                self.turn(ext, Is::Running, Some(why.into()));
+            }
+            (false, true) => {
+                ext.log.say("it answers again");
+                self.turn(ext, Is::Running, None);
+            }
+            _ => {}
+        }
+        true
     }
 
     /// Starts its program. `to` hears when it has ended.

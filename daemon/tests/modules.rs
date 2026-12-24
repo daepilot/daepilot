@@ -57,6 +57,7 @@ impl Module for Fake {
         &[
             ("process.start", Some(Grant::Process)),
             ("fake.echo", None),
+            ("fake.conn", None),
             ("fake.wait", None),
             ("extension.call", None),
             ("fake.events", None),
@@ -81,6 +82,7 @@ impl Module for Fake {
                 Ok(json!({}))
             }
             "fake.echo" | "fake.replay" => Ok(params),
+            "fake.conn" => Ok(json!(who.conn)),
             "fake.wait" | "extension.call" => {
                 self.saw("waits".into());
                 wait_for("go", || self.go.load(Ordering::SeqCst));
@@ -674,6 +676,22 @@ fn pings_and_a_silent_network() {
             .call("app.remove", json!({ "app": "one" }))
             .unwrap();
     });
+}
+
+/// What tells a program that hangs from one that is quiet.
+#[test]
+fn unanswered_pings_are_counted_until_it_is_heard() {
+    let t = start(Limits {
+        ping: Duration::from_millis(200),
+        ..Limits::default()
+    });
+    let mut app = t.home.app("one", json!([]));
+    let conn = app.call("fake.conn", json!({})).unwrap().as_u64().unwrap();
+    let count = || t.fake.ctx.out.unanswered(conn);
+    wait_for("some pings", || count() >= 5);
+    // reading answers them
+    app.call("fake.echo", json!(1)).unwrap();
+    assert!(count() < 5);
 }
 
 #[test]

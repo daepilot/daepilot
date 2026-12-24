@@ -60,6 +60,11 @@ pub trait Outbox: Send + Sync {
     fn waiting(&self, _conn: u64) -> usize {
         0
     }
+    /// Pings to a connection since it was last heard: it is busy, or hangs. Not a time, which goes on while the
+    /// computer sleeps.
+    fn unanswered(&self, _conn: u64) -> u32 {
+        0
+    }
     /// The most that `waiting` says for a connection `to_app` reaches.
     fn waiting_app(&self, _app: &str, _needs: Option<Grant>) -> usize {
         0

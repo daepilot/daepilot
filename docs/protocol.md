@@ -234,7 +234,7 @@ A program of its own that the daemon keeps running, so it works while the app is
 - `command` is at most 500 characters. Its first part is looked for in `PATH`, or in the folder when it has a `/`.
 - An extension's grants are part of its app's, never `extension` or `remote`.
 - The folder is at most 256 MB and 50000 files, without links that lead out of it. Installing again replaces it.
-- An extension: `{name, version, app, state: "stopped" \| "starting" \| "running" \| "failed", error, lastError, grants}`. `error` is why it doesn't run now. `lastError`: `{at, message}`, why it ended last, or didn't start, or null; it stays when it runs again, until the daemon ends.
+- An extension: `{name, version, app, state: "stopped" \| "starting" \| "running" \| "failed", error, lastError, grants}`. `error` is why it doesn't run now, or that it doesn't answer. `lastError`: `{at, message}`, why it ended last, or didn't start, or null; it stays when it runs again, until the daemon ends.
 - `extension.log`: the last 200 lines, or `lines` of them, at most 10000, the oldest first. `from` is `stdout`, `stderr` or `daepilot`, which says when it was started, stopped and ended, and why. The log goes on over updates and restarts, and goes with the extension. The extension's token is left out of it and of the errors. A line of more than 8 KB is cut in several.
 - `install` copies the folder and asks the person at the computer, naming the command and its grants. One at a time per app: a second one meanwhile is `exists`. It belongs to the app that installed it; only that app and the command line see it.
 - It is started in its folder with `DAEPILOT_URL`, `DAEPILOT_EXTENSION` and `DAEPILOT_TOKEN` (new at every start), and says `hello` with them within 30 s. It has its own tasks and processes, as an app named `ext:<name>`.
@@ -242,6 +242,7 @@ A program of its own that the daemon keeps running, so it works while the app is
 - One that ends by itself is started again after 1, 2, 4… up to 60 s. After 5 ends within 5 minutes it is `failed`.
 - One whose last connection is gone has 30 s to say `hello` again.
 - `extension.call`: the daemon asks the extension `extension.invoke {app, method, params}`, and it answers within 60 s. While it is `starting`, or replaced by another version, the call waits, up to 60 s, then it is `timeout`. When it is `stopped` or `failed` the call is `unsupported`, and the message says why it doesn't run. `interrupted`: it ended before it answered, and may have done some of it.
+- An extension answers the pings of its WebSocket, as every client does; that is all it takes to count as alive. One that left three unanswered (90 s) stays `running`, with an `error` that says so, until it is heard again: it may only be busy. After twenty (10 minutes) it is ended and started again. Work that keeps it from answering for longer belongs in a process or thread of its own.
 - `extension.changed {extension}` goes to the owning app's connections that hold `extension`, when the state, the error or the version is another one. Nothing is sent when one is removed.
 - It sends `extension.emit {event, params}`; the owning app gets `extension.event {name, event, params}`. An extension that emits faster than the app reads waits for its answers.
 

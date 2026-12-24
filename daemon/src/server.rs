@@ -288,6 +288,7 @@ impl Server {
                 pinged = Instant::now();
                 let ping = Arc::new(ws::ping());
                 for c in self.hub.all() {
+                    c.unanswered.fetch_add(1, Ordering::SeqCst);
                     c.push(ping.clone());
                 }
             }

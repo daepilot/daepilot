@@ -338,6 +338,8 @@ pub mod fakes {
         /// what each of `closed` was closed with
         pub codes: Mutex<Vec<u16>>,
         pub forgotten: Mutex<Vec<String>>,
+        /// pings each connection didn't answer
+        pub unanswered: Mutex<HashMap<u64, u32>>,
     }
 
     impl Out {
@@ -391,6 +393,10 @@ pub mod fakes {
         }
         fn is_open(&self, conn: u64) -> bool {
             !self.closed.lock().unwrap().contains(&conn)
+        }
+        fn unanswered(&self, conn: u64) -> u32 {
+            let all = self.unanswered.lock().unwrap();
+            all.get(&conn).copied().unwrap_or(0)
         }
         fn connections(&self, _: &str) -> usize {
             0

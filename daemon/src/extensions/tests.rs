@@ -79,7 +79,8 @@ impl Drop for Scene {
 }
 
 const FAST: Times = Times {
-    hello: Duration::from_secs(20),
+    hello: Duration::from_secs(30),
+    look: Duration::from_millis(5),
     pause: Duration::from_millis(5),
     window: Duration::from_secs(300),
 };
@@ -582,6 +583,41 @@ fn its_app_hears_of_every_change() {
     let new = ["stopped: ", "starting: "];
     let all = [&new[..], &once, &once, &["stopped: "]].concat();
     assert_eq!(told(&s), all);
+}
+
+#[test]
+fn one_that_hangs_is_told_and_then_ended() {
+    let s = Scene::new(FAST);
+    s.install(&app("a"), &s.folder(json!({}))).unwrap();
+    let mut kid = s.kid();
+    s.hello(&kid, 7);
+    let pings = |n| s.w.out.unanswered.lock().unwrap().insert(7, n);
+    let state = |state: &str, error: &str| {
+        until("the state", || {
+            let (is, why) = s.state();
+            is == state && why.starts_with(error) && why.is_empty() == error.is_empty()
+        })
+    };
+    pings(3);
+    state("running", "it doesn't answer");
+    // it was only busy
+    pings(0);
+    state("running", "");
+    pings(19);
+    state("running", "it doesn't answer");
+    assert_eq!(s.x.lock().all["phone"].run, 1);
+    pings(20);
+    assert!(kid.dead());
+    let kid = s.kid();
+    s.hello(&kid, 8);
+    state("running", "");
+    let log = log(&s);
+    for line in [
+        "daepilot: it answers again",
+        "daepilot: it didn't answer for minutes, and was ended",
+    ] {
+        assert!(log.iter().any(|l| l == line), "{log:?}");
+    }
 }
 
 fn ask(x: &Extensions) -> Result<Value, Failure> {
