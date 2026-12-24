@@ -42,7 +42,7 @@ export class Extension extends Daepilot {
   async #handles(): Promise<Handler> {
     if (!this.#handler) {
       let timer: ReturnType<typeof setTimeout> | undefined;
-      const late = new Promise<void>((done) => (timer = setTimeout(done, HANDLER_MS)));
+      const late = new Promise<void>((done) => (timer = setTimeout(done, HANDLER_MS).unref()));
       await Promise.race([this.#isGiven, late]);
       clearTimeout(timer);
     }

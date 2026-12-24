@@ -145,8 +145,12 @@ test("an extension that isn't ready for calls yet", async (t) => {
   const invoke = (n: number) => daemon.request("ext:phone", "extension.invoke", { app: "ide", method: "double", params: n });
   // To be ended it needs no handler.
   assert.equal((await daemon.request("ext:phone", "extension.stopping", { ms: 3000 })).error.data.kind, "unknown_method");
+  const timers = () => process.getActiveResourcesInfo().filter((what) => what === "Timeout").length;
+  const before = timers();
   const early = [invoke(1), invoke(2)];
   await new Promise((done) => setTimeout(done, 50));
+  // An extension that closes meanwhile ends at once, not when the calls have waited long enough.
+  assert.equal(timers(), before);
   self.onCall((_, n) => n * 2);
   assert.deepEqual((await Promise.all(early)).map((answer) => answer.result), [2, 4]);
   await self.close();
