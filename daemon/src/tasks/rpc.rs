@@ -166,20 +166,17 @@ impl Rpc {
         q.answer(&self.asks, &self.child.input, yes);
     }
 
-    /// Leaves a question to the person, on a thread of its own.
+    /// Leaves a question to the person, and waits for the answer on a thread of its own.
     pub fn put(&self, q: Question, tool: String, given: Value) {
-        let (asks, input, run) = (
-            self.asks.clone(),
-            self.child.input.clone(),
-            self.run.clone(),
-        );
+        let (asks, input) = (self.asks.clone(), self.child.input.clone());
         asks.open.fetch_add(1, Ordering::SeqCst);
+        let answered = self.run.ask(&tool, given);
         thread::spawn(move || {
             let id = q.id.to_string();
             let still = || {
                 !asks.over.load(Ordering::SeqCst) && !asks.withdrawn.lock().unwrap().contains(&id)
             };
-            let yes = run.ask(&tool, given, &still);
+            let yes = answered(&still);
             if still() {
                 q.answer(&asks, &input, yes);
             }

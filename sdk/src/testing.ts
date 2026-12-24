@@ -35,7 +35,7 @@ export interface Turn {
   say(text: string): void;
   /**
    * Asks to use a tool, `Write` or `Bash` for example, and tells whether it may. Nothing is done: the test does what
-   * is to be seen of it. What the agent says next starts its answer over.
+   * is to be seen of it. What the agent says next starts its answer over. It may ask for several at once.
    */
   use(tool: string, input: object): Promise<boolean>;
 }
@@ -189,11 +189,28 @@ export class TestDaemon {
   /** One run of the agent, as Claude Code speaks: a line of JSON for each message. */
   async #play(socket: Socket): Promise<void> {
     socket.on("error", () => {});
-    const lines = createInterface({ input: socket })[Symbol.asyncIterator]();
+    /** Several tools may wait at once: each answer names the one it is for. */
+    const asked = new Map<string, (may: boolean) => void>();
+    const messages = (async function* () {
+      for await (const line of createInterface({ input: socket })) {
+        const message = JSON.parse(line);
+        if (message.type !== "control_response") yield message;
+        else asked.get(message.response.request_id)!(message.response.response.behavior === "allow");
+      }
+    })();
+    const following = () => {
+      const next = messages.next();
+      // The connection broke: whoever waits is told, and often nobody does.
+      next.catch(() => {});
+      return next;
+    };
+    // The next one is always asked for, else no answer is read while the agent plays.
+    let next = following();
     const take = async (): Promise<any> => {
-      const { value, done } = await lines.next();
+      const { value, done } = await next;
       if (done) throw new Error("ended by the daemon");
-      return JSON.parse(value);
+      next = following();
+      return value;
     };
     const put = (message: object) => void socket.write(`${JSON.stringify(message)}\n`);
 
@@ -220,8 +237,8 @@ export class TestDaemon {
         const id = `use-${++uses}`;
         put({ type: "assistant", message: { content: [{ type: "tool_use", id, name, input }] } });
         put({ type: "control_request", request_id: id, request: { subtype: "can_use_tool", tool_name: name, input, tool_use_id: id } });
-        const { response } = await take();
-        const may = response.response.behavior === "allow";
+        const answer = new Promise<boolean>((done) => asked.set(id, done));
+        const may = await Promise.race([answer, next.then(() => Promise.reject(new Error("ended by the daemon")))]);
         put({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: id, is_error: !may }] } });
         over = true;
         return may;

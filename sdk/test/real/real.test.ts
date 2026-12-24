@@ -174,6 +174,25 @@ describe("against the real daemon and relay", { skip: unready }, () => {
     assert.equal(await task.result(), "allowed");
   });
 
+  test("several prompts of one task: in the agent's order, and answered in any other", async () => {
+    const names = ["one", "two", "three", "four", "five"];
+    daemon.agent = async ({ use }) => JSON.stringify(await Promise.all(names.map((command) => use("Bash", { command }))));
+    const daepilot = await app();
+    const ids: string[] = [];
+    const asked: string[] = [];
+    daepilot.approvals.onRequested(({ id, input }) => {
+      ids.push(id);
+      asked.push((input as { command: string }).command);
+    });
+    const task = await daepilot.run("x", { folder });
+    await until(() => ids.length === names.length);
+    assert.deepEqual(asked, names);
+    for (const [i, choice] of [[4, "allow"], [2, "deny"], [0, "allow"], [3, "allow"], [1, "deny"]] as const) {
+      await daepilot.approvals.answer(ids[i]!, choice);
+    }
+    assert.equal(await task.result(), "[true,false,false,true,true]");
+  });
+
   /** Writes its lines while nobody may be listening, and echoes what it is told. */
   const lines = `
     let n = 0;

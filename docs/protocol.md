@@ -204,6 +204,7 @@ Events, to the app's connections that hold `run`:
 - `wait` holds for at most 60000 ms. It gives the answer for 5 minutes after it was given; `withdrawn` counts as one.
 - An app that holds `process` answers its own prompts, from any of its connections or devices. For any other app the daemon asks in a system dialog, so an app can't say yes for the user.
 - An app may have 1000 prompts and 32 MB of them waiting for an answer; one more is `invalid`. Its last 1000 answers are kept.
+- An agent may ask several things at once. They are put up, and shown in dialogs, in the order it asked, and may be answered in any other: a yes is for that one alone, and an agent that uses something else with it is ended.
 - A prompt ends when its task does, or when the app has had no connection that could answer it for 30 s: a phone without `process` doesn't count, but for one in a system dialog any connection does.
 - `always` holds for the same tool in the same task's conversation, until the daemon stops. For a prompt an app put up itself, the app remembers it.
 - `approval`: what `ask` was given, and `{id, task, answeredBy, askedAt}`. `answeredBy` is `app`, or `dialog` for one asked in a system dialog: that one is listed too, but `answer` and `withdraw` are `forbidden` for it.

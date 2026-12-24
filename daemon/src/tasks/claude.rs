@@ -289,17 +289,14 @@ impl Talk<'_> {
         Ok(())
     }
 
-    /// A tool wants to be used: reading in the folder is fine, the rest is asked, each on a thread of its own.
+    /// A tool wants to be used: reading in the folder is fine, the rest is asked. Each waits for its answer on a thread
+    /// of its own, and the answer goes to that question alone: several may be open.
     fn asked(&self, v: &Value) {
         let text = |v: &Value| v.as_str().unwrap_or("").to_string();
         let (request, tool) = (text(&v["request_id"]), text(&v["request"]["tool_name"]));
         let id = text(&v["request"]["tool_use_id"]);
         let given = v["request"]["input"].clone();
-        let (asks, input, run) = (
-            self.asks.clone(),
-            self.child.input.clone(),
-            self.run.clone(),
-        );
+        let (asks, input) = (self.asks.clone(), self.child.input.clone());
         let folder = self
             .job
             .folder
@@ -312,12 +309,13 @@ impl Talk<'_> {
             return answer(&input, &asks, &request, &id, given, true);
         }
         asks.open.fetch_add(1, Ordering::SeqCst);
+        let answered = self.run.ask(&tool, given.clone());
         thread::spawn(move || {
             let still = || {
                 !asks.over.load(Ordering::SeqCst)
                     && !asks.withdrawn.lock().unwrap().contains(&request)
             };
-            let yes = run.ask(&tool, given.clone(), &still);
+            let yes = answered(&still);
             if still() {
                 answer(&input, &asks, &request, &id, given, yes);
             }

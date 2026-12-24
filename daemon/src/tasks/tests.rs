@@ -1150,6 +1150,69 @@ fn a_question_ends_with_its_task() {
     d.tasks.stop();
 }
 
+#[test]
+fn several_questions_at_once() {
+    let d = daemon_in(temp(), None);
+    let folder = temp();
+    let ask = |inputs: &Value| {
+        let prompt = format!("several {inputs}");
+        d.start(json!({ "prompt": prompt, "folder": folder.path() }))
+    };
+    let say = |input: &Value, choice| d.person.said.lock().unwrap().push((input.clone(), choice));
+    let asked = || -> Vec<Value> {
+        let all = d.person.asked.lock().unwrap();
+        all.iter().map(|(_, a)| a.input.clone()).collect()
+    };
+
+    // each answer is for its own question, in whatever order they come
+    let three = json!([{ "command": "a" }, { "command": "b" }, { "command": "c" }]);
+    let id = ask(&three);
+    eventually("the questions", || asked().len() == 3);
+    say(&three[2], Choice::Allow);
+    thread::sleep(Duration::from_millis(100));
+    say(&three[0], Choice::Deny);
+    thread::sleep(Duration::from_millis(100));
+    say(&three[1], Choice::Allow);
+    let t = d.task(&id);
+    assert_eq!(
+        t.text.as_deref(),
+        Some("2 true, 0 false, 1 true"),
+        "{:?}",
+        t.error
+    );
+
+    // a yes to one is none to another
+    let two = json!([{ "command": "d", "hasty": true }, { "command": "e" }]);
+    let id = ask(&two);
+    say(&two[1], Choice::Allow);
+    let e = d.task(&id).error.unwrap();
+    assert!(e.message.contains("used Bash without asking"), "{e}");
+
+    // they come in the agent's order, from the others too
+    let many: Vec<Value> = (0..30)
+        .map(|n| json!({ "command": n.to_string() }))
+        .collect();
+    d.person.asked.lock().unwrap().clear();
+    ask(&json!(many));
+    eventually("the questions", || asked().len() == many.len());
+    assert_eq!(asked(), many);
+    let questions = many.iter().map(|input| {
+        let call = json!({ "toolCallId": input["command"], "title": "Bash", "kind": "execute", "rawInput": input });
+        let options = json!([{ "optionId": "y", "kind": "allow_once" }, { "optionId": "n", "kind": "reject_once" }]);
+        let params = json!({ "sessionId": "s1", "toolCall": call, "options": options });
+        json!({ "id": input["command"], "method": "session/request_permission", "params": params })
+    });
+    let prompt = format!("raw {}", json!(questions.collect::<Vec<_>>()));
+    d.person.asked.lock().unwrap().clear();
+    d.start(
+        json!({ "prompt": prompt, "folder": folder.path(), "agent": "opencode", "loose": true }),
+    );
+    eventually("the questions", || asked().len() == many.len());
+    let commands =
+        |all: &[Value]| -> Vec<Value> { all.iter().map(|i| i["command"].clone()).collect() };
+    assert_eq!(commands(&asked()), commands(&many));
+}
+
 /// Each goes on from a copy of what its agent kept.
 #[test]
 fn conversations_of_the_others_go_on() {
