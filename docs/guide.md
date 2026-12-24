@@ -109,7 +109,7 @@ console.log(await second.result());
 The earlier task must be done. You can go on from the same one twice, for two different ways. Without `continue`, a task knows nothing of the others.
 
 - A conversation stays with its agent and its folder: `continue` with another `agent` is `invalid`. If the user changes the agent, begin a new one.
-- It can go on for as long as the earlier task is kept: 30 days, and only while it is among the last 200 of your app that ended. After that `continue` is `not_found`. A batch of 200 tasks in one evening is enough for that. If your app shows old conversations, keep the questions and answers yourself, and begin a new one with them in the prompt.
+- It can go on for as long as the earlier task is kept: 30 days, and only while it is among the last 200 of your app that ended. After that `continue` is `not_found`. If your app shows old conversations, keep the questions and answers yourself, and begin a new one with them in the prompt.
 
 `system` sets what holds for the whole conversation, such as the tone.
 
@@ -131,9 +131,9 @@ if (chosen) {
 - `answers` is for tasks without a folder, `folder` for those with one. An agent may do the one and not the other.
 - `hold` says how far the agent can be held to what this guide promises. `strict`: to all of it. `loose`: not to all, and `why` says what it may do. `no`: it can't do such a task.
 - A `loose` agent runs only with `loose: true`, and after the user agreed in a dialog of the system. They are asked once for your app and that agent, at the computer, also when a phone gives the task: `run` waits for the answer. Your app isn't told that the question is up, so on a phone, say that it may be, if `run` takes more than a moment. For a `strict` one `loose: true` changes nothing.
-- `why` is an English sentence. In an app in another language say it in your own words, by `hold`.
+- `why` is in English. In another language say it in your own words, by `hold`.
 - `loggedIn` is `null` when that can't be told without running the agent.
-- `model` is passed on as it is. Its names are the agent's own.
+- `model` takes the agent's own names.
 
 ## Work in a folder
 
@@ -236,8 +236,6 @@ What is left is for you, not for the user:
 
 After a no to a `loose` agent or to remote access the user isn't asked again for five minutes. Until then the same call fails at once, with the same `consent_denied`: say so beside the button.
 
-After `agent_limit`, wait or let the user choose: the same task again at once fails again.
-
 ## Tasks that outlive the app
 
 A task goes on when your app is closed. Keep its id, and ask for it when the app is back:
@@ -264,7 +262,7 @@ try {
 - A task with a schema needs it here too: `daepilot.task(id, { schema })`.
 - `daepilot.tasks()` lists your app's tasks, newest first, with their text or error. Answers are kept for 30 days, at most 200 of them.
 - Four tasks run at a time, over all apps. The rest wait as `queued`, and apps take turns.
-- `task.cancel()` ends one. So does aborting the `signal` you gave to `run`, also while `run` is still waiting: then the task never begins, or is cancelled at once.
+- `task.cancel()` ends one. So does aborting the `signal` you gave to `run`, also while `run` is still waiting: then the task never begins, or is cancelled at once. Only the question about a `loose` agent stays up until the user answers it.
 - A task doesn't outlive the computer, or the daemon: it is then `failed`, with `interrupted`. Before you give it again by yourself, wait until `daepilot.state` is `connected`: if the user has just stopped daepilot, a new task would start it against their will.
 
 With many tasks, such as the parts of a book:
@@ -283,7 +281,7 @@ await question.result();
 - `first` puts a task before your app's others that wait: for what the user is looking at. It still waits for one of the four places.
 - `onTask` hears of all of your app's tasks, also of those that a phone gave. After a lost connection ask `tasks()` for what it missed.
 - Await each `run` when the order matters. Those called at once are queued in any order.
-- An app may have 200 tasks and 32 MB of prompts that aren't done; one more is `invalid`. One prompt is at most 16 MB, and an agent takes far less than that.
+- An app may have 200 tasks and 32 MB of prompts that aren't done; one more is `invalid`.
 
 When the daemon restarts or was updated, the connection comes back by itself. What you ask meanwhile waits, up to a minute. `daepilot.onState` tells you, if you want to show it. After the state `ended` it doesn't come back: call `connect` again when the user wants something.
 
@@ -295,7 +293,7 @@ The user may also not want it to come back. Then the state stays `connecting`, w
 | `removed` | `unauthorized` | removed your app; on a phone, the app or the phone |
 | `remote_off` | `disconnected` | turned remote access off; only on a phone |
 
-Without a `reason` it was a crash or the network. A stopped daemon starts, and a user who removed your app is asked, when your app wants something new: `run`, a process, an approval, an extension, an invite, the dashboard, or another `connect`. So don't call these by yourself, only when the user does something. Reading, such as `tasks()`, neither starts nor asks.
+Without a `reason` it was a crash or the network, or the SDK doesn't know yet. A stopped daemon starts, and a user who removed your app is asked, when your app wants something new: `run`, a process, an approval, an extension, an invite, the dashboard, or another `connect`. So don't call these by yourself, only when the user does something. Reading, such as `tasks()`, neither starts nor asks.
 
 ## Processes and terminals
 
@@ -360,12 +358,13 @@ const page = `<!doctype html><form><input name="question"><button>Ask</button></
   };
 </script>`;
 
-// One connection for all tabs, made when the first one asks.
+// One connection for all tabs, made when the first one asks, and again after it has ended.
 let connection: Promise<Daepilot> | undefined;
-async function connected(): Promise<Daepilot> {
+const connected = () => (connection ??= begin());
+async function begin(): Promise<Daepilot> {
   try {
-    const daepilot = await (connection ??= connect({ app: "my-app", name: "My App" }));
-    if (daepilot.state === "ended") connection = undefined;
+    const daepilot = await connect({ app: "my-app", name: "My App" });
+    daepilot.onState((state) => state === "ended" && (connection = undefined));
     return daepilot;
   } catch (error) {
     connection = undefined;
@@ -379,7 +378,9 @@ const server = createServer(async (request, response) => {
   if (headers.host !== host || (method !== "GET" && headers.origin !== `http://${host}`)) {
     return response.writeHead(403).end();
   }
-  if (method === "GET" && url === "/") return response.setHeader("content-type", "text/html").end(page);
+  // Else a site could show this page inside its own, and have the user click in it.
+  const own = { "content-type": "text/html; charset=utf-8", "x-frame-options": "DENY" };
+  if (method === "GET" && url === "/") return response.writeHead(200, own).end(page);
   if (method !== "POST" || url !== "/ask") return response.writeHead(404).end();
   try {
     let question = "";
@@ -396,7 +397,7 @@ server.listen(4321, "127.0.0.1");
 - Listen on `127.0.0.1`, not on all addresses, which is what `listen(4321)` does.
 - Whatever makes something happen is a `POST`. A browser sends `Origin` with it, and with a WebSocket too: check it there as well. Don't send `Access-Control-Allow-Origin`.
 - Open the page at the same address that you check: `localhost` is another one.
-- A page that imports `@daepilot/sdk` itself gets an error that says so.
+- This keeps web pages out, not programs: any on this computer, another user's too, can send the same headers. If others use the computer, put a secret into the address that you open, and want it with every request.
 
 ## An extension: your code while the app is closed
 
@@ -485,11 +486,11 @@ task.onText((text) => show(text));
 - Only a phone that is connected at that moment is told. To any other the computer is just not there, whether it is off, asleep, reset or without your app. So when `connecting` stays, offer to pair again.
 - Removing a device ends its access. It doesn't undo what it did: with the `process` grant it could start any program. After a lost phone, `daepilot remote reset` on the computer removes all devices and makes a new key.
 - Call `device.resume()` when the app comes back to the foreground.
-- React Native: import `react-native-get-random-values` before the SDK. We ran the SDK in React Native's JavaScript engine, not yet in an app on a phone.
+- React Native: import `react-native-get-random-values` before the SDK. This was tried in its JavaScript engine, not yet in an app on a phone.
 - A page from `https://` can only use a relay: browsers don't let it open `ws://` addresses.
 - **A page over `http://` undoes the sealing.** The connection is sealed, but the page that seals it came in the clear: whoever can change it on the way, as anybody in the same network may, gets the pairing and all that it may do. So Tailscale, where the network itself is sealed, or a relay for web pages, and `lan: true` for apps that are installed on the phone.
-- In a browser the pairing belongs to the address of the page. When the computer has another address, the page there is a new one, without a pairing.
-- `folder` is every folder of the user, and `process` any program. A list of folders in your page is a help for the user, not a limit for the phone: give these only to one that the user would leave their computer to.
+- In a browser the pairing belongs to the address of the page: at another address the user has to pair again.
+- `folder` is every folder of the user, and `process` any program. Give these only to one that the user would leave their computer to: a list of folders in your page limits nothing.
 - Nothing tells your app at the computer that a phone was paired or that remote access was turned off. Ask `remote.devices()` and `remote.status()` while it shows them. A phone that forgets its pairing stays in that list until the user removes it there.
 
 [examples/phone](../examples/phone) is all of this in one page.
@@ -553,8 +554,7 @@ test("the user allows a change", async () => {
 - To see how your app takes a failure, throw one: `throw new DaepilotError("agent_limit", "resets at 3 pm")`. `startTestDaemon({ loggedIn: false })` is a user who isn't logged in.
 - `startTestDaemon({ agents: ["claude", "droid"] })` has two agents, and your function plays both: `droid` is a `loose` one, `copilot` is `strict` when it only answers. With `agents: []` there is none.
 - `daemon.consent = "deny"` is a user who says no, `"wait"` one who takes their time: the question stays until it is `"allow"` or `"deny"`. `daemon.asked` holds what they were asked.
-- `daemon.opened` is the address of the dashboard after your app opened it. No browser does.
-- `daemon.folder` is an empty folder for tasks to work in.
+- `daemon.opened` is the address of the dashboard after your app opened it; no browser opens. `daemon.folder` is an empty folder for tasks to work in.
 - `daemon.stop()` is the user who stops daepilot: your app starts it again when it wants something new, as it does for a real one. After `daemon.stop({ crash: true })` it does so by itself. `daemon.start()` is the user who starts it.
 - The program is the one `connect` would start; `startTestDaemon({ program })` takes another. With `installed: false` there is none, and no daemon until `connect` brings it: so a test of the packed app shows that the `program` it gives is there and starts.
 - Close the connection before the daemon. One that is left open looks for its daemon, and `node --test` waits for it without a word.

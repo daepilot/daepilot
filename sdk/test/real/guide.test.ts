@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
@@ -7,6 +7,7 @@ import { createServer, type AddressInfo } from "node:net";
 import { join } from "node:path";
 import { after, afterEach, beforeEach, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { build } from "esbuild";
 import { connect, DaepilotError } from "../../src/index.ts";
 import { startTestDaemon, type ScriptedAgent, type TestDaemon } from "../../src/testing.ts";
@@ -186,12 +187,19 @@ describe("the code in docs/guide.md, run", { skip: unready }, () => {
       });
     await until(async () => (await ask("GET", "/", {}))[0] === 200 || app.child.exitCode !== null);
     assert.match((await ask("GET", "/", {}))[1]!, /<form>/);
+    assert.equal((await fetch(`http://${own}/`)).headers.get("x-frame-options"), "DENY");
     for (const headers of [{}, { origin: "https://evil.example" }, { origin: "null" }, { origin: `http://${own}`, host: `evil.example:${port}` }]) {
       assert.deepEqual(await ask("POST", "/ask", headers), [403, ""]);
     }
     assert.deepEqual(await ask("GET", "/", { host: "evil.example" }), [403, ""]);
     assert.equal(daemon.asked.length, 0);
     assert.deepEqual(await ask("POST", "/ask", { origin: `http://${own}` }), [200, "1. 안녕"]);
+    // The user removed the app and says no: the next time somebody asks, they are asked again.
+    await promisify(execFile)(program("daepilot"), ["apps", "remove", "my-app"], { windowsHide: true });
+    daemon.consent = "deny";
+    assert.equal((await ask("POST", "/ask", { origin: `http://${own}` }))[0], 500);
+    daemon.consent = "allow";
+    assert.deepEqual(await ask("POST", "/ask", { origin: `http://${own}` }), [200, "2. 안녕"]);
   });
 
   test("process: a second copy of the app finds the server", async () => {
