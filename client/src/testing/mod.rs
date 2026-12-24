@@ -31,7 +31,9 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+/// A daemon that ends with this value, and its home with it.
 pub struct TestDaemon {
+    /// its folder, for `Options::home`
     pub home: PathBuf,
     /// an empty one for tasks to work in
     pub folder: PathBuf,
@@ -140,6 +142,7 @@ impl TestDaemon {
         }
     }
 
+    /// Whether it is the real one, which `DAEPILOT_BIN` names.
     pub fn real(&self) -> bool {
         binary().is_some()
     }

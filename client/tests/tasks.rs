@@ -374,18 +374,35 @@ fn a_process_of_a_test_has_nothing_of_the_users() {
     let c = d.client("app");
     let (tx, rx) = mpsc::channel();
     let command: &[&str] = if cfg!(windows) {
-        &["cmd", "/d", "/c", "echo %USERPROFILE%;%APPDATA%;%PATH%"]
+        &[
+            "cmd",
+            "/d",
+            "/c",
+            "echo %CD%;%USERPROFILE%;%APPDATA%;%PATH%",
+        ]
     } else {
-        &["sh", "-c", "echo \"$HOME;$PATH\""]
+        &["sh", "-c", "echo \"$PWD;$HOME;$PATH\""]
     };
     let start = ProcessStart::new("env", command.iter().copied());
     let said = move |o: daepilot_client::Output| drop(tx.send(o.data));
     c.start(&start, Box::new(said), Box::new(|_| {})).unwrap();
     let said = rx.recv_timeout(SOON).unwrap();
     let said = String::from_utf8_lossy(&said).to_lowercase();
-    assert!(said.contains("test-user"), "{said}");
+    assert_eq!(
+        said.matches("test-user").count(),
+        2 + usize::from(cfg!(windows)),
+        "{said}"
+    );
     let own = std::env::home_dir().unwrap().join("x");
     let own = own.parent().unwrap().to_string_lossy().to_lowercase();
     let outside: Vec<_> = said.split(';').filter(|p| p.starts_with(&*own)).collect();
     assert!(outside.iter().all(|p| p.contains("test-user")), "{said}");
+}
+
+/// A `#[test]` in the guide isn't compiled with the rest of its code: it is a test here.
+#[test]
+fn the_test_in_the_guide_is_one() {
+    let text = |t: &str| t.replace("\r\n", "\n");
+    let guide = text(include_str!("../../docs/rust.md"));
+    assert!(guide.contains(&text(include_str!("guide.rs"))));
 }

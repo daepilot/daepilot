@@ -40,6 +40,7 @@ impl Task {
         Task { inner, known }
     }
 
+    /// For `Client::task`, also after the app was started again.
     pub fn id(&self) -> &str {
         &self.known.id
     }

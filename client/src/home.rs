@@ -17,10 +17,15 @@ const INSTALL_MAX: Duration = Duration::from_secs(60);
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DaemonInfo {
+    /// its process
     pub pid: u32,
+    /// where it listens, on 127.0.0.1
     pub port: u16,
+    /// its own, such as `0.1.0`
     pub version: String,
+    /// the newest version of the protocol it speaks
     pub protocol: u32,
+    /// in ms since 1970
     pub started_at: u64,
 }
 
@@ -54,6 +59,7 @@ pub fn binary(home: &Path) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
+/// What the daemon wrote when it started. It may have ended since without taking this away.
 pub fn info(home: &Path) -> Option<DaemonInfo> {
     serde_json::from_str(&std::fs::read_to_string(home.join("daemon.json")).ok()?).ok()
 }

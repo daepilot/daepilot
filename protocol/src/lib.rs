@@ -1,6 +1,8 @@
 //! The messages between an app and the daemon. `docs/protocol.md` says what each one means; the TypeScript SDK mirrors
 //! these types by hand.
 
+#![warn(missing_docs)]
+
 mod proof;
 pub use proof::{proof, same};
 
@@ -22,27 +24,46 @@ pub const CLOSE_REMOVED: u16 = 4002;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorKind {
+    /// a parameter is wrong; the message says which
     Invalid,
+    /// no such method: a daemon older than its client
     UnknownMethod,
+    /// a token that isn't known, or no longer
     Unauthorized,
+    /// the app doesn't hold the grant for it
     Forbidden,
+    /// no task, process or prompt by this name or id
     NotFound,
+    /// a process of this name runs already
     Exists,
+    /// the user said no
     ConsentDenied,
+    /// a newer daemon takes over: ask again at the next connection
     Draining,
+    /// no agent is installed that does the task
     AgentMissing,
+    /// the agent isn't logged in
     AgentLogin,
+    /// the limit of the user's plan is reached
     AgentLimit,
+    /// the agent ended with an error of its own; the message has its words
     AgentFailed,
+    /// the answer doesn't match the schema, asked for twice
     BadAnswer,
+    /// the task was cancelled
     Cancelled,
+    /// the daemon stopped while it ran
     Interrupted,
+    /// it took too long
     Timeout,
+    /// this agent, or this computer, can't do it
     Unsupported,
+    /// a bug, or a failure of the system
     Internal,
 }
 
 impl ErrorKind {
+    /// JSON-RPC's `error.code` for it.
     pub fn code(self) -> i64 {
         match self {
             ErrorKind::Invalid => -32602,
@@ -53,22 +74,28 @@ impl ErrorKind {
     }
 }
 
+/// Why a request or a task failed.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Failure {
+    /// what to decide by
     pub kind: ErrorKind,
+    /// for people; its words may change
     pub message: String,
 }
 
 impl Failure {
+    /// One of this kind, in these words.
     pub fn new(kind: ErrorKind, message: impl Into<String>) -> Failure {
         Failure {
             kind,
             message: message.into(),
         }
     }
+    /// `Invalid`, because of `message`.
     pub fn invalid(message: impl std::fmt::Display) -> Failure {
         Failure::new(ErrorKind::Invalid, message.to_string())
     }
+    /// `Internal`, because of `message`.
     pub fn internal(message: impl std::fmt::Display) -> Failure {
         Failure::new(ErrorKind::Internal, message.to_string())
     }
@@ -76,6 +103,7 @@ impl Failure {
     pub fn to_wire(&self) -> Value {
         json!({ "code": self.kind.code(), "message": self.message, "data": { "kind": self.kind } })
     }
+    /// What `to_wire` made. One of a kind this version doesn't know is `Internal`.
     pub fn from_wire(v: &Value) -> Failure {
         let kind = serde_json::from_value(v["data"]["kind"].clone()).unwrap_or(ErrorKind::Internal);
         Failure::new(kind, v["message"].as_str().unwrap_or(""))
@@ -105,10 +133,13 @@ pub enum Grant {
     Remote,
 }
 
+/// The size of a terminal.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Terminal {
+    /// columns
     pub cols: u16,
+    /// lines
     pub rows: u16,
 }
 
@@ -118,7 +149,9 @@ pub struct Terminal {
 pub struct ProcessStart {
     /// the app's own name for it, unique among the app's running processes
     pub name: String,
+    /// the program, found in `PATH` or by its full path, and its arguments
     pub command: Vec<String>,
+    /// where it runs; absent = the user's home
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder: Option<String>,
     /// changes to the environment: a value sets, null removes
@@ -188,19 +221,29 @@ pub fn line_for_cmd(command: &mut [String]) -> bool {
     is
 }
 
+/// A process as the daemon knows it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Process {
+    /// `ProcessStart::name`
     pub name: String,
     /// this run of it: a later process of the same name has another id
     pub id: String,
+    /// the system's number for it; null when that can't be told
     pub pid: Option<u32>,
+    /// `ProcessStart::command`
     pub command: Vec<String>,
+    /// `ProcessStart::folder`
     pub folder: Option<String>,
+    /// its size now; null = plain pipes
     pub terminal: Option<Terminal>,
+    /// `ProcessStart::keep`
     pub keep: bool,
+    /// in ms since 1970
     pub started_at: u64,
+    /// false: it has ended
     pub running: bool,
+    /// null = it runs, or a signal ended it
     pub exit_code: Option<i64>,
     /// why it ended; null = it runs, or a daemon from before this was told
     #[serde(default)]
@@ -227,17 +270,24 @@ pub enum End {
     Daemon,
 }
 
+/// How far a task is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TaskState {
+    /// waits for a place: only a few run at a time
     Queued,
+    /// the agent works on it
     Running,
+    /// the answer is there
     Done,
+    /// `Task::error` says why
     Failed,
+    /// the app or the user ended it
     Cancelled,
 }
 
 impl TaskState {
+    /// Whether nothing more will come of it.
     pub fn ended(self) -> bool {
         matches!(
             self,
@@ -250,15 +300,18 @@ impl TaskState {
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskRun {
+    /// what the agent is asked
     pub prompt: String,
     /// a JSON Schema the answer must match
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema: Option<Value>,
+    /// what holds for the whole conversation, such as the tone
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system: Option<String>,
     /// an id of `agent.list`; absent = the first installed one that does this task strictly
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+    /// one of the agent's own names; absent = what the agent takes by itself
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     /// the folder it may work in; absent = it only answers
@@ -294,27 +347,39 @@ impl From<String> for TaskRun {
     }
 }
 
+/// A task as the daemon knows it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Task {
+    /// given by the daemon; an app keeps it to find the task again
     pub id: String,
+    /// the id of the agent that does it
     pub agent: String,
+    /// how far it is
     pub state: TaskState,
+    /// in ms since 1970
     pub created_at: u64,
+    /// in ms since 1970; null = it hasn't ended
     pub ended_at: Option<u64>,
     /// the answer; while it runs, what is written so far
     pub text: Option<String>,
     /// the answer as data, when a schema was given
     pub data: Option<Value>,
+    /// why it failed
     pub error: Option<Failure>,
 }
 
+/// An agent that daepilot knows.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentInfo {
+    /// for `TaskRun::agent`
     pub id: String,
+    /// for people
     pub name: String,
+    /// whether its program was found
     pub installed: bool,
+    /// null when it didn't say in time
     pub version: Option<String>,
     /// null = can't tell without running it
     pub logged_in: Option<bool>,
@@ -328,6 +393,7 @@ pub struct AgentInfo {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Hold {
+    /// to all of it
     Strict,
     /// not to all of it: runs only with `loose`
     Loose,
@@ -335,9 +401,11 @@ pub enum Hold {
     No,
 }
 
+/// How an agent does one kind of task.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Way {
+    /// how far it can be held to its limits
     pub hold: Hold,
     /// what it can't be held to, in a sentence for people; null when `strict`
     pub why: Option<String>,
@@ -347,8 +415,11 @@ pub struct Way {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApprovalAsk {
+    /// its name, as the agent calls it: `Write`, `Bash`
     pub tool: String,
+    /// what it is to do, in the tool's own form: this is what the user agrees to
     pub input: Value,
+    /// `Choice::Always` may be the answer
     #[serde(default)]
     pub can_always: bool,
     /// the asker's own data, given back untouched
@@ -356,16 +427,21 @@ pub struct ApprovalAsk {
     pub context: Value,
 }
 
+/// A prompt that waits for an answer, or did.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Approval {
+    /// for `approval.answer`
     pub id: String,
+    /// what is asked
     #[serde(flatten)]
     pub ask: ApprovalAsk,
     /// the task it belongs to, when the daemon asks for one
     pub task: Option<String>,
+    /// who may answer it
     #[serde(default)]
     pub answered_by: AnsweredBy,
+    /// in ms since 1970
     pub asked_at: u64,
 }
 
@@ -380,11 +456,15 @@ pub enum AnsweredBy {
     Dialog,
 }
 
+/// The answer to a prompt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Choice {
+    /// this once
     Allow,
+    /// this tool, for the rest of the conversation
     Always,
+    /// no: the agent goes on without it
     Deny,
     /// not an answer: the asker stopped waiting
     Withdrawn,

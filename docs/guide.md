@@ -1,6 +1,6 @@
 # Guide
 
-How to use the user's own coding agent from a TypeScript app.
+How to use the user's own coding agent from a TypeScript app. For an app in Rust there is [a guide of its own](rust.md).
 
 **Not published yet.** `@daepilot/sdk` is not on npm, and there is no release of the daemon. Until then you build both from this repository, as below. Names and behaviour may still change.
 

@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 
 /// What the agent is asked, and what it can do before it answers.
 pub struct Turn<'a> {
+    /// what this turn asks
     pub prompt: String,
     /// the prompts before it in the same conversation
     pub earlier: Vec<String>,

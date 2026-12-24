@@ -24,10 +24,16 @@ const KEPT: [&str; 14] = [
     "TZ",
 ];
 
-/// The environment for what runs in the daemon's `home`.
-pub fn environment(home: &Path) -> Env {
+/// What takes the place of the user's home.
+pub fn user(home: &Path) -> PathBuf {
     let user = home.join("test-user");
     std::fs::create_dir_all(&user).unwrap();
+    user
+}
+
+/// The environment for what runs in the daemon's `home`.
+pub fn environment(home: &Path) -> Env {
+    let user = user(home);
     let mut env: Env = std::env::vars_os()
         .filter(|(k, _)| KEPT.iter().any(|kept| k.eq_ignore_ascii_case(kept)))
         .collect();

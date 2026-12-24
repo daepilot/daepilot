@@ -605,6 +605,8 @@ impl Shared {
         let program = command.first().ok_or_else(|| no(ErrorKind::Invalid))?;
         let program = apart::find(program, path)
             .ok_or_else(|| Failure::invalid(format!("command: not found: {program}")))?;
+        let folder = start.folder.clone().map(PathBuf::from);
+        let folder = folder.unwrap_or_else(|| apart::user(&self.home));
         let id = format!("p{}", self.id());
         let state = |streams| {
             Mutex::new(Ran {
@@ -629,9 +631,7 @@ impl Shared {
             cmd.args(&command[1..]);
             cmd.env_clear();
             env.iter().for_each(|(k, v)| cmd.env(k, v));
-            if let Some(f) = &start.folder {
-                cmd.cwd(f);
-            }
+            cmd.cwd(&folder);
             let child = pair.slave.spawn_command(cmd).map_err(Failure::invalid)?;
             drop(pair.slave);
             let out = pair.master.try_clone_reader().map_err(Failure::internal)?;
@@ -662,9 +662,7 @@ impl Shared {
             cmd.stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
-            if let Some(f) = &start.folder {
-                cmd.current_dir(f);
-            }
+            cmd.current_dir(&folder);
             #[cfg(windows)]
             std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
             let mut child = cmd.spawn().map_err(Failure::invalid)?;

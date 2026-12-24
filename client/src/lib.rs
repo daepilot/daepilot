@@ -1,4 +1,17 @@
 //! The Rust client: what an app written in Rust uses to talk to the daemon. Threads and blocking calls, no async.
+//! `docs/rust.md` is the guide to it, from an empty folder to shipping the app.
+//!
+//! ```no_run
+//! use daepilot_client::{Client, Error, Options, protocol::Grant};
+//!
+//! fn main() -> Result<(), Error> {
+//!     let options = Options::new("my-app", "My App", "1.0.0", &[Grant::Run]);
+//!     let daepilot = Client::new(options, |_, _| {});
+//!     let task = daepilot.run("Name three rivers in Europe.")?;
+//!     println!("{}", task.result()?);
+//!     Ok(())
+//! }
+//! ```
 //!
 //! A `Client` keeps one connection for as long as it lives: it finds the daemon or starts it, asks the user once to
 //! let the app in, and connects again after a drop. A process started or opened through it goes on across drops: its
@@ -11,6 +24,8 @@
 //! Output and events are handed over on the connection's reading thread. A callback may send (`write`, `resize`) but
 //! not wait for an answer: a request made there fails.
 
+#![warn(missing_docs)]
+
 mod approvals;
 mod home;
 mod link;
@@ -18,6 +33,11 @@ mod task;
 #[cfg(feature = "testing")]
 pub mod testing;
 mod ws;
+
+/// The guide's code compiles.
+#[cfg(doctest)]
+#[doc = include_str!("../../docs/rust.md")]
+pub struct Guide;
 
 pub use daepilot_protocol as protocol;
 pub use home::{DaemonInfo, binary, default_home, info as daemon_info};
@@ -59,6 +79,7 @@ pub enum Error {
 }
 
 impl Error {
+    /// What the daemon said, to decide by. None: it said nothing.
     pub fn kind(&self) -> Option<ErrorKind> {
         match self {
             Error::Refused(f) => Some(f.kind),
@@ -86,12 +107,14 @@ impl std::error::Error for Error {}
 /// Looks at a new connection before anything is sent on it: whether the program at the other end is the daemon.
 pub type Check = Arc<dyn Fn(&TcpStream) -> Result<(), String> + Send + Sync>;
 
+/// Who the app is, what it needs, and how it finds the daemon. `new` has what most apps take.
 #[derive(Clone)]
 pub struct Options {
     /// the app's id: 1 to 64 of `a-z 0-9 . _ -`
     pub app: String,
     /// what the user knows the app as
     pub name: String,
+    /// the app's own, for the page that shows the user what is connected
     pub version: String,
     /// what the app needs; the user is asked for it once
     pub grants: Vec<Grant>,
@@ -104,10 +127,12 @@ pub struct Options {
     pub program: Option<PathBuf>,
     /// how long the daemon may be out of reach before the app's processes there count as ended
     pub lost_after: Duration,
+    /// looks at each new connection first; None: whoever holds the daemon's secret is the daemon
     pub check: Option<Check>,
 }
 
 impl Options {
+    /// The usual home, the daemon started when none runs, no program brought.
     pub fn new(app: &str, name: &str, version: &str, grants: &[Grant]) -> Options {
         Options {
             app: app.into(),
@@ -136,7 +161,10 @@ pub enum Link {
     /// the user is being asked to let the app in
     Asking,
     /// connected, and the processes from before the drop go on
-    Up { daemon: DaemonInfo },
+    Up {
+        /// the daemon at the other end
+        daemon: DaemonInfo,
+    },
     /// not connected (told at every try that fails); tried again until `close`
     Down(Error),
 }
@@ -148,6 +176,7 @@ pub struct Output {
     pub stream: usize,
     /// the offset of its first byte. Past the end of the piece before: the daemon no longer had what was between.
     pub at: u64,
+    /// the bytes as they came: a character may be cut in two
     pub data: Vec<u8>,
     /// The size its terminal had. Drawn at that size, all of it reads as it did when it was written. None: no
     /// terminal, or the daemon is older than this.
@@ -162,6 +191,7 @@ impl Exit {
     };
 }
 
+/// How a process ended.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Exit {
     /// None: ended by a signal, or `lost`
@@ -183,6 +213,7 @@ pub enum From {
     At(Vec<u64>),
 }
 
+/// Called on the reading thread, in order: it may send, not wait.
 pub type OnOutput = Box<dyn FnMut(Output) + Send>;
 /// Called once, on a thread of its own, after the last output.
 pub type OnExit = Box<dyn FnOnce(Exit) + Send>;
@@ -226,6 +257,7 @@ impl Client {
         self.inner.retry()
     }
 
+    /// Whether there is a connection now.
     pub fn connected(&self) -> bool {
         self.inner.conn().is_some()
     }
@@ -371,6 +403,7 @@ impl Client {
         }
     }
 
+    /// One of the app's processes as it is now.
     pub fn process(&self, name: &str) -> Result<Process, Error> {
         self.call::<One<Process>>("process.get", json!({ "name": name }), WAIT)
             .map(|p| p.process)
@@ -516,6 +549,7 @@ impl std::fmt::Debug for Proc {
 }
 
 impl Proc {
+    /// `ProcessStart::name`.
     pub fn name(&self) -> &str {
         &self.process.name
     }
@@ -532,6 +566,7 @@ impl Proc {
         Ok(())
     }
 
+    /// The new size of its terminal. What it draws from then on has this `Output::size`.
     pub fn resize(&self, cols: u16, rows: u16) -> Result<(), Error> {
         self.client.notify(
             "process.resize",
