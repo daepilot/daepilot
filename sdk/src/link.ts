@@ -47,6 +47,7 @@ const REPEATABLE = new Set([
   "process.list",
   "process.resize",
   "process.closeInput",
+  "process.stop",
   "process.kill",
   "agent.list",
   "task.get",

@@ -462,6 +462,31 @@ fn a_process_is_asked_to_end() {
     c.close();
 }
 
+/// Its name may be another's by then, started by another window.
+#[test]
+fn a_process_that_ended_does_not_end_the_next_of_its_name() {
+    let d = TestDaemon::start("next");
+    let (c, other) = (d.client("app"), d.client("app"));
+    let (heard, o, e) = listen();
+    let before = c.start(&echo("p"), o, e).unwrap();
+    before.write(b"end\n").unwrap();
+    assert_eq!(heard.exit().code, Some(7));
+    let (heard, o, e) = listen();
+    let now = other.start(&echo("p"), o, e).unwrap();
+    let gone = Some(ErrorKind::NotFound);
+    assert_eq!(before.stop(SOON).unwrap_err().kind(), gone);
+    assert_eq!(before.kill().unwrap_err().kind(), gone);
+    assert_eq!(before.get().unwrap_err().kind(), gone);
+    before.write(b"end\n").unwrap();
+    before.close_input().unwrap();
+    now.write(b"still\n").unwrap();
+    assert!(heard.says("got still"));
+    assert!(now.get().unwrap().running);
+    now.kill().unwrap();
+    c.close();
+    other.close();
+}
+
 #[test]
 fn a_stopped_daemon_says_that_it_ended_the_process() {
     let mut d = TestDaemon::start("stopped");

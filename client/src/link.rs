@@ -367,8 +367,9 @@ pub struct Inner {
     /// the connection being made, so that `close` can end it
     making: Mutex<Option<TcpStream>>,
     tracks: Mutex<HashMap<String, Arc<Track>>>,
-    /// processes to end at the next connect: killed while offline, or started without the app hearing of it
-    doomed: Mutex<Vec<String>>,
+    /// processes to end at the next connect: killed while offline, or started without the app hearing of it. What
+    /// `process.kill` takes
+    doomed: Mutex<Vec<Value>>,
     on_event: Mutex<Vec<OnEvent>>,
     pub tasks: Tasks,
     pub prompts: Prompts,
@@ -916,8 +917,8 @@ impl Inner {
         if closed || away {
             conn.shut();
         }
-        for name in std::mem::take(&mut *lock(&self.doomed)) {
-            let _ = conn.call("process.kill", json!({ "name": name }), START_WAIT);
+        for which in std::mem::take(&mut *lock(&self.doomed)) {
+            let _ = conn.call("process.kill", which, START_WAIT);
         }
         let tracks: Vec<Arc<Track>> = lock(&self.tracks)
             .values()
@@ -1025,8 +1026,12 @@ impl Inner {
 
     // ---- processes ----
 
-    pub fn untrack(&self, name: &str) {
-        lock(&self.tracks).remove(name);
+    pub fn untrack(&self, name: &str, id: &str) {
+        let mut tracks = lock(&self.tracks);
+        let its = |t: &Arc<Track>| t.id.get().is_some_and(|mine| mine == id);
+        if tracks.get(name).is_some_and(its) {
+            tracks.remove(name);
+        }
     }
 
     fn ended(&self, t: &Arc<Track>, exit: Exit) {
@@ -1096,19 +1101,19 @@ impl Inner {
                 }
                 drop(tracks);
                 if method == "process.start" && e.maybe_done() {
-                    self.doom(name);
+                    self.doom(json!({ "name": name }));
                 }
                 Err(e)
             }
         }
     }
 
-    pub fn doom(&self, name: &str) {
+    pub fn doom(&self, which: Value) {
         let told = self
             .conn()
-            .is_some_and(|c| c.notify("process.kill", json!({ "name": name })).is_ok());
+            .is_some_and(|c| c.notify("process.kill", which.clone()).is_ok());
         if !told {
-            lock(&self.doomed).push(name.into());
+            lock(&self.doomed).push(which);
         }
     }
 

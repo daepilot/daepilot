@@ -136,9 +136,18 @@ export class Process {
     return this.#exit ? Promise.resolve() : this.#ask("process.stop", { waitMs });
   }
 
-  /** Ends it and everything it started. */
+  /** Ends it and everything it started. When it has ended already: what it left behind. */
   kill(): Promise<void> {
-    return this.#exit ? Promise.resolve() : this.#ask("process.kill");
+    if (!this.#exit) return this.#ask("process.kill");
+    // Gone with its daemon, or that is too old to know by the `id` which one is meant.
+    if (!this.#exit.end) return Promise.resolve();
+    const { name, id } = this;
+    return quiet(
+      this.#link.request("process.kill", { name, id }, () => {}).catch((error) => {
+        // Forgotten, or the name is a later one's.
+        if (!hasKind(error, "not_found")) throw error;
+      }),
+    );
   }
 
   /** Stops getting its output. Without `keep` it ends when nobody is left. */
@@ -149,10 +158,10 @@ export class Process {
     return this.#ask("process.detach");
   }
 
-  /** By name, so never after its end: the name may belong to a later process. */
+  /** Never after its end: the name may belong to a later process, and an older daemon doesn't look at the `id`. */
   #ask(method: string, params: object = {}): Promise<void> {
     if (this.#exit) return quiet(Promise.reject(new DaepilotError("not_found", `${this.name} has ended`)));
-    return quiet(this.#link.request(method, { name: this.name, ...params }, () => {}));
+    return quiet(this.#link.request(method, { name: this.name, id: this.id, ...params }, () => {}));
   }
 
   /** @internal */

@@ -419,7 +419,7 @@ export class FakeDaemon {
     }
     if (method.startsWith("process.")) {
       const p = this.#processOf(app, params.name);
-      if (!p) throw new Refusal("not_found");
+      if (!p || (params.id ?? p.info.id) !== p.info.id) throw new Refusal("not_found");
       switch (method) {
         case "process.open":
           p.attached.add(conn);

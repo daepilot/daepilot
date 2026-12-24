@@ -434,7 +434,11 @@ impl Client {
     /// Asks a process to end, as Ctrl+C or a closed window does, and waits until it has. What is left of it after `max`
     /// (a minute at most) is killed; `Process::end` says which it was.
     pub fn stop(&self, name: &str, max: Duration) -> Result<Process, Error> {
-        let params = json!({ "name": name, "waitMs": max.as_millis() as u64 });
+        self.stop_this(json!({ "name": name }), max)
+    }
+
+    fn stop_this(&self, mut params: Value, max: Duration) -> Result<Process, Error> {
+        params["waitMs"] = json!(max.as_millis() as u64);
         self.call::<One<Process>>("process.stop", params, max.saturating_add(WAIT))
             .map(|p| p.process)
     }
@@ -534,7 +538,8 @@ struct One<T> {
     process: T,
 }
 
-/// A process in the daemon. Dropping this changes nothing about it.
+/// A process in the daemon. Dropping this changes nothing about it. Only this one is ever meant: once a later process
+/// has its name, what is asked of it is `not_found`.
 #[derive(Clone)]
 pub struct Proc {
     client: Client,
@@ -549,6 +554,21 @@ impl std::fmt::Debug for Proc {
 }
 
 impl Proc {
+    /// `params`, and which process they are for.
+    fn this(&self, mut params: Value) -> Value {
+        params["name"] = json!(self.process.name);
+        params["id"] = json!(self.process.id);
+        params
+    }
+
+    fn notify(&self, method: &str, params: Value) -> Result<(), Error> {
+        self.client.notify(method, self.this(params))
+    }
+
+    fn call<T: DeserializeOwned>(&self, method: &str) -> Result<T, Error> {
+        self.client.call(method, self.this(json!({})), WAIT)
+    }
+
     /// `ProcessStart::name`.
     pub fn name(&self) -> &str {
         &self.process.name
@@ -560,56 +580,48 @@ impl Proc {
         // well below the largest frame
         for part in data.chunks(1024 * 1024) {
             let b64 = base64::engine::general_purpose::STANDARD.encode(part);
-            self.client
-                .notify("process.write", json!({ "name": self.name(), "b64": b64 }))?;
+            self.notify("process.write", json!({ "b64": b64 }))?;
         }
         Ok(())
     }
 
     /// The new size of its terminal. What it draws from then on has this `Output::size`.
     pub fn resize(&self, cols: u16, rows: u16) -> Result<(), Error> {
-        self.client.notify(
-            "process.resize",
-            json!({ "name": self.name(), "cols": cols, "rows": rows }),
-        )
+        self.notify("process.resize", json!({ "cols": cols, "rows": rows }))
     }
 
     /// Its stdin ends.
     pub fn close_input(&self) -> Result<(), Error> {
-        self.client
-            .notify("process.closeInput", json!({ "name": self.name() }))
+        self.notify("process.closeInput", json!({}))
     }
 
     /// Asks it to end, and kills what is left of it after `max`: see `Client::stop`.
     pub fn stop(&self, max: Duration) -> Result<Process, Error> {
-        self.client.stop(self.name(), max)
+        self.client.stop_this(self.this(json!({})), max)
     }
 
     /// Ends it and all it started. When the daemon can't be told now (or from a callback), it is as soon as it can.
     pub fn kill(&self) -> Result<(), Error> {
-        let done = self.client.kill(self.name());
+        let done = self.call::<Value>("process.kill").map(drop);
         if done.as_ref().is_err_and(|e| e.kind().is_none()) {
-            self.client.inner.doom(self.name());
+            self.client.inner.doom(self.this(json!({})));
         }
         done
     }
 
     /// As it is now.
     pub fn get(&self) -> Result<Process, Error> {
-        self.client.process(self.name())
+        self.call::<One<Process>>("process.get").map(|p| p.process)
     }
 
     /// No more output from here on; it goes on running if it was started with `keep`.
     pub fn detach(&self) -> Result<(), Error> {
-        self.client.inner.untrack(self.name());
-        self.client
-            .call::<Value>("process.detach", json!({ "name": self.name() }), WAIT)
-            .map(drop)
+        self.client.inner.untrack(self.name(), &self.process.id);
+        self.call::<Value>("process.detach").map(drop)
     }
 
     /// Its output and exit code are no longer needed. For one that has ended.
     pub fn forget(&self) -> Result<(), Error> {
-        self.client
-            .notify("process.forget", json!({ "name": self.name() }))
+        self.notify("process.forget", json!({}))
     }
 }

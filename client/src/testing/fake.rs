@@ -382,11 +382,9 @@ impl Shared {
         let name = p["name"].as_str().unwrap_or("").to_string();
         let find = || {
             let key = (app.to_string(), name.clone());
-            self.running
-                .lock()
-                .unwrap()
-                .get(&key)
-                .cloned()
+            let found = self.running.lock().unwrap().get(&key).cloned();
+            found
+                .filter(|r| p["id"].as_str().is_none_or(|id| id == r.id))
                 .ok_or_else(|| no(ErrorKind::NotFound))
         };
         let done = |r: Result<(), Failure>| r.map(|()| json!({}));

@@ -195,6 +195,18 @@ describe("against the real daemon and relay", { skip: unready }, () => {
     assert.ok(got[0]!.includes("bye"));
   });
 
+  test("kill takes what a process that ended has left behind", async () => {
+    const leave = "require('child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' }).unref()";
+    const daepilot = await app();
+    const p = await daepilot.process.start({ name: "leaves", command: [process.execPath, "-e", leave] });
+    assert.equal(await p.ended(), 0);
+    assert.equal((await daepilot.process.get("leaves")).treeGone, false);
+    await p.kill();
+    assert.equal((await daepilot.process.get("leaves")).treeGone, true);
+    await daepilot.process.forget("leaves");
+    await p.kill();
+  });
+
   test("a kept process outlives the app, which finds it again", async () => {
     const first = await app();
     await first.process.start({ name: "lines", command: [process.execPath, "-e", lines], keep: true });

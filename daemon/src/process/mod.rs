@@ -251,12 +251,24 @@ impl Module for Processes {
             who.is_cli(method)?;
             return Ok(json!({ "running": self.count() }));
         }
-        let named = |params| read::<Name>(params).and_then(|n| self.find(who, &n.name));
+        // which run of that name is meant, if the app says
+        let id = params["id"].as_str().map(String::from);
+        let find = |name: &str| {
+            let proc = self.find(who, name)?;
+            match &id {
+                Some(id) if *id != proc.id => Err(Failure::new(
+                    ErrorKind::NotFound,
+                    format!("{name} is another process by now"),
+                )),
+                _ => Ok(proc),
+            }
+        };
+        let named = |params| read::<Name>(params).and_then(|n| find(&n.name));
         match method {
             "process.start" => return Ok(json!({ "process": self.start(who, read(params)?)? })),
             "process.open" => {
                 let open: Open = read(params)?;
-                let proc = self.find(who, &open.name)?;
+                let proc = find(&open.name)?;
                 proc.attach(who.conn, &open.from.unwrap_or_default())?;
                 return Ok(json!({ "process": proc.info() }));
             }
@@ -269,11 +281,11 @@ impl Module for Processes {
             "process.write" => {
                 let write: Write = read(params)?;
                 let data = B64.decode(&write.b64).map_err(Failure::invalid)?;
-                self.find(who, &write.name)?.write(data)?;
+                find(&write.name)?.write(data)?;
             }
             "process.resize" => {
                 let resize: Resize = read(params)?;
-                let proc = self.find(who, &resize.name)?;
+                let proc = find(&resize.name)?;
                 if proc.resize(resize.size)? {
                     proc.changed(&*self.ctx.out);
                 }
@@ -282,7 +294,7 @@ impl Module for Processes {
             "process.stop" => {
                 let stop: Stop = read(params)?;
                 let wait = stop.wait_ms.unwrap_or(STOP_WAIT).min(STOP_WAIT_MAX);
-                let proc = self.find(who, &stop.name)?;
+                let proc = find(&stop.name)?;
                 if !proc.stop(Duration::from_millis(wait)) {
                     kill(&proc)?;
                 }
