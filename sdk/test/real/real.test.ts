@@ -397,10 +397,12 @@ describe("against the real daemon and relay", { skip: unready }, () => {
     device.resume();
     assert.deepEqual(await device.tasks(), []);
     const asked = daemon.asked.length;
+    const server = await daepilot.process.start({ name: "server", command: [process.execPath, "-e", "setInterval(() => {}, 1000)"] });
     await command("apps", "remove", "real-test");
     await until(() => device.state === "ended");
     assert.equal(device.states.at(-1), "ended: unauthorized");
     assert.equal(why.at(-1), "removed");
+    assert.equal(await server.ended(), null);
     // The app is quiet too, until it wants something.
     await assert.rejects(daepilot.tasks(), { kind: "unauthorized", reason: "removed" });
     assert.equal(daemon.asked.length, asked);

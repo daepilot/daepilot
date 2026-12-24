@@ -214,6 +214,24 @@ test("a process that went with the daemon", async () => {
   assert.equal(got.exit, null);
 });
 
+test("the processes of an app that the user removed have ended, though the daemon can't tell it any more", async () => {
+  const got = collect(await shell());
+  daemon.apps.clear();
+  daemon.drop();
+  await waitFor(() => got.exit !== undefined);
+  assert.deepEqual([got.exit, daepilot.state, daemon.asked.length], [null, "connecting", 1]);
+  // Also when it wants something at once, and the user says no.
+  await daepilot.process.start({ name: "other", command: ["sh"] });
+  const other = collect(await daepilot.process.open("other"));
+  daemon.apps.clear();
+  daemon.consent = "no";
+  daemon.drop();
+  await waitFor(() => daemon.connections === 0);
+  await assert.rejects(shell(), { kind: "consent_denied" });
+  await waitFor(() => other.exit !== undefined);
+  assert.equal(other.exit, null);
+});
+
 test("a later process of the same name is another one", async () => {
   const old = await shell();
   const got = collect(old);

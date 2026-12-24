@@ -1,4 +1,4 @@
-import { DaepilotError } from "./error.ts";
+import { DaepilotError, hasKind } from "./error.ts";
 import type { ConnectionState, Link } from "./link.ts";
 import { Listeners, quiet } from "./listeners.ts";
 import { check } from "./options.ts";
@@ -71,6 +71,8 @@ export class Daepilot {
     link.onState = (state, why) => {
       this.#state = state;
       if (state === "ended") this.#tasks.gone();
+      // Those of a phone that was removed go on, and that one is `ended`.
+      if ((state === "connecting" && why?.reason === "removed") || hasKind(why, "consent_denied")) this.process._removed();
       this.#onState.emit(state, why);
     };
     this.#tasks = new Tasks(link);

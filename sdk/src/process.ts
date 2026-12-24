@@ -108,7 +108,7 @@ export class Process {
 
   /**
    * After the last output, also when it ended before this call. `code` null: ended without a code, or lost with the
-   * daemon. `end` null: lost, or the daemon is too old to say why.
+   * daemon. `end` null: lost, or ended because the user removed the app, or the daemon is too old to say why.
    */
   onExit(listener: (code: number | null, end: ProcessEnd | null) => void): () => void {
     const stop = this.#onExit.add(listener);
@@ -298,6 +298,11 @@ export class Processes {
   /** @internal */
   _changed(process: ProcessInfo): void {
     this.#onChange.emit(process);
+  }
+
+  /** @internal The user removed the app: the daemon ended them all, after it had closed the connection. */
+  _removed(): void {
+    for (const p of [...this.#live]) p._ended(null);
   }
 
   /** @internal Connected again: goes on where the output stopped. */
