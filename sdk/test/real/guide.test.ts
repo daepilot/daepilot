@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, afterEach, beforeEach, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -199,7 +199,7 @@ describe("the code in docs/guide.md, run", { skip: unready }, () => {
 
   test("dashboard", async () => {
     await run("dashboard");
-    assert.match(readFileSync(join(daemon.home, "browsed"), "utf8"), /^http:\/\/127\.0\.0\.1:\d+\/#\w+/);
+    assert.match(daemon.opened!, /^http:\/\/127\.0\.0\.1:\d+\/#\w+/);
   });
 
   test("testing", async () => {

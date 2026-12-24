@@ -458,12 +458,16 @@ test("the user allows a change", async () => {
 });
 ```
 
-- From `startTestDaemon` on, `connect` finds this daemon and no other, also in programs that the test starts. After `close` it finds none.
-- `agent` returns a text, or data for a schema. To see how your app takes a failure, throw one: `throw new DaepilotError("agent_limit", "resets at 3 pm")`.
-- `daemon.consent = "deny"` is a user who says no. `daemon.asked` holds what they were asked.
+- From `startTestDaemon` on, `connect` finds this daemon and no other, also in programs that the test starts. After `close` it finds none. A test daemon never starts at login.
+- `agent` returns a text, or data for a schema. It is told all that the task has: `system`, `model`, `folder`, the prompts before it, and by `signal` that it was cancelled. A text for a schema is taken as JSON: for `z.string()` return `'"a"'`.
+- To see how your app takes a failure, throw one: `throw new DaepilotError("agent_limit", "resets at 3 pm")`. `startTestDaemon({ loggedIn: false })` is a user who isn't logged in.
+- `startTestDaemon({ agents: ["claude", "droid"] })` has two agents, and your function plays both: `droid` is a `loose` one, `copilot` is `strict` when it only answers. With `agents: []` there is none.
+- `daemon.consent = "deny"` is a user who says no, `"wait"` one who takes their time: the question stays until it is `"allow"` or `"deny"`. `daemon.asked` holds what they were asked.
+- `daemon.opened` is the address of the dashboard after your app opened it. No browser does.
 - `daemon.folder` is an empty folder for tasks to work in.
-- `daemon.stop()`, `daemon.stop({ crash: true })` and `daemon.start()` show what your app does when the daemon goes away.
-- The program is the one `connect` would start; `startTestDaemon({ program })` takes another.
+- `daemon.stop()` is the user who stops daepilot: your app starts it again when it wants something new, as it does for a real one. After `daemon.stop({ crash: true })` it does so by itself. `daemon.start()` is the user who starts it.
+- The program is the one `connect` would start; `startTestDaemon({ program })` takes another. With `installed: false` there is none, and no daemon until `connect` brings it: so a test of the packed app shows that the `program` it gives is there and starts.
+- Close the connection before the daemon. One that is left open looks for its daemon, and `node --test` waits for it without a word.
 
 ## Shipping it
 

@@ -13,6 +13,7 @@ use crate::module::Consent;
 use crate::remote;
 use crate::safe;
 use crate::server::{self, Limits, Options, Refused, VERSION, files};
+use crate::tasks;
 use link::Link;
 use serde_json::json;
 use show::What;
@@ -290,6 +291,9 @@ fn serve(home: &Path, named: bool, file: Option<PathBuf>) -> Result<String, Stri
             );
             eprintln!("{warning}");
             files::log(home, &warning);
+            if let Some(dir) = std::env::var_os("DAEPILOT_AGENTS") {
+                tasks::only_in(dir.into());
+            }
             Arc::new(FromFile {
                 file,
                 home: home.into(),
