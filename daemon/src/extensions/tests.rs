@@ -1,10 +1,14 @@
 //! The extension in these tests is this test program itself, running `as_an_extension`: it tells the test who it is
 //! over a local connection and ends when it is told to, or when that connection does.
 
+use super::install::aside;
+use super::run::ENDS;
 use super::*;
 use crate::safe::fakes::*;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::Path;
+use std::process::Command;
 
 const E: &[Grant] = &[Grant::Run, Grant::Extension];
 
