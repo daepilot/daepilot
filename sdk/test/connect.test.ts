@@ -402,8 +402,21 @@ test("connect is given up", async () => {
   await assert.rejects(connect({ ...quiz, signal: stop.signal }), { kind: "cancelled" });
   // the question goes with its connection
   await waitFor(() => daemon.connections === 0);
-  await assert.rejects(connect({ ...quiz, signal: AbortSignal.abort() }), { kind: "cancelled" });
   assert.equal(daemon.asked.length, 1);
+  await assert.rejects(connect({ ...quiz, signal: AbortSignal.abort() }), { kind: "cancelled" });
+  // at whatever moment: the app isn't told of a question after it has given up
+  let late = 0;
+  for (let i = 0; i < 30; i++) {
+    const soon = new AbortController();
+    daemon.onRequest = (method) => {
+      const until = performance.now() + i / 10;
+      const abort = () => void (performance.now() < until ? setImmediate(abort) : soon.abort());
+      if (method === "daemon.prove") abort();
+    };
+    const onAsking = () => void (late += Number(soon.signal.aborted));
+    await assert.rejects(connect({ ...quiz, signal: soon.signal, onAsking }), { kind: "cancelled" });
+  }
+  assert.equal(late, 0);
   // afterwards it changes nothing
   daemon.consent = "yes";
   const after = new AbortController();

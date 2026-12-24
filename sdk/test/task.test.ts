@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { getEventListeners } from "node:events";
 import { afterEach, beforeEach, test } from "node:test";
 import { z } from "zod";
 import { connect, type Daepilot } from "../src/index.ts";
@@ -52,6 +53,45 @@ test("the states of a task, and of all", async () => {
   task.onState((state) => states.push(state));
   await waitFor(() => states.length === 3);
   assert.equal(states[2], "done");
+});
+
+test("an answer from before the end doesn't bring a task back", async () => {
+  const task = await daepilot.run("hi");
+  const states: string[] = [];
+  daemon.canned.set("task.get", { task: { ...daemon.tasks.get(task.id)!.info } });
+  daemon.onRequest = (method, { waitMs }) => {
+    if (method === "task.get" && !waitMs) daemon.finishTask(task.id, { text: "x" });
+  };
+  task.onState((state) => states.push(state));
+  await task.info();
+  assert.deepEqual(states, ["running", "done"]);
+});
+
+test("a task that is given up while there is no connection ends when there is one again", async () => {
+  const stop = new AbortController();
+  const task = await daepilot.run("hi", { signal: stop.signal });
+  await daemon.end(4000);
+  stop.abort();
+  // longer than anything waits for a daemon that was stopped
+  await assert.rejects(daepilot.agents(), { reason: "stopped" });
+  await daemon.start();
+  await daepilot.agents();
+  assert.equal(daemon.tasks.get(task.id)!.info.state, "cancelled");
+});
+
+test("nothing listens to a signal whose tasks have ended, or whose connection has", async () => {
+  const { signal } = new AbortController();
+  const task = await daepilot.run("hi", { signal });
+  await daepilot.run("ho", { signal });
+  assert.equal(getEventListeners(signal, "abort").length, 2);
+  // the end of the first is missed
+  daemon.drop();
+  daemon.tasks.get(task.id)!.info.state = "done";
+  await waitFor(() => daepilot.state !== "connected");
+  await daepilot.agents();
+  await waitFor(() => getEventListeners(signal, "abort").length < 2);
+  await daepilot.close();
+  assert.equal(getEventListeners(signal, "abort").length, 0);
 });
 
 test("mistakes that TypeScript would find", async () => {

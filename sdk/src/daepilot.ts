@@ -69,6 +69,7 @@ export class Daepilot {
     this.#link = link;
     link.onState = (state, why) => {
       this.#state = state;
+      if (state === "ended") this.#tasks.gone();
       this.#onState.emit(state, why);
     };
     this.#tasks = new Tasks(link);

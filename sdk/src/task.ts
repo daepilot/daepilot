@@ -148,6 +148,9 @@ export class Task<T = string> {
   #finished = new Promise<TaskInfo>((done) => (this.#finish = done));
   #looking = false;
   #lookAgain = false;
+  /** The app's: aborted when the task is to end. */
+  #signal: AbortSignal | undefined;
+  #unbind = () => {};
 
   /** @internal */
   constructor(shared: Shared, id: string, schema?: AnySchema) {
@@ -228,10 +231,24 @@ export class Task<T = string> {
 
   /** @internal */
   _endsWith(signal: AbortSignal): void {
+    if (this.#final) return;
     const cancel = () => void this.cancel();
     signal.addEventListener("abort", cancel);
-    void this.#finished.then(() => signal.removeEventListener("abort", cancel));
+    this.#signal = signal;
+    this.#unbind = () => signal.removeEventListener("abort", cancel);
     if (signal.aborted) cancel();
+  }
+
+  /** @internal Connected again. */
+  _back(): void {
+    // It may have been given up for longer than a request waits for a connection.
+    if (this.#signal?.aborted) void this.cancel();
+    else this._look();
+  }
+
+  /** @internal There won't be a connection again. */
+  _gone(): void {
+    this.#unbind();
   }
 
   /** @internal */
@@ -252,6 +269,7 @@ export class Task<T = string> {
     if (!hasEnded(task)) return;
     this.#final = task;
     this.#finish(task);
+    this.#unbind();
     const { live } = this.#shared;
     live.get(this.id)?.delete(this);
     if (!live.get(this.id)?.size) live.delete(this.id);
@@ -259,14 +277,14 @@ export class Task<T = string> {
 
   /** An answer may be from before the last event: it never goes back. */
   #moved(state: TaskState): void {
-    if (state === this.#state || (state === "queued" && this.#state)) return;
+    if (this.#final || state === this.#state || (state === "queued" && this.#state)) return;
     this.#state = state;
     this.#onState.emit(state);
   }
 
   /** @internal Asks how it stands, if somebody wants to know. */
   _look(): void {
-    if (this.#final || !(this.#readers.size || this.#onState.size)) return;
+    if (this.#final || !(this.#readers.size || this.#onState.size || this.#signal)) return;
     this.#lookAgain = this.#looking;
     if (this.#looking) return;
     this.#looking = true;
@@ -354,7 +372,16 @@ export class Tasks {
 
   /** Connected again. */
   back(): void {
-    for (const same of this.#shared.live.values()) for (const task of same) task._look();
+    for (const task of this.#live()) task._back();
+  }
+
+  /** Not connected again. */
+  gone(): void {
+    for (const task of this.#live()) task._gone();
+  }
+
+  #live(): Task<any>[] {
+    return [...this.#shared.live.values()].flatMap((same) => [...same]);
   }
 
   wrote({ id, at, text }: { id: string; at: number; text: string }): void {

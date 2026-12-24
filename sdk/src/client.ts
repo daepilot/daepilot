@@ -99,7 +99,7 @@ function dialAsApp(app: string, name: string, grants: Grant[], program?: string,
         }
         const params = { daemonToken: await daemonToken(), app, name, grants: wanted };
         const asked = socket.request("app.register", params);
-        callback(onAsking);
+        if (!signal.aborted) callback(onAsking);
         const { token } = await asked;
         registered = true;
         await saveToken(app, (tried = token));
