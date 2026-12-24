@@ -67,6 +67,7 @@ fn connect(options: Options, show: impl Fn(String) + Send + Sync + 'static) -> C
 - `wait(max)` waits until it is connected, at the start and after a drop. When waiting doesn't help it fails at once: the user said no, or there is no daemon and none can be started.
 - `error()` says why there is no connection now.
 - **After a no** the user isn't asked again by itself. Give them a button, and call `retry()` there: that asks once more. It also starts a daemon that the user stopped.
+- **One `Client` is enough** for a process: make it once and use its clones everywhere. Copies of your app that connect at the same time are one question.
 - `close()` ends the connection for good. Tasks go on without it.
 - **Callbacks** (`on_text`, `on_waiting`, the output of a process) run on the thread that reads the connection. They may send, as `write` does, but not wait: a call that waits for an answer fails there. Hand over what you got, through a channel or your window's event loop, and return.
 
@@ -270,15 +271,17 @@ fn callbacks() -> (OnOutput, OnExit) {
 Every call fails with an `Error`. `kind()` is `Some` when the daemon said no, or the task failed:
 
 ```rust,no_run
-use daepilot_client::{Error, protocol::ErrorKind};
+use daepilot_client::{Error, Reason, protocol::ErrorKind};
 
 /// What to tell the user. None: nothing.
 fn explain(error: &Error) -> Option<String> {
     let text = match error {
+        Error::NoDaemon(_) if error.reason() == Some(Reason::Stopped) => "You stopped daepilot.",
         Error::NoDaemon(_) | Error::Untrusted(_) => "daepilot can't be started on this computer.",
         Error::Offline(_) | Error::Timeout => "daepilot can't be reached. Try again in a minute.",
         Error::Lost => "The connection was lost. Look whether it was done before you start it again.",
         Error::Refused(why) => match why.kind {
+            ErrorKind::Unauthorized => "This app was removed in daepilot. Try again, and allow it once more.",
             ErrorKind::ConsentDenied => "You didn't allow this. You can try again and choose Yes.",
             ErrorKind::AgentMissing => "No coding agent was found on this computer. Install one and log in to it.",
             ErrorKind::AgentLogin => "Your coding agent isn't logged in. Open it in a terminal and log in.",
@@ -313,7 +316,7 @@ And what your code can do:
 
 All about tasks (`run`, `tasks`, `agents`, …) waits for a connection by itself, for a minute at most, and does the next thing to do for `Draining`. Processes don't: a key that is pressed a minute late is worse than one that is lost.
 
-When the user stopped the daemon, it isn't started again by itself, only when your app asks for something new, such as a task or a process.
+The user may also not want the connection to come back. The `reason()` of `client.error()` then says what they did: `Reason::Stopped`, they stopped daepilot, or `Reason::Removed`, they removed your app. A stopped daemon starts, and a user who removed your app is asked, only when your app asks for something new, such as a task, a process or an approval, or calls `retry()`. So don't do these by yourself, only when the user does something. Reading, such as `tasks()`, or `wait` neither starts nor asks.
 
 ## Tests for your app
 
@@ -359,6 +362,7 @@ fn the_user_allows_a_change() {
 - `agent` gives a text, or data for a task with a schema. To see how your app takes a failure, return one: `Err(Failure::new(ErrorKind::AgentLimit, "resets at 3 pm"))`. `AgentLogin`, `AgentLimit` and `AgentFailed` are what an agent can fail with.
 - `agents(vec![])` is a computer without an agent, `agents(vec![agent("codex", Hold::Loose)])` one whose agent has to be named and agreed to.
 - `consent(false)` is a user who says no; `asked()` counts how often they were asked.
+- `remove("my-app")` is a user who removes your app.
 - `stop()` and `start_again()` show what your app does when the daemon goes away.
 - For a program that the test starts, your app itself for one, set the variables of `env()`.
 

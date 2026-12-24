@@ -75,11 +75,24 @@ struct Prompt {
     choice: Option<Choice>,
 }
 
+/// A yes of the person's. Copies of an app that connect together are one question: it is one for whoever asks the same
+/// while who asked is still connected.
+struct Yes {
+    conn: u64,
+    app: String,
+    name: Value,
+    grants: Vec<Grant>,
+    token: String,
+    at: Instant,
+}
+
 struct Shared {
     stop: AtomicBool,
     next: AtomicU64,
     daemon_token: String,
     tokens: Mutex<HashMap<String, (String, Vec<Grant>)>>,
+    /// held while somebody is asked: one question at a time
+    given: Mutex<Vec<Yes>>,
     peers: Mutex<HashMap<u64, Arc<Peer>>>,
     running: Mutex<HashMap<(String, String), Arc<Running>>>,
     prompts: Mutex<HashMap<String, Prompt>>,
@@ -104,6 +117,7 @@ impl Fake {
             next: AtomicU64::new(now()),
             daemon_token: format!("{:016x}", ws::random()),
             tokens: Mutex::default(),
+            given: Mutex::default(),
             peers: Mutex::default(),
             running: Mutex::default(),
             prompts: Mutex::default(),
@@ -142,6 +156,10 @@ impl Fake {
             port,
             threads: vec![accepting, tending],
         }
+    }
+
+    pub fn remove(&self, app: &str) {
+        self.shared.replace(app, None);
     }
 
     pub fn stop(self) {
@@ -260,7 +278,7 @@ impl Shared {
             };
             let app = peer.app.lock().unwrap().clone();
             let Some((app, grants)) = app else {
-                reply(self.before_hello(&peer, &method, &v["params"]));
+                reply(self.before_hello(conn, &peer, &method, &v["params"]));
                 continue;
             };
             let needs = match method.split_once('.') {
@@ -296,7 +314,7 @@ impl Shared {
         }
     }
 
-    fn before_hello(&self, peer: &Peer, method: &str, p: &Value) -> Answer {
+    fn before_hello(&self, conn: u64, peer: &Peer, method: &str, p: &Value) -> Answer {
         match method {
             "daemon.prove" => {
                 let port = peer.stream.local_addr().map_err(Failure::internal)?.port();
@@ -323,35 +341,60 @@ impl Shared {
                 if p["daemonToken"] != json!(self.daemon_token) {
                     return Err(no(ErrorKind::Unauthorized));
                 }
+                let grants: Vec<Grant> =
+                    serde_json::from_value(p["grants"].clone()).map_err(Failure::invalid)?;
+                let app = p["app"].as_str().unwrap_or("");
+                let mut given = self.given.lock().unwrap();
+                given.retain(|y| self.stands(y));
+                let same = |y: &&Yes| {
+                    let all = grants.iter().all(|g| y.grants.contains(g));
+                    y.app == app && y.name == p["name"] && all
+                };
+                if let Some(y) = given.iter().find(same) {
+                    return Ok(json!({ "token": y.token, "grants": y.grants }));
+                }
                 if !self.consent() {
                     let why = "the user said no";
                     return Err(Failure::new(ErrorKind::ConsentDenied, why));
                 }
                 let token = format!("{:016x}{:016x}", ws::random(), ws::random());
-                let grants: Vec<Grant> =
-                    serde_json::from_value(p["grants"].clone()).map_err(Failure::invalid)?;
-                let app = p["app"].as_str().unwrap_or("");
-                for other in self.peers.lock().unwrap().values() {
-                    if other
-                        .app
-                        .lock()
-                        .unwrap()
-                        .as_ref()
-                        .is_some_and(|o| o.0 == app)
-                    {
-                        let _ = other.stream.shutdown(Shutdown::Both);
-                    }
-                }
-                let mut tokens = self.tokens.lock().unwrap();
-                tokens.insert(
-                    p["app"].as_str().unwrap_or("").into(),
-                    (token.clone(), grants.clone()),
-                );
-                std::fs::write(self.home.join("apps.json"), json!(*tokens).to_string())
-                    .map_err(Failure::internal)?;
-                Ok(json!({ "token": token, "grants": grants }))
+                self.replace(app, Some((token.clone(), grants.clone())));
+                let answer = json!({ "token": token, "grants": grants });
+                given.push(Yes {
+                    conn,
+                    app: app.into(),
+                    name: p["name"].clone(),
+                    grants,
+                    token,
+                    at: Instant::now(),
+                });
+                Ok(answer)
             }
             _ => Err(no(ErrorKind::Unauthorized)),
+        }
+    }
+
+    fn stands(&self, y: &Yes) -> bool {
+        let there = self.peers.lock().unwrap().contains_key(&y.conn);
+        let tokens = self.tokens.lock().unwrap();
+        let now = tokens.get(&y.app).map(|t| &t.0);
+        there && now == Some(&y.token) && y.at.elapsed() < Duration::from_secs(10)
+    }
+
+    /// What an app was given, or that it was removed. Nobody keeps what was allowed before.
+    fn replace(&self, app: &str, given: Option<(String, Vec<Grant>)>) {
+        let mut tokens = self.tokens.lock().unwrap();
+        match given {
+            Some(given) => tokens.insert(app.into(), given),
+            None => tokens.remove(app),
+        };
+        std::fs::write(self.home.join("apps.json"), json!(*tokens).to_string()).unwrap();
+        drop(tokens);
+        for peer in self.peers.lock().unwrap().values() {
+            let its = peer.app.lock().unwrap();
+            if its.as_ref().is_some_and(|(a, _)| a == app) {
+                let _ = peer.stream.shutdown(Shutdown::Both);
+            }
         }
     }
 

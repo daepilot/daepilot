@@ -3,7 +3,7 @@
 use crate::approvals::Prompts;
 use crate::home::{self, DaemonInfo};
 use crate::task::Tasks;
-use crate::{Error, Exit, Link, OnExit, OnOutput, Options, Output, ws};
+use crate::{Error, Exit, Link, OnExit, OnOutput, Options, Output, STOPPED, ws};
 use base64::{
     Engine as _,
     engine::general_purpose::{STANDARD as B64, URL_SAFE_NO_PAD},
@@ -33,7 +33,7 @@ const START_WAIT: Duration = Duration::from_secs(60);
 const TOKEN_CHANGES: Duration = Duration::from_secs(1);
 const RETRY_FIRST: Duration = Duration::from_millis(200);
 const RETRY_LAST: Duration = Duration::from_secs(60);
-/// How often a client looks whether a daemon the user stopped runs again.
+/// How often a client looks whether a daemon the user stopped runs again, or another copy of a removed app was let in.
 const LOOK: Duration = Duration::from_secs(2);
 /// How often a client tries at once when it comes upon a daemon that makes room for a newer one.
 const ROOM_TRIES: u32 = 5;
@@ -42,7 +42,7 @@ const PATIENCE: Duration = Duration::from_secs(60);
 const PATIENCE_NONE: Duration = Duration::from_secs(2);
 /// The first wait before asking a daemon again that makes room, doubled each time.
 const ROOM_WAIT: Duration = Duration::from_millis(50);
-/// What starts a daemon that the user stopped.
+/// What starts a daemon that the user stopped, and asks the user again who removed the app.
 const NEW: [&str; 9] = [
     "task.run",
     "process.start",
@@ -346,8 +346,10 @@ struct State {
     down: Option<Instant>,
     /// the first try that counts since the app asked for another
     counts: u64,
-    /// the user was asked and this came of it: not asked again before the app wants it
+    /// the user was asked and this came of it: not asked again before `retry`
     asked: Option<Error>,
+    /// the user removed the app: the token there was then
+    removed: Option<Option<String>>,
 }
 
 /// Whether trying again changes nothing: somebody has to do something first.
@@ -430,11 +432,13 @@ impl Inner {
         lock(&self.state).tried.clone()?.err()
     }
 
-    /// `live`, for a request that starts a stopped daemon if it's a new one. Not waited for.
+    /// `live`, for a request that, if it's a new one, starts a stopped daemon and has the user asked who removed the
+    /// app. Not waited for.
     pub fn live_for(&self, method: &str) -> Result<Arc<Conn>, Error> {
         self.live().inspect_err(|_| {
             if NEW.contains(&method) {
-                let _state = lock(&self.state);
+                let mut state = lock(&self.state);
+                state.now |= state.removed.take().is_some();
                 self.stopped.store(false, Ordering::SeqCst);
                 self.wanted.store(true, Ordering::SeqCst);
                 self.changed.notify_all();
@@ -641,7 +645,7 @@ impl Inner {
             // while processes wait for it, looked after often enough to be back before the daemon ends them
             let nap = if !lock(&self.tracks).is_empty() {
                 retry.min(Duration::from_secs(1))
-            } else if self.stopped.load(Ordering::SeqCst) {
+            } else if self.stopped.load(Ordering::SeqCst) || lock(&self.state).removed.is_some() {
                 retry.min(LOOK)
             } else {
                 retry
@@ -697,48 +701,85 @@ impl Inner {
         #[cfg(feature = "testing")]
         crate::testing::may_use(&o.home)?;
         let path = home::app_token(&o.home, &o.app);
-        let mut refused = None;
-        while let Some(token) = self.other_token(&path, refused.as_deref()) {
-            let (mut early, daemon) = self.reach()?;
-            match self.hello(&mut early, &token) {
-                Ok(grants) if o.grants.iter().all(|g| grants.contains(g)) => {
-                    return Ok((early, daemon));
+        if !self.may_ask(&path, false) {
+            return Err(Error::removed());
+        }
+        // the last token that was tried, and whether it's the one the user just said yes to
+        let mut tried = None;
+        let mut registered = false;
+        loop {
+            while let Some(token) = self.other_token(&path, tried.as_deref()) {
+                let (mut early, daemon) = self.reach()?;
+                let answer = self.hello(&mut early, &token);
+                tried = Some(token);
+                match answer {
+                    Ok(grants) if o.grants.iter().all(|g| grants.contains(g)) => {
+                        return Ok((early, daemon));
+                    }
+                    // it needs more than it was given
+                    Ok(_) => break,
+                    // it may just have been replaced, by another running copy of the app
+                    Err(e) if e.kind() == Some(ErrorKind::Unauthorized) => {}
+                    Err(e) => return Err(e),
                 }
-                // it needs more than it was given
-                Ok(_) => break,
-                // it may just have been replaced, by another running copy of the app
-                Err(e) if e.kind() == Some(ErrorKind::Unauthorized) => refused = Some(token),
-                Err(e) => return Err(e),
+            }
+            if registered {
+                return Err(Error::Offline("another copy of the app was let in".into()));
+            }
+            if let Some(e) = &lock(&self.state).asked {
+                return Err(e.clone());
+            }
+            if !self.may_ask(&path, true) {
+                return Err(Error::removed());
+            }
+            let (mut early, daemon) = self.reach()?;
+            // another copy may have got one while the daemon started
+            let late = home::read_token(&path);
+            if late.is_some() && late != tried {
+                continue;
+            }
+            let token = self.register(&mut early, on_link)?;
+            registered = true;
+            home::write_token(&path, &token)
+                .map_err(|e| Error::Offline(format!("{}: {e}", path.display())))?;
+            // on the same connection: while it's there, a copy that asks the same gets the same answer
+            match self.hello(&mut early, &token) {
+                Err(e) if e.kind() == Some(ErrorKind::Unauthorized) => tried = Some(token),
+                answer => return answer.map(|_| (early, daemon)),
             }
         }
-        if let Some(e) = &lock(&self.state).asked {
-            return Err(e.clone());
-        }
-        let (mut early, daemon) = self.reach()?;
+    }
+
+    /// Whether the user may be asked: when the app wants something, not because it was removed. Until then the daemon is
+    /// left alone, as long as no other copy has got a token. `refused`: by the daemon, just now.
+    fn may_ask(&self, path: &Path, refused: bool) -> bool {
+        let token = home::read_token(path);
+        let mut state = lock(&self.state);
+        let quiet = !self.wanted.load(Ordering::SeqCst)
+            && (refused || state.removed.as_ref() == Some(&token));
+        state.removed = quiet.then_some(token);
+        !quiet
+    }
+
+    /// Asks the user. The token they gave the app.
+    fn register(&self, early: &mut Early, on_link: &dyn Fn(Link)) -> Result<String, Error> {
+        let o = &self.options;
         let daemon_token = home::read_token(&o.home.join("daemon.token"))
             .ok_or_else(|| Error::Offline("the daemon's token can't be read".into()))?;
         on_link(Link::Asking);
         let params = json!({ "daemonToken": daemon_token, "app": o.app, "name": o.name, "grants": o.grants });
         // as long as the user takes: the daemon pings meanwhile
         let answer = early.call("app.register", params, SILENCE);
-        let again = match &answer {
-            Ok(_) => Some(Error::Refused(Failure::new(
-                ErrorKind::Unauthorized,
-                "daepilot no longer knows this app",
-            ))),
+        match &answer {
+            // whatever becomes of it, once is enough
+            Ok(_) => self.wanted.store(false, Ordering::SeqCst),
             // one that is about to stop didn't ask
             Err(Error::Refused(f)) if f.kind != ErrorKind::Draining => {
-                Some(Error::Refused(f.clone()))
+                lock(&self.state).asked = Some(Error::Refused(f.clone()));
             }
-            Err(_) => None,
-        };
-        lock(&self.state).asked = again;
-        let answer = answer?;
-        let token = answer["token"].as_str().unwrap_or("");
-        home::write_token(&path, token)
-            .map_err(|e| Error::Offline(format!("{}: {e}", path.display())))?;
-        self.hello(&mut early, token)?;
-        Ok((early, daemon))
+            Err(_) => {}
+        }
+        Ok(answer?["token"].as_str().unwrap_or("").into())
     }
 
     /// The token kept for the app. After one was `refused`: another one, if it's there within a moment.
@@ -795,7 +836,7 @@ impl Inner {
             Some(found) => found,
             None if !o.start => return Err(Error::NoDaemon("no daepilot daemon runs".into())),
             None if self.is_stopped() => {
-                return Err(Error::NoDaemon("daepilot was stopped".into()));
+                return Err(Error::NoDaemon(STOPPED.into()));
             }
             None => {
                 let installed = brought.map_or(Ok(()), |p| home::install(p, &o.home));
@@ -935,6 +976,8 @@ impl Inner {
             state.tried = Some(Ok(()));
             state.over = true;
             state.down = None;
+            // a yes, if another copy got it
+            state.asked = None;
             drop(state);
             self.changed.notify_all();
             up();

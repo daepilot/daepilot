@@ -18,8 +18,8 @@
 //! output continues at the byte where it stopped, nothing lost (as far back as the daemon keeps it) and nothing twice.
 //!
 //! A daemon the user stopped isn't started again by itself, only when the app wants something new of it (gives a
-//! task, starts a process, puts a prompt up). What is about tasks waits for the connection. Any other request fails
-//! with `Error::Offline` while there is none.
+//! task, starts a process, puts a prompt up). Nor is a user who removed the app asked before that. What is about tasks
+//! waits for the connection. Any other request fails with `Error::Offline` while there is none.
 //!
 //! Output and events are handed over on the connection's reading thread. A callback may send (`write`, `resize`) but
 //! not wait for an answer: a request made there fails.
@@ -61,6 +61,18 @@ use std::time::{Duration, Instant};
 /// How long an ordinary request may take.
 const WAIT: Duration = Duration::from_secs(30);
 
+const STOPPED: &str = "daepilot was stopped";
+const REMOVED: &str = "the user removed this app from daepilot";
+
+/// What the user did so that there is no connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reason {
+    /// stopped daepilot
+    Stopped,
+    /// removed the app
+    Removed,
+}
+
 /// Why something didn't work.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Error {
@@ -79,10 +91,21 @@ pub enum Error {
 }
 
 impl Error {
+    pub(crate) fn removed() -> Error {
+        Error::Refused(Failure::new(ErrorKind::Unauthorized, REMOVED))
+    }
     /// What the daemon said, to decide by. None: it said nothing.
     pub fn kind(&self) -> Option<ErrorKind> {
         match self {
             Error::Refused(f) => Some(f.kind),
+            _ => None,
+        }
+    }
+    /// When there is no connection because the user wanted it so. None: a crash, for one.
+    pub fn reason(&self) -> Option<Reason> {
+        match self {
+            Error::NoDaemon(why) if why == STOPPED => Some(Reason::Stopped),
+            Error::Refused(f) if f.message == REMOVED => Some(Reason::Removed),
             _ => None,
         }
     }
@@ -240,7 +263,7 @@ impl Client {
 
     /// Waits until it is connected, the user's answer included, for at most `max`: at the start, and after the
     /// connection was lost. It fails at once when waiting doesn't help: the user said no, no daemon runs and none can
-    /// be started, the user stopped it.
+    /// be started, the user stopped it or removed the app. Waiting alone neither starts it nor asks them.
     pub fn wait(&self, max: Duration) -> Result<(), Error> {
         self.inner.wait(max)
     }
@@ -251,8 +274,8 @@ impl Client {
     }
 
     /// Tries again now, whatever ended the last try, for a button of the app: after a no the user is asked once more,
-    /// and a daemon that the user stopped is started. Never by itself, or the user is asked without end. `wait` and
-    /// `on_link` say how it goes.
+    /// after they removed the app too, and a daemon that they stopped is started. Never by itself, or the user is asked
+    /// without end. `wait` and `on_link` say how it goes.
     pub fn retry(&self) {
         self.inner.retry()
     }

@@ -146,6 +146,18 @@ impl TestDaemon {
         }
     }
 
+    /// As when the user removes the app: its connections end, and it isn't let in before they say yes again.
+    pub fn remove(&self, app: &str) {
+        match &self.runs {
+            Runs::Fake(f) => f.remove(app),
+            Runs::Real(_, bin) => {
+                let done = self.command(bin).args(["apps", "remove", app]).status();
+                assert!(done.unwrap().success(), "{app} wasn't removed");
+            }
+            Runs::No => panic!("no daemon runs"),
+        }
+    }
+
     /// Whether it is the real one, which `DAEPILOT_BIN` names.
     pub fn real(&self) -> bool {
         binary().is_some()

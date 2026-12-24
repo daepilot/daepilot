@@ -1,12 +1,15 @@
 //! The client against a daemon: the fake, or a real one (`DAEPILOT_BIN=… cargo test -p daepilot-client`).
 
-use daepilot_client::protocol::{ApprovalAsk, Choice, End, ErrorKind, ProcessStart, Terminal};
+use daepilot_client::protocol::{
+    ApprovalAsk, Choice, End, ErrorKind, Grant, ProcessStart, Terminal,
+};
 use daepilot_client::testing::{TestDaemon, refused, wait};
 use daepilot_client::{
-    Client, Error, Exit, From, Link, OnExit, OnOutput, Options, Output, own_env,
+    Client, Error, Exit, From, Link, OnExit, OnOutput, Options, Output, Reason, own_env,
 };
 use serde_json::{Value, json};
 use std::io::{Read, Write};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -123,9 +126,14 @@ fn a_token_another_copy_of_the_app_replaced_is_read_again() {
     let first = d.client("app");
     let file = d.home.join("clients/app.token");
     let old = std::fs::read_to_string(&file).unwrap();
-    // the second registers again: the daemon closes the first one's connection
+    // the second registers again, by another name: the daemon closes the first one's connection
     std::fs::write(&file, "stale").unwrap();
-    let second = d.client("app");
+    let options = Options {
+        name: "Renamed".into(),
+        ..d.options("app")
+    };
+    let second = Client::new(options, |_, _| {});
+    second.wait(SOON).unwrap();
     assert_ne!(std::fs::read_to_string(&file).unwrap(), old);
     for c in [&first, &second] {
         assert!(wait(|| c.connected() && c.processes().is_ok()));
@@ -133,6 +141,130 @@ fn a_token_another_copy_of_the_app_replaced_is_read_again() {
     assert_eq!(d.asked(), 2);
     first.close();
     second.close();
+}
+
+#[test]
+fn copies_that_connect_at_once_are_one_question() {
+    let d = TestDaemon::start("at-once");
+    // (a real daemon before the one that knows of this asks each, but lets them all in too)
+    let once = |asked| assert!(d.real() || d.asked() == asked, "{}", d.asked());
+    let all: Vec<_> = (0..8)
+        .map(|_| Client::new(d.options("app"), |_, _| {}))
+        .collect();
+    for c in &all {
+        c.wait(SOON).unwrap();
+        c.tasks().unwrap();
+    }
+    once(1);
+    all.iter().for_each(Client::close);
+
+    std::fs::remove_dir_all(d.home.join("clients")).unwrap();
+    d.remove("app");
+    let copies: Vec<_> = (0..4)
+        .map(|_| {
+            let mut c = Command::new(std::env::current_exe().unwrap());
+            c.args(["a_copy", "--exact"]).envs(d.env()).env(COPY, "1");
+            c.stdout(Stdio::null()).spawn().unwrap()
+        })
+        .collect();
+    for mut c in copies {
+        assert!(c.wait().unwrap().success());
+    }
+    once(2);
+    let left = std::fs::read_dir(d.home.join("clients")).unwrap();
+    assert_eq!(left.count(), 1);
+}
+
+const COPY: &str = "DAEPILOT_TEST_COPY";
+
+/// Not a test: another process of the app.
+#[test]
+fn a_copy() {
+    if std::env::var_os(COPY).is_none() {
+        return;
+    }
+    let grants = [Grant::Run, Grant::Folder, Grant::Process];
+    let c = Client::new(Options::new("app", "app", "1.0.0", &grants), |_, _| {});
+    c.wait(SOON).unwrap();
+    c.tasks().unwrap();
+    // the others may be about to ask
+    std::thread::sleep(Duration::from_secs(2));
+    c.wait(SOON).unwrap();
+}
+
+#[test]
+fn a_token_that_another_copy_gets_meanwhile_is_used() {
+    let d = TestDaemon::start("meanwhile");
+    d.client("app").close();
+    let file = d.home.join("clients/app.token");
+    let token = std::fs::read_to_string(&file).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    let options = Options {
+        check: Some(Arc::new(move |_| {
+            std::fs::write(&file, &token).unwrap();
+            Ok(())
+        })),
+        ..d.options("app")
+    };
+    let c = Client::new(options, |_, _| {});
+    c.wait(SOON).unwrap();
+    assert_eq!(d.asked(), 1);
+    c.close();
+}
+
+#[test]
+fn an_app_that_the_user_removed_asks_again_when_it_wants_something_not_before() {
+    let d = TestDaemon::start("removed");
+    d.client("app").close();
+    // with a token from before
+    let c = d.client("app");
+    let task = c.run("hi").unwrap();
+    task.result().unwrap();
+    d.remove("app");
+    assert!(wait(|| !c.connected()));
+    let removed = |e: Error| {
+        assert_eq!(e.kind(), Some(ErrorKind::Unauthorized), "{e}");
+        assert_eq!(e.reason(), Some(Reason::Removed));
+    };
+    removed(c.wait(SOON).unwrap_err());
+    removed(c.tasks().unwrap_err());
+    removed(c.error().unwrap());
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(d.asked(), 1);
+    c.run("hi").unwrap();
+    assert_eq!(d.asked(), 2);
+
+    // what doesn't wait asks too, and this time it asked itself before
+    d.remove("app");
+    assert!(wait(|| c.error().is_some_and(|e| e.reason().is_some())));
+    let e = c.start(&echo("p"), Box::new(|_| {}), Box::new(|_| {}));
+    assert!(matches!(e, Err(Error::Offline(_))));
+    c.wait(SOON).unwrap();
+    assert_eq!(d.asked(), 3);
+
+    // a no then holds until a button is pressed
+    d.remove("app");
+    d.consent(false);
+    assert!(wait(|| !c.connected()));
+    for _ in 0..2 {
+        let e = c.run("hi").err().unwrap();
+        assert_eq!(e.kind(), Some(ErrorKind::ConsentDenied));
+    }
+    assert_eq!(d.asked(), 4);
+    c.close();
+}
+
+#[test]
+fn a_removed_app_comes_back_with_the_yes_that_another_copy_got() {
+    let d = TestDaemon::start("other-yes");
+    let c = d.client("app");
+    d.remove("app");
+    assert!(wait(|| c.error().is_some_and(|e| e.reason().is_some())));
+    let other = d.client("app");
+    assert!(wait(|| c.connected()));
+    assert_eq!(d.asked(), 2);
+    c.close();
+    other.close();
 }
 
 #[test]
