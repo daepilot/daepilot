@@ -331,6 +331,44 @@ fn a_terminals_output_comes_with_its_size_again_too() {
 }
 
 #[test]
+fn another_window_hears_of_the_apps_processes() {
+    let d = TestDaemon::start("windows");
+    let (c, other, stranger) = (d.client("app"), d.client("app"), d.client("stranger"));
+    let (tx, told) = mpsc::channel();
+    other.on_process(move |p| tx.send(p.clone()).unwrap());
+    let (tx, never) = mpsc::channel();
+    stranger.on_process(move |p| tx.send(p.clone()).unwrap());
+    let (_, o, e) = listen();
+    let t = c.start(&shell("t"), o, e).unwrap();
+    let p = told.recv_timeout(SOON).unwrap();
+    assert!(p.name == "t" && p.id == t.process.id && p.running);
+    t.resize(120, 40).unwrap();
+    let size = told.recv_timeout(SOON).unwrap().terminal.unwrap();
+    assert_eq!((size.cols, size.rows), (120, 40));
+    t.kill().unwrap();
+    let p = told.recv_timeout(SOON).unwrap();
+    assert_eq!((p.running, p.end), (false, Some(End::Killed)));
+    assert!(never.try_recv().is_err());
+    for c in [c, other, stranger] {
+        c.close();
+    }
+}
+
+#[test]
+fn a_process_is_asked_to_end() {
+    let d = TestDaemon::start("asked");
+    let c = d.client("app");
+    let (heard, o, e) = listen();
+    let p = c.start(&echo("p"), o, e).unwrap();
+    let now = p.stop(SOON).unwrap();
+    assert_eq!((now.running, now.end), (false, Some(End::Stopped)));
+    assert_eq!(heard.exit().end, Some(End::Stopped));
+    // it has ended: nothing more to ask for
+    assert_eq!(p.stop(SOON).unwrap().end, Some(End::Stopped));
+    c.close();
+}
+
+#[test]
 fn a_stopped_daemon_says_that_it_ended_the_process() {
     let mut d = TestDaemon::start("stopped");
     let c = d.client("app");

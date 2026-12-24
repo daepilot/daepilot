@@ -6,7 +6,7 @@
 //! `tmux` does, outlives it, as it does in any terminal.
 
 #[cfg(windows)]
-pub use windows::Tree;
+pub use windows::{Tree, interrupt};
 
 #[cfg(unix)]
 pub use crate::unix::Tree;
@@ -14,17 +14,48 @@ pub use crate::unix::Tree;
 #[cfg(windows)]
 mod windows {
     use std::io::Error;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
-    use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
-        QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
+    use windows_sys::Win32::System::Console::{
+        ATTACH_PARENT_PROCESS, AttachConsole, CTRL_C_EVENT, FreeConsole, GenerateConsoleCtrlEvent,
+        SetConsoleCtrlHandler,
     };
-    use windows_sys::Win32::System::Threading::{TerminateProcess, WaitForSingleObject};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicAccountingInformation,
+        JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
+        TerminateJobObject,
+    };
+    use windows_sys::Win32::System::Threading::{
+        CREATE_NO_WINDOW, GetProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        TerminateProcess, WaitForSingleObject,
+    };
 
     pub struct Tree {
         job: usize,
+        /// the process it began with
+        root: u32,
+    }
+
+    /// `daepilot daemon interrupt <pid>`: Ctrl+C for everything in that process's console. Whoever does this has to be
+    /// in the console too, and a program can only be in one: so it's a program of its own.
+    pub fn interrupt(pid: u32) -> std::io::Result<()> {
+        // SAFETY: plain calls
+        unsafe {
+            FreeConsole();
+            let done = pid != ATTACH_PARENT_PROCESS
+                && AttachConsole(pid) != 0
+                && SetConsoleCtrlHandler(None, 1) != 0
+                && GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0) != 0;
+            if done {
+                Ok(())
+            } else {
+                Err(Error::last_os_error())
+            }
+        }
     }
 
     impl Tree {
@@ -50,7 +81,8 @@ mod windows {
                     ) != 0
                     && AssignProcessToJobObject(job, process) != 0
                 {
-                    return Ok(Some(Tree { job: job as usize }));
+                    let (job, root) = (job as usize, GetProcessId(process));
+                    return Ok(Some(Tree { job, root }));
                 }
                 let why = Error::last_os_error();
                 if !job.is_null() {
@@ -62,6 +94,35 @@ mod windows {
                 TerminateProcess(process, 1);
                 Err(format!("the process can't be contained: {why}"))
             }
+        }
+
+        /// Asks it to end, as Ctrl+C does. False: it can't be asked, since it has ended or has no console.
+        pub fn ask(&self) -> bool {
+            // SAFETY: the job is open until drop. While the process is open here, its number stays its own
+            let _its_own = unsafe {
+                let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, self.root);
+                if process.is_null() {
+                    return false;
+                }
+                let process = OwnedHandle::from_raw_handle(process);
+                let mut in_it = 0;
+                let known = IsProcessInJob(process.as_raw_handle(), self.job as HANDLE, &mut in_it);
+                if known == 0 || in_it == 0 {
+                    return false;
+                }
+                process
+            };
+            let Ok(me) = std::env::current_exe() else {
+                return false;
+            };
+            let asked = Command::new(me)
+                .args(["daemon", "interrupt", &self.root.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+            asked.is_ok_and(|s| s.success())
         }
 
         pub fn kill(&self) {

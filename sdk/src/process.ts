@@ -128,6 +128,14 @@ export class Process {
     return this.#ask("process.closeInput");
   }
 
+  /**
+   * Asks it to end, as Ctrl+C or a closed window does, and waits until it has. What is left of it after `waitMs`
+   * (5000 unless given, 60000 at most) is killed.
+   */
+  stop(waitMs?: number): Promise<void> {
+    return this.#exit ? Promise.resolve() : this.#ask("process.stop", { waitMs });
+  }
+
   /** Ends it and everything it started. */
   kill(): Promise<void> {
     return this.#exit ? Promise.resolve() : this.#ask("process.kill");
@@ -193,6 +201,7 @@ export class Processes {
   #live = new Set<Process>();
   /** Names being started or opened, how often: `detach` would end what is about to arrive. */
   #coming = new Map<string, number>();
+  #onChange = new Listeners<[process: ProcessInfo]>();
 
   /** @internal */
   constructor(link: Link) {
@@ -216,6 +225,14 @@ export class Processes {
 
   list(): Promise<ProcessInfo[]> {
     return this.#link.request("process.list", {}, ({ processes }) => processes);
+  }
+
+  /**
+   * Each of the app's processes that is started, resized or has ended, whichever window or run of the app did it:
+   * `list`, kept up to date. Nothing is told while there is no connection.
+   */
+  onChange(listener: (process: ProcessInfo) => void): () => void {
+    return this.#onChange.add(listener);
   }
 
   /** Drops an ended process and its output. */
@@ -255,6 +272,11 @@ export class Processes {
   /** @internal */
   _exit({ id, code, end }: { id: string; code: number | null; end?: ProcessEnd }): void {
     for (const p of [...this.#live]) if (p.id === id) p._ended(code, end);
+  }
+
+  /** @internal */
+  _changed(process: ProcessInfo): void {
+    this.#onChange.emit(process);
   }
 
   /** @internal Connected again: goes on where the output stopped. */

@@ -113,6 +113,8 @@ fn counted(lines: usize) -> Vec<u8> {
 #[derive(Default)]
 struct Sent {
     log: Mutex<Vec<(u64, String, Value)>>,
+    /// for all of an app's connections
+    told: Mutex<Vec<(String, Value)>>,
     changed: Condvar,
     /// a connection that is gone without the module having been told
     dead: AtomicU64,
@@ -146,8 +148,11 @@ impl Outbox for Sent {
         }
         self.waiting.load(Ordering::SeqCst)
     }
-    fn to_app(&self, _: &str, _: Option<Grant>, _: &str, _: Value) -> usize {
-        unreachable!("output goes to attached connections only")
+    fn to_app(&self, app: &str, needs: Option<Grant>, event: &str, params: Value) -> usize {
+        assert_eq!((needs, event), (Some(Grant::Process), "process.changed"));
+        let process = params["process"].clone();
+        self.told.lock().unwrap().push((app.into(), process));
+        1
     }
     fn request(&self, _: u64, _: &str, _: Value, _: Duration) -> Result<Value, Failure> {
         unreachable!()
@@ -608,6 +613,40 @@ fn an_exit_says_who_ended_it() {
     d.all.stop();
     // told before the daemon goes on to close the connection
     assert_eq!(d.end(1), "daemon");
+}
+
+#[test]
+fn every_connection_of_the_app_hears_what_starts_changes_size_and_ends() {
+    let d = Daemon::new(LONG);
+    let told = || {
+        let mut told = d.sent.told.lock().unwrap();
+        std::mem::take(&mut *told)
+    };
+    let p = d.start(
+        1,
+        "t",
+        "sleep",
+        json!({ "terminal": { "cols": 80, "rows": 24 } }),
+    );
+    assert_eq!(told(), [("app".into(), p.clone())]);
+    let resize = json!({ "name": "t", "cols": 100, "rows": 30 });
+    d.app(1, "process.resize", resize.clone());
+    let [(_, now)] = &told()[..] else { panic!() };
+    assert_eq!(
+        (&now["id"], &now["terminal"]),
+        (&p["id"], &json!({ "cols": 100, "rows": 30 }))
+    );
+    // the size it has already
+    d.app(1, "process.resize", resize);
+    assert_eq!(told(), []);
+    d.app(1, "process.kill", json!({ "name": "t" }));
+    let [(_, end)] = &wait_for("the end", || Some(told()).filter(|t| !t.is_empty()))[..] else {
+        panic!()
+    };
+    assert_eq!(
+        (&end["running"], &end["end"]),
+        (&json!(false), &json!("killed"))
+    );
 }
 
 #[test]

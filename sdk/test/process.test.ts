@@ -67,9 +67,10 @@ test("an exit says why", async () => {
   const p = await shell();
   const told: unknown[] = [];
   p.onExit((code, end) => told.push(code, end));
+  daepilot.process.onChange((process) => told.push(process.name, process.end));
   daemon.exit("shell", 1, "killed");
-  await waitFor(() => told.length > 0);
-  assert.deepEqual(told, [1, "killed"]);
+  await waitFor(() => told.length > 2);
+  assert.deepEqual(told, [1, "killed", "shell", "killed"]);
   assert.equal((await daepilot.process.get("shell")).end, "killed");
 });
 

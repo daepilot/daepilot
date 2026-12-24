@@ -62,22 +62,37 @@ const ALREADY_RUNNING: u8 = 3;
 enum Command {
     Help,
     Version,
-    Run { consent: Option<PathBuf> },
+    Run {
+        consent: Option<PathBuf>,
+    },
     Start,
     Env,
-    Stop { when_idle: bool },
+    #[cfg(windows)]
+    Interrupt(u32),
+    Stop {
+        when_idle: bool,
+    },
     Status,
     Install,
     Autostart(Option<bool>),
-    Show { what: What, json: bool },
-    Watch { json: bool },
-    Open { url: bool },
+    Show {
+        what: What,
+        json: bool,
+    },
+    Watch {
+        json: bool,
+    },
+    Open {
+        url: bool,
+    },
     StopTask(String),
     Remove(String),
     RemoveDevice(String),
     RemoteOff,
     Reset,
-    Uninstall { yes: bool },
+    Uninstall {
+        yes: bool,
+    },
 }
 
 fn parse(args: &[String]) -> Result<Command, String> {
@@ -93,6 +108,11 @@ fn parse(args: &[String]) -> Result<Command, String> {
         ["daemon", "start"] => Command::Start,
         // for the daemon's own use, see `env`
         ["daemon", "env"] => Command::Env,
+        // the same, see `process::interrupt`
+        #[cfg(windows)]
+        ["daemon", "interrupt", pid] => {
+            Command::Interrupt(pid.parse().map_err(|_| format!("not a process: {pid}"))?)
+        }
         ["daemon", "stop"] => Command::Stop { when_idle: false },
         ["daemon", "stop", "--when-idle"] => Command::Stop { when_idle: true },
         ["daemon", "status"] => Command::Status,
@@ -136,6 +156,10 @@ pub fn run(args: &[String]) -> u8 {
         Command::Help => Ok(HELP.into()),
         Command::Version => Ok(format!("daepilot {VERSION}")),
         Command::Env => env::say()
+            .map(|()| String::new())
+            .map_err(|e| (1, e.to_string())),
+        #[cfg(windows)]
+        Command::Interrupt(pid) => crate::process::interrupt(pid)
             .map(|()| String::new())
             .map_err(|e| (1, e.to_string())),
         c => home()
@@ -248,6 +272,8 @@ fn on_home(c: Command, home: &Path, named: bool) -> Result<String, String> {
         Command::Reset => reset(home),
         Command::Uninstall { yes } => uninstall::uninstall(home, yes),
         Command::Help | Command::Version | Command::Env => Ok(String::new()),
+        #[cfg(windows)]
+        Command::Interrupt(_) => Ok(String::new()),
     }
 }
 

@@ -6,7 +6,7 @@ mod place;
 
 use common::{MAX, wait_for};
 use daepilot::server::{VERSION, files};
-use daepilot_client::protocol::{Grant, ProcessStart};
+use daepilot_client::protocol::{End, Grant, ProcessStart, Terminal};
 use daepilot_client::{Client, Error, Link, Options};
 use place::{Place, like, mine, said};
 use serde_json::json;
@@ -189,6 +189,92 @@ fn tries(told: &Mutex<Vec<Link>>) -> usize {
 }
 
 /// It lost the daemon in a crash, and wasn't there when the user stopped the next one.
+/// Not a test: a process that is asked to end. It says so and ends with 3, or takes no notice.
+#[cfg(windows)]
+#[test]
+fn asked() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+    static ASKED: AtomicBool = AtomicBool::new(false);
+    unsafe extern "system" fn heard(_: u32) -> i32 {
+        ASKED.store(true, Ordering::SeqCst);
+        1
+    }
+    let Ok(how) = std::env::var("DAEPILOT_TEST_ASKED") else {
+        return;
+    };
+    // SAFETY: the handler only sets a flag
+    unsafe { SetConsoleCtrlHandler(Some(heard), 1) };
+    println!("READY");
+    while !(ASKED.load(Ordering::SeqCst) && how == "polite") {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    println!("GOODBYE");
+    std::process::exit(3);
+}
+
+#[test]
+fn a_process_that_is_asked_to_end_can_tidy_up_first() {
+    let p = Place::new();
+    let (c, _) = app(&p, Some(mine()));
+    c.wait(START).unwrap();
+    let run = |how: &str, terminal: Option<Terminal>, batch: bool| {
+        let command = if cfg!(windows) && !batch {
+            let me = std::env::current_exe().unwrap();
+            json!([me, "--exact", "asked", "--nocapture"])
+        } else if cfg!(windows) {
+            // as `npm.cmd` and the like
+            let batch = p.home.0.join("run.cmd");
+            let me = std::env::current_exe().unwrap();
+            let line = format!("@\"{}\" --exact asked --nocapture", me.display());
+            std::fs::write(&batch, line).unwrap();
+            json!([batch])
+        } else {
+            let ends = "trap 'echo GOODBYE; exit 3' TERM HUP";
+            let deaf = "trap '' TERM HUP";
+            let first = if how == "polite" { ends } else { deaf };
+            json!([
+                "/bin/sh",
+                "-c",
+                format!("{first}; echo READY; while :; do sleep 0.05; done")
+            ])
+        };
+        let start = json!({ "name": how, "command": command, "env": { "DAEPILOT_TEST_ASKED": how }, "terminal": terminal });
+        let (said, exit) = (Arc::new(Mutex::new(vec![])), Arc::new(Mutex::new(None)));
+        let (s, e) = (said.clone(), exit.clone());
+        let p = c
+            .start(
+                &serde_json::from_value(start).unwrap(),
+                Box::new(move |o| s.lock().unwrap().extend(o.data)),
+                Box::new(move |x| *e.lock().unwrap() = Some(x)),
+            )
+            .unwrap();
+        let says = |word: &str| String::from_utf8_lossy(&said.lock().unwrap()).contains(word);
+        wait_for("the process", || says("READY"));
+        let max = if how == "polite" {
+            MAX
+        } else {
+            Duration::from_millis(300)
+        };
+        let now = p.stop(max).unwrap();
+        assert!(!now.running && now.tree_gone == Some(true));
+        wait_for("the exit", || exit.lock().unwrap().is_some());
+        let exit = exit.lock().unwrap().take().unwrap();
+        assert_eq!(exit.end, now.end);
+        (exit.end.unwrap(), exit.code, says("GOODBYE"))
+    };
+    for terminal in [None, Some(Terminal { cols: 80, rows: 24 })] {
+        assert_eq!(
+            run("polite", terminal.clone(), false),
+            (End::Stopped, Some(3), true)
+        );
+        let (end, _, said) = run("deaf", terminal, false);
+        assert_eq!((end, said), (End::Killed, false));
+    }
+    assert_eq!(run("polite", None, true), (End::Stopped, Some(3), true));
+    c.close();
+}
+
 #[test]
 fn a_stop_holds_for_a_client_that_was_not_connected() {
     let p = Place::new();

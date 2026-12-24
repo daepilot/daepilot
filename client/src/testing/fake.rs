@@ -40,6 +40,7 @@ struct Peer {
 }
 
 struct Running {
+    app: String,
     start: ProcessStart,
     id: String,
     pid: Option<u32>,
@@ -248,7 +249,10 @@ impl Shared {
                 reply(self.before_hello(&peer, &method, &v["params"], home));
                 continue;
             };
-            let slow = matches!(method.as_str(), "approval.wait" | "process.kill");
+            let slow = matches!(
+                method.as_str(),
+                "approval.wait" | "process.kill" | "process.stop"
+            );
             let me = self.clone();
             let run = move || {
                 if let Some(answer) = me.call(conn, &app, &method, &v["params"], &reply) {
@@ -362,7 +366,10 @@ impl Shared {
             "process.start" => serde_json::from_value(p.clone())
                 .map_err(Failure::invalid)
                 .and_then(|start| self.start(conn, app, start))
-                .map(|r| json!({ "process": r.wire() })),
+                .map(|r| {
+                    self.changed(&r);
+                    json!({ "process": r.wire() })
+                }),
             "process.open" => match find() {
                 Ok(r) => {
                     r.open(self, conn, &p["from"], reply);
@@ -382,7 +389,11 @@ impl Shared {
                 Ok(json!({ "processes": mine }))
             }
             "process.write" => done(find().and_then(|r| r.write(&p["b64"]))),
-            "process.resize" => done(find().and_then(|r| r.resize(p))),
+            "process.resize" => done(find().and_then(|r| {
+                r.resize(p)?;
+                self.changed(&r);
+                Ok(())
+            })),
             "process.closeInput" => done(find().and_then(|r| match r.master {
                 Some(_) => Err(no(ErrorKind::Invalid)),
                 None => {
@@ -390,6 +401,11 @@ impl Shared {
                     Ok(())
                 }
             })),
+            // asked or killed is the same here: it's gone at once
+            "process.stop" => find().map(|r| {
+                r.kill(End::Stopped);
+                json!({ "process": r.wire() })
+            }),
             "process.kill" => done(find().and_then(|r| match r.kill(End::Killed) {
                 true => Ok(()),
                 false => Err(no(ErrorKind::Internal)),
@@ -441,6 +457,11 @@ impl Shared {
             }
             _ => Err(no(ErrorKind::UnknownMethod)),
         })
+    }
+
+    fn changed(&self, r: &Running) {
+        let params = json!({ "process": r.wire() });
+        self.event_to_app(&r.app, "process.changed", &params);
     }
 
     fn ask(&self, app: &str, ask: ApprovalAsk) -> Approval {
@@ -562,6 +583,7 @@ impl Shared {
             let out = pair.master.try_clone_reader().map_err(Failure::internal)?;
             let input = pair.master.take_writer().map_err(Failure::internal)?;
             let r = Arc::new(Running {
+                app: app.into(),
                 id,
                 pid: child.process_id(),
                 input: Mutex::new(Some(input)),
@@ -577,6 +599,7 @@ impl Shared {
                 let code = x.reap(child);
                 thread::sleep(Duration::from_millis(200));
                 x.end(&s, code);
+                s.changed(&x);
             });
             r
         } else {
@@ -592,6 +615,7 @@ impl Shared {
             std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
             let mut child = cmd.spawn().map_err(Failure::invalid)?;
             let r = Arc::new(Running {
+                app: app.into(),
                 id,
                 pid: Some(child.id()),
                 input: Mutex::new(
@@ -614,6 +638,7 @@ impl Shared {
                 let code = x.reap(Box::new(child));
                 readers.into_iter().for_each(|t| drop(t.join()));
                 x.end(&s, code);
+                s.changed(&x);
             });
             r
         };

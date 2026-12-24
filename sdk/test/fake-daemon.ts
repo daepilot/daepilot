@@ -290,7 +290,10 @@ export class FakeDaemon {
   exit(name: string, code: number | null, end: ProcessEnd = "exited"): void {
     const p = this.process(name);
     Object.assign(p.info, { running: false, exitCode: code, end });
-    for (const conn of p.attached) this.#send(conn, { method: "process.exit", params: { name, id: p.info.id, code, end } });
+    for (const conn of p.attached) {
+      this.#send(conn, { method: "process.exit", params: { name, id: p.info.id, code, end } });
+      this.#send(conn, { method: "process.changed", params: { process: p.info } });
+    }
   }
 
   // --- the protocol ---

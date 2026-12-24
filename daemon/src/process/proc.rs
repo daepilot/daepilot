@@ -12,7 +12,7 @@ use super::spawn::{self, Started};
 use super::tree::Tree;
 use crate::module::Outbox;
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
-use daepilot_protocol::{End, Failure, Process, ProcessStart, Terminal};
+use daepilot_protocol::{End, Failure, Grant, Process, ProcessStart, Terminal};
 use portable_pty::{MasterPty, PtySize};
 use serde_json::json;
 use std::collections::VecDeque;
@@ -133,6 +133,8 @@ struct State {
     /// what the daemon did to end it, as long as it had not ended by itself
     ending: Option<End>,
     ended: Option<Ended>,
+    /// all of the app's connections heard that it ended
+    announced: bool,
     /// no longer listed: the pump ends once everyone has everything
     forgotten: bool,
 }
@@ -426,6 +428,13 @@ impl Proc {
         let mut last: Option<Instant> = None;
         let mut killed = false;
         loop {
+            if st.ended.is_some() && !st.announced {
+                drop(st);
+                self.changed(out);
+                st = self.feed.lock();
+                st.announced = true;
+                self.feed.changed.notify_all();
+            }
             let now = Instant::now();
             let due = last.map_or(now, |l| l + WINDOW);
             if due <= now && st.unsent() {
@@ -468,6 +477,16 @@ impl Proc {
                 .min();
             st = self.feed.wait(st, wake);
         }
+    }
+
+    /// Tells all of the app's connections what it is now, whether they are attached to it or not.
+    pub fn changed(&self, out: &dyn Outbox) {
+        out.to_app(
+            &self.app,
+            Some(Grant::Process),
+            "process.changed",
+            json!({ "process": self.info() }),
+        );
     }
 
     fn send(&self, out: &dyn Outbox, conn: u64, event: Event) -> bool {
@@ -563,17 +582,21 @@ impl Proc {
         Ok(())
     }
 
-    pub fn resize(&self, to: Terminal) -> Result<(), Failure> {
+    /// False: it has that size already.
+    pub fn resize(&self, to: Terminal) -> Result<bool, Failure> {
         let size = spawn::size(&to)?;
         let mut terminal = self.terminal.lock().unwrap();
         if terminal.is_none() {
             return Err(Failure::invalid(format!("{} is not a terminal", self.name)));
         }
+        if *terminal == Some(to.clone()) {
+            return Ok(false);
+        }
         if let Some(sizes) = &*self.sizes.lock().unwrap() {
             let _ = sizes.send(size);
         }
         *terminal = Some(to);
-        Ok(())
+        Ok(true)
     }
 
     pub fn running(&self) -> bool {
@@ -597,12 +620,28 @@ impl Proc {
         }
     }
 
+    /// Asks it to end and waits until it has, with nothing left. False: not within `max`, or it can't be asked.
+    pub fn stop(&self, max: Duration) -> bool {
+        self.feed.lock().ending = Some(End::Stopped);
+        let asked = self.running() && self.tree.as_ref().is_some_and(Tree::ask);
+        // a batch file asks whether it should end, and takes the end of its input for a yes
+        if cfg!(windows) && asked && self.terminal.lock().unwrap().is_none() {
+            self.input.close();
+        }
+        self.ends(if asked { max } else { Duration::ZERO }, || ())
+    }
+
     /// Kills its tree and waits until it has ended with nothing left. False: not within `max`.
     pub fn kill(&self, why: End, max: Duration) -> bool {
+        // again each time: a process may have been started meanwhile
+        self.ends(max, || self.end_tree(why))
+    }
+
+    /// Waits until it has ended with nothing left, doing `each` time and again. False: not within `max`.
+    fn ends(&self, max: Duration, each: impl Fn()) -> bool {
         let until = Instant::now() + max;
         loop {
-            // again each time: a process may have been started meanwhile
-            self.end_tree(why);
+            each();
             let step = Instant::now() + Duration::from_millis(10);
             let mut st = self.feed.lock();
             while st.ended.is_none() && Instant::now() < step {
@@ -632,11 +671,11 @@ impl Proc {
         self.feed.changed.notify_all();
     }
 
-    /// Waits, for at most `max`, until every connection was sent all there is.
+    /// Waits, for at most `max`, until every connection was sent all there is about its end.
     pub fn told(&self, max: Duration) {
         let until = Instant::now() + max;
         let mut st = self.feed.lock();
-        while (st.unsent() || st.sending.is_some()) && Instant::now() < until {
+        while (!st.announced || st.unsent() || st.sending.is_some()) && Instant::now() < until {
             st = self.feed.wait(st, Some(until));
         }
     }

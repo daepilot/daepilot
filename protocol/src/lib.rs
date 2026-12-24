@@ -166,6 +166,8 @@ pub struct Process {
 pub enum End {
     /// by itself, or by somebody else's doing: the daemon had no part in it
     Exited,
+    /// the app had it asked to, and it did in time
+    Stopped,
     /// the app had it killed, or nobody was attached to it any more
     Killed,
     /// the daemon was stopped

@@ -137,6 +137,7 @@ An app's processes are its own. Another app's answer `not_found`, the same as on
 | `process.write` | `{name, b64}` | `{}` |
 | `process.resize` | `{name, cols, rows}` | `{}` |
 | `process.closeInput` | `{name}` | `{}` |
+| `process.stop` | `{name, waitMs?}` | `{process}` |
 | `process.kill` | `{name}` | `{}` |
 | `process.forget` | `{name}` | `{}` |
 
@@ -146,6 +147,7 @@ An app's processes are its own. Another app's answer `not_found`, the same as on
 - Kept per stream: the last 1 MB of a terminal, the last 8 MB of a pipe. If `from` is older than that, output starts at the oldest kept byte: a client sees the jump in `at`.
 - The connection that reads fastest sets the pace: a process that writes faster than that waits, so the only one attached misses nothing, however slow it is. One that reads slower than another holds up nobody. It falls behind, and once what it is due is no longer kept it goes on at the oldest kept byte, with a jump in `at`.
 - `write` keeps its order. It is usually sent as a notification.
+- `stop` asks the process to end and answers once it has, with all it started. What is left after `waitMs` (5000, at most 60000) is killed. On Linux and macOS asking is SIGTERM to its process group, in a terminal SIGHUP too, as a closed window sends it. On Windows it is Ctrl+C in its console, which a program can take as SIGINT; one that has no console, as a program with windows, can't be asked and is killed at once. What takes no notice is killed when the time is up: an idle `cmd.exe` or PowerShell, for one, or a batch file (`npm.cmd`) in a terminal, which first asks whether to end. With pipes that question gets its answer: `stop` also ends the input there.
 - `kill` ends the whole process tree. To find what made itself independent, the daemon puts `DAEPILOT_TREE` in the environment of what it starts on Linux and macOS, terminals excepted: there `tmux` and the like stay, as in any terminal. What a daemon left when it crashed or was killed, the next one in that home ends there by the same means; on Windows it ends with the daemon.
 - Without `keep`, a process ends 10 s after the last connection attached to it is gone. With `keep` it runs until it ends or is killed.
 - An ended process stays listed, with its output, for 10 minutes or until `forget`; the oldest go sooner when an app's hold more than 64 MB together.
@@ -154,7 +156,11 @@ An app's processes are its own. Another app's answer `not_found`, the same as on
 Events, to attached connections:
 
 - `process.output {name, id, stream, at, b64, size}`: `at` is the offset of the first byte. Sent at most every 16 ms, 64 KB at a time. `size` (`{cols, rows}`, terminals only) is the size the terminal had for this piece, also when it is sent again later: who draws each piece at its size sees what was there. No piece spans two sizes.
-- `process.exit {name, id, code, end}`: after the last output. `end` says why, as in `Process`: `exited` by itself (`code` null: by a signal, on Linux and macOS), `killed` because the app asked for it or nobody was attached any more, `daemon` because the daemon was stopped. When the daemon stops, the exits come before it closes the connections; a daemon that crashed says nothing. When a name is used again, the last events of the process before may come after the answer to `start`: tell them apart by `id`.
+- `process.exit {name, id, code, end}`: after the last output. `end` says why, as in `Process`: `exited` by itself (`code` null: by a signal, on Linux and macOS), `stopped` because the app had it asked to end and it did in time, `killed` because the app asked for it or nobody was attached any more, `daemon` because the daemon was stopped. When the daemon stops, the exits come before it closes the connections; a daemon that crashed says nothing. When a name is used again, the last events of the process before may come after the answer to `start`: tell them apart by `id`.
+
+To every connection of the app that holds `process`:
+
+- `process.changed {process}`: one was started, resized or has ended, whoever asked for it. The one that starts it hears it too, before the answer.
 
 ## Tasks: `run`
 

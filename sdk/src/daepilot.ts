@@ -85,6 +85,8 @@ export class Daepilot {
           return this.process._output(params);
         case "process.exit":
           return this.process._exit(params);
+        case "process.changed":
+          return this.process._changed(params.process);
         case "task.changed":
           return this.#tasks.changed(params);
         case "task.text":

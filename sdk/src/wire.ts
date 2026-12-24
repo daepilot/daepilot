@@ -32,10 +32,10 @@ export interface TerminalSize {
 }
 
 /**
- * `exited`: by itself. `killed`: the app had it killed, or nobody was attached to it any more.
+ * `exited`: by itself. `stopped`: the app had it asked to, and it did in time. `killed`: the app had it killed, or nobody was attached to it any more.
  * `daemon`: the daemon was stopped.
  */
-export type ProcessEnd = "exited" | "killed" | "daemon";
+export type ProcessEnd = "exited" | "stopped" | "killed" | "daemon";
 
 export interface ProcessInfo {
   name: string;

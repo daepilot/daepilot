@@ -184,6 +184,17 @@ describe("against the real daemon and relay", { skip: unready }, () => {
     assert.equal(device.state, "connected");
   });
 
+  test("a process that is asked to end can tidy up first", async () => {
+    const tidy = "process.on('SIGINT', bye).on('SIGTERM', bye); function bye() { console.log('bye'); process.exit(3) } console.log('up'); setInterval(() => {}, 1000)";
+    const p = await (await app()).process.start({ name: "tidy", command: [process.execPath, "-e", tidy] });
+    const got = collect(p);
+    await until(() => got[0]!.includes("up"));
+    const ended = new Promise((resolve) => p.onExit((...how) => resolve(how)));
+    await p.stop();
+    assert.deepEqual(await ended, [3, "stopped"]);
+    assert.ok(got[0]!.includes("bye"));
+  });
+
   test("a kept process outlives the app, which finds it again", async () => {
     const first = await app();
     await first.process.start({ name: "lines", command: [process.execPath, "-e", lines], keep: true });

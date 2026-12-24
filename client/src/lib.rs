@@ -23,8 +23,8 @@ use daepilot_protocol::{
     Approval, ApprovalAsk, Choice, End, ErrorKind, Failure, Grant, Process, ProcessStart, Terminal,
 };
 use link::Inner;
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::net::TcpStream;
 use std::path::PathBuf;
@@ -305,6 +305,26 @@ impl Client {
             .map(|p| p.processes)
     }
 
+    /// Hears of each of the app's processes that is started, resized or has ended, whichever window or run of the app
+    /// did it: `processes`, kept up to date. Nothing is told while there is no connection, so ask again at `Link::Up`.
+    pub fn on_process(&self, f: impl Fn(&Process) + Send + Sync + 'static) {
+        self.on_event(move |event, params| {
+            if event == "process.changed"
+                && let Ok(process) = Process::deserialize(&params["process"])
+            {
+                f(&process);
+            }
+        });
+    }
+
+    /// Asks a process to end, as Ctrl+C or a closed window does, and waits until it has. What is left of it after `max`
+    /// (a minute at most) is killed; `Process::end` says which it was.
+    pub fn stop(&self, name: &str, max: Duration) -> Result<Process, Error> {
+        let params = json!({ "name": name, "waitMs": max.as_millis() as u64 });
+        self.call::<One<Process>>("process.stop", params, max + WAIT)
+            .map(|p| p.process)
+    }
+
     /// Ends a process and all it started.
     pub fn kill(&self, name: &str) -> Result<(), Error> {
         self.call::<Value>("process.kill", json!({ "name": name }), WAIT)
@@ -415,6 +435,11 @@ impl Proc {
     pub fn close_input(&self) -> Result<(), Error> {
         self.client
             .notify("process.closeInput", json!({ "name": self.name() }))
+    }
+
+    /// Asks it to end, and kills what is left of it after `max`: see `Client::stop`.
+    pub fn stop(&self, max: Duration) -> Result<Process, Error> {
+        self.client.stop(self.name(), max)
     }
 
     /// Ends it and all it started. When the daemon can't be told now (or from a callback), it is as soon as it can.

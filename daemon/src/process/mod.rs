@@ -7,6 +7,9 @@ mod spawn;
 mod tests;
 mod tree;
 
+#[cfg(windows)]
+pub use tree::interrupt;
+
 use crate::module::{Caller, Ctx, Method, Module};
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use daepilot_protocol::{End, ErrorKind, Failure, Grant, Process, ProcessStart, Terminal};
@@ -19,6 +22,9 @@ use std::sync::{Arc, Mutex, Weak};
 use std::thread;
 use std::time::Duration;
 
+/// How long a process that is asked to end may take, unless the app says, and the most it may say.
+const STOP_WAIT: u64 = 5_000;
+const STOP_WAIT_MAX: u64 = 60_000;
 /// How long a killed tree may take to be gone.
 const KILL_MAX: Duration = Duration::from_secs(5);
 /// How long the daemon waits, when it stops, for the apps to hear how their processes ended.
@@ -50,6 +56,13 @@ struct Name {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Stop {
+    name: String,
+    wait_ms: Option<u64>,
+}
+
+#[derive(Deserialize)]
 struct Open {
     name: String,
     from: Option<Vec<u64>>,
@@ -70,6 +83,16 @@ struct Resize {
 
 fn read<T: DeserializeOwned>(params: Value) -> Result<T, Failure> {
     serde_json::from_value(params).map_err(Failure::invalid)
+}
+
+fn kill(proc: &Proc) -> Result<(), Failure> {
+    if proc.kill(End::Killed, KILL_MAX) {
+        return Ok(());
+    }
+    let name = &proc.name;
+    Err(Failure::internal(format!(
+        "{name} was killed but hasn't ended yet"
+    )))
 }
 
 impl Processes {
@@ -137,6 +160,7 @@ impl Processes {
             before.forget();
         }
         drop(t);
+        proc.changed(&*self.ctx.out);
         self.trim(&who.app);
         let (p, out, times, me) = (
             proc.clone(),
@@ -204,6 +228,7 @@ impl Module for Processes {
             ("process.write", GRANT),
             ("process.resize", GRANT),
             ("process.closeInput", GRANT),
+            ("process.stop", GRANT),
             ("process.kill", GRANT),
             ("process.forget", GRANT),
             // for the user, over all apps
@@ -213,7 +238,7 @@ impl Module for Processes {
 
     /// `start` isn't, so that a write sent right after it finds the process.
     fn slow(&self, method: &str) -> bool {
-        method == "process.kill"
+        matches!(method, "process.stop" | "process.kill")
     }
 
     fn call(&self, who: &Caller, method: &str, params: Value) -> Result<Value, Failure> {
@@ -243,18 +268,22 @@ impl Module for Processes {
             }
             "process.resize" => {
                 let resize: Resize = read(params)?;
-                self.find(who, &resize.name)?.resize(resize.size)?;
-            }
-            "process.closeInput" => named(params)?.close_input()?,
-            "process.kill" => {
-                let proc = named(params)?;
-                if !proc.kill(End::Killed, KILL_MAX) {
-                    return Err(Failure::internal(format!(
-                        "{} was killed but hasn't ended yet",
-                        proc.name
-                    )));
+                let proc = self.find(who, &resize.name)?;
+                if proc.resize(resize.size)? {
+                    proc.changed(&*self.ctx.out);
                 }
             }
+            "process.closeInput" => named(params)?.close_input()?,
+            "process.stop" => {
+                let stop: Stop = read(params)?;
+                let wait = stop.wait_ms.unwrap_or(STOP_WAIT).min(STOP_WAIT_MAX);
+                let proc = self.find(who, &stop.name)?;
+                if !proc.stop(Duration::from_millis(wait)) {
+                    kill(&proc)?;
+                }
+                return Ok(json!({ "process": proc.info() }));
+            }
+            "process.kill" => kill(&*named(params)?)?,
             "process.forget" => {
                 let proc = named(params)?;
                 if proc.running() {

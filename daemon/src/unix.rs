@@ -82,6 +82,21 @@ impl Tree {
         })
     }
 
+    /// Asks it to end. False: it can't be asked, since it has ended.
+    pub fn ask(&self) -> bool {
+        if self.root_let_go() {
+            return false;
+        }
+        signal(-self.root, libc::SIGTERM);
+        // shells in a terminal, and only they, take no notice of that: this is what a closed window tells them
+        if self.mark.is_none() {
+            signal(-self.root, libc::SIGHUP);
+        }
+        // one that is stopped hears it only when it goes on
+        signal(-self.root, libc::SIGCONT);
+        true
+    }
+
     pub fn kill(&self) {
         let mut found = BTreeSet::new();
         // stopped before they are killed: what can't run starts nothing more while the rest is looked for
