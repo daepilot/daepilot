@@ -468,6 +468,32 @@ fn checks(port: u16) {
     assert_eq!(list(folder.path()), before);
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "BADGER");
 
+    // it holds for the task, whatever the conversation could do before or can after it
+    let on = |before: &Task, read_only: bool| {
+        let mut p = job("x");
+        (p["continue"], p["readOnly"]) = (json!(before.id), json!(read_only));
+        if !read_only {
+            p.as_object_mut().unwrap().remove("readOnly");
+        }
+        run(vec![write(), Say("on")], p)
+    };
+    let made = work.join("made.txt");
+    let writes = run(vec![write(), Say("on")], job("x"));
+    for (before, read_only) in [(&writes, true), (&writes, false), (&writes, true)] {
+        let _ = std::fs::remove_file(&made);
+        let t = on(before, read_only);
+        said(&t, "on");
+        assert_eq!(
+            (made.exists(), asked().len()),
+            (!read_only, usize::from(!read_only))
+        );
+        // and once more from there
+        let _ = std::fs::remove_file(&made);
+        said(&on(&t, !read_only), "on");
+        assert_eq!(made.exists(), read_only);
+    }
+    let _ = std::fs::remove_file(&made);
+
     // cancelled while it asks
     *person.choice.lock().unwrap() = None;
     let id = start(vec![write()], job("x"));
