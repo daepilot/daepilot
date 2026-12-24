@@ -45,7 +45,12 @@ impl Prompts {
         match method {
             "approval.requested" => {
                 if let Ok(new) = Approval::deserialize(&params["approval"]) {
-                    self.change(|w| w.all.iter_mut().for_each(|all| all.push(new.clone())));
+                    self.change(|w| {
+                        // listed already, when it came up while the daemon was asked for all
+                        let all = w.all.iter_mut();
+                        let without = all.filter(|all| all.iter().all(|a| a.id != new.id));
+                        without.for_each(|all| all.push(new.clone()));
+                    });
                 }
             }
             "approval.resolved" => {
@@ -68,5 +73,26 @@ impl Prompts {
         if let Some(all) = all {
             hear.iter().for_each(|f| f(&all));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_prompt_that_is_listed_and_told_is_shown_once() {
+        let prompts = Prompts::default();
+        let seen: Arc<Mutex<Vec<usize>>> = Arc::default();
+        let s = seen.clone();
+        prompts.add(Arc::new(move |all| lock(&s).push(all.len())));
+        let approval = |id: &str| json!({ "id": id, "tool": "Bash", "input": {}, "askedAt": 1 });
+        // the daemon had it when it was asked for all, and told of it after its answer
+        let all = All::deserialize(json!({ "approvals": [approval("a")] })).unwrap();
+        prompts.change(|w| w.all = Some(all.approvals));
+        for id in ["a", "b"] {
+            prompts.event("approval.requested", &json!({ "approval": approval(id) }));
+        }
+        assert_eq!(*lock(&seen), [1, 1, 2]);
     }
 }
