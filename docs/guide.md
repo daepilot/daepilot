@@ -295,6 +295,8 @@ The user may also not want it to come back. Then the state stays `connecting`, w
 
 Without a `reason` it was a crash or the network, or the SDK doesn't know yet. A stopped daemon starts, and a user who removed your app is asked, when your app wants something new: `run`, a process, an approval, an extension, an invite, the dashboard, or another `connect`. So don't call these by yourself, only when the user does something. Reading, such as `tasks()`, neither starts nor asks.
 
+What your app shows of tasks, phones and remote access may be wrong while the state isn't `connected`: say so beside it. `onState` tells at once that the connection is gone, and within a few seconds the `reason`. After `removed` nothing of your app is left in daepilot: its tasks, processes, extensions and phones are gone, and remote access is off unless another app uses it. Give no more tasks by yourself then, as after `consent_denied`: the next `run` would ask the user again.
+
 ## Processes and terminals
 
 With the `process` grant the daemon runs programs for your app. With `keep` they stay when the app is closed, and it finds them again by name:
@@ -546,7 +548,7 @@ task.onText((text) => show(text));
 - **A page over `http://` undoes the sealing.** The connection is sealed, but the page that seals it came in the clear: whoever can change it on the way, as anybody in the same network may, gets the pairing and all that it may do. So Tailscale, where the network itself is sealed, or a relay for web pages, and `lan: true` for apps that are installed on the phone.
 - In a browser the pairing belongs to the address of the page: at another address the user has to pair again.
 - `folder` is every folder of the user, and `process` any program. Give these only to one that the user would leave their computer to: a list of folders in your page limits nothing.
-- Nothing tells your app at the computer that a phone was paired or that remote access was turned off. Ask `remote.devices()` and `remote.status()` while it shows them. A phone that forgets its pairing stays in that list until the user removes it there.
+- Nothing tells your app at the computer that a phone was paired or that remote access was turned off. Ask `remote.devices()` and `remote.status()` while it shows them. After the user removed your app both fail: a button that turns remote access on calls `enable` at once, which asks the user, and not `status` first. A phone that forgets its pairing stays in that list until the user removes it there.
 
 [examples/phone](../examples/phone) is all of this in one page.
 
@@ -608,10 +610,10 @@ test("the user allows a change", async () => {
 - From `startTestDaemon` on, `connect` finds this daemon and no other, also in programs that the test starts. After `close` it finds none. A test daemon never starts at login.
 - `agent` returns a text, or data for a schema. It is told all that the task has: `system`, `model`, `folder`, the prompts before it, and by `signal` that it was cancelled. A text for a schema is taken as JSON: for `z.string()` return `'"a"'`.
 - To see how your app takes a failure, throw one: `throw new DaepilotError("agent_limit", "resets at 3 pm")`. `startTestDaemon({ loggedIn: false })` is a user who isn't logged in.
-- `startTestDaemon({ agents: ["claude", "droid"] })` has two agents, and your function plays both: `droid` is a `loose` one, `copilot` is `strict` when it only answers. With `agents: []` there is none.
+- `startTestDaemon({ agents: ["claude", "droid"] })` has two agents, and your function plays both: `droid` is a `loose` one, `copilot` is `strict` when it only answers. With `agents: []` there is none; a `PATH` in `env` hides none.
 - `daemon.consent = "deny"` is a user who says no, `"wait"` one who takes their time: the question stays until it is `"allow"` or `"deny"`. `daemon.asked` holds what they were asked.
 - `daemon.opened` is the address of the dashboard after your app opened it; no browser opens. `daemon.folder` is an empty folder for tasks to work in.
-- `daemon.stop()` is the user who stops daepilot: your app starts it again when it wants something new, as it does for a real one. After `daemon.stop({ crash: true })` it does so by itself. `daemon.start()` is the user who starts it.
+- `daemon.stop()` is the user who stops daepilot: your app starts it again when it wants something new, as it does for a real one. After `daemon.stop({ crash: true })` it does so by itself. `daemon.start()` is the user who starts it. For a daemon that can't be started, `close` it: `connect` then fails with `daemon_missing`.
 - The program is the one `connect` would start; `startTestDaemon({ program })` takes another. With `installed: false` there is none, and no daemon until `connect` brings it: so a test of the packed app shows that the `program` it gives is there and starts.
 - Close the connection before the daemon. One that is left open looks for its daemon, and `node --test` waits for it without a word.
 
