@@ -1,6 +1,7 @@
 import { DaepilotError } from "./error.ts";
 import type { Link } from "./link.ts";
 import { callback, quiet } from "./listeners.ts";
+import { check, invalid } from "./options.ts";
 import { fromWire } from "./socket.ts";
 import { cancellable } from "./sleep.ts";
 import type { TaskInfo } from "./wire.ts";
@@ -55,6 +56,17 @@ export interface RunOptions {
   signal?: AbortSignal;
 }
 
+const OPTIONS: Record<keyof RunOptions | "schema", true> = {
+  system: true,
+  agent: true,
+  model: true,
+  folder: true,
+  continue: true,
+  loose: true,
+  signal: true,
+  schema: true,
+};
+
 export type JsonSchema = { readonly [key: string]: unknown };
 
 /** What zod 4.2, ArkType and others offer (standardschema.dev): a validator that can give its JSON Schema. */
@@ -74,13 +86,36 @@ export type AnySchema = JsonSchema | StandardSchema<unknown>;
 
 const isStandard = (schema: AnySchema): schema is StandardSchema<unknown> => "~standard" in schema;
 
+/** Those of draft 2020-12, and `definitions` from before. */
+const KEYWORDS = new Set(
+  `$schema $id $ref $anchor $dynamicRef $dynamicAnchor $defs $comment $vocabulary definitions
+  title description default examples deprecated readOnly writeOnly type enum const
+  allOf anyOf oneOf not if then else dependentSchemas dependentRequired
+  properties patternProperties additionalProperties unevaluatedProperties propertyNames required minProperties maxProperties
+  items prefixItems contains minContains maxContains unevaluatedItems minItems maxItems uniqueItems
+  minimum maximum exclusiveMinimum exclusiveMaximum multipleOf minLength maxLength pattern format
+  contentEncoding contentMediaType contentSchema`.split(/\s+/),
+);
+
 function jsonSchema(schema: AnySchema): JsonSchema {
-  if (!isStandard(schema)) return schema;
+  if (!schema || !["object", "function"].includes(typeof schema)) {
+    throw invalid(`schema: a schema of zod or a JSON Schema is expected, not ${JSON.stringify(schema)}`);
+  }
+  if (!isStandard(schema)) {
+    // JSON Schema passes over a keyword it doesn't know: this would allow any answer.
+    const names = Object.keys(schema);
+    const field = names.find((name) => isObject(schema[name]) && "~standard" in schema[name]);
+    const wrong = field ?? (names.some((name) => KEYWORDS.has(name)) ? undefined : names[0]);
+    if (wrong !== undefined) throw invalid(`schema: "${wrong}" is no keyword of JSON Schema: did you forget z.object(…) around it?`);
+    return schema;
+  }
   if (!schema["~standard"].jsonSchema) {
-    throw new DaepilotError("invalid", "this schema can't give its JSON Schema: pass a JSON Schema instead");
+    throw invalid("schema: this one can't give its JSON Schema: pass a JSON Schema instead");
   }
   return schema["~standard"].jsonSchema.input({ target: "draft-2020-12" });
 }
+
+const isObject = (value: unknown): value is object => typeof value === "object" && value !== null;
 
 interface Reader {
   read: (text: string, added: string) => void;
@@ -258,10 +293,12 @@ export class Tasks {
     this.#shared = { link, live: new Map(), asks: new Turns(), waits: new Turns() };
   }
 
-  async run(prompt: string, { schema, signal, ...options }: RunOptions & { schema?: AnySchema }): Promise<Task<any>> {
+  async run(prompt: string, given: RunOptions & { schema?: AnySchema }): Promise<Task<any>> {
+    check("run", given, OPTIONS);
+    const { schema, signal, ...options } = given;
     const { link, asks } = this.#shared;
     const folder = options.folder === undefined ? undefined : link.folder(options.folder);
-    const params = { ...options, prompt, folder, schema: schema && jsonSchema(schema) };
+    const params = { ...options, prompt, folder, schema: schema === undefined ? undefined : jsonSchema(schema) };
     const take = ({ task }: { task: TaskInfo }) => {
       const mine = this.get(task.id, schema);
       mine._follow();

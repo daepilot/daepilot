@@ -315,6 +315,18 @@ pub fn read<T: DeserializeOwned>(path: &Path) -> Option<T> {
     serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }
 
+/// What a method is given. The error names the part that is wrong.
+pub fn params<T: DeserializeOwned>(params: Value) -> Result<T, Failure> {
+    serde_path_to_error::deserialize(params).map_err(|e| {
+        let at = e.path().to_string();
+        let why = e.into_inner();
+        Failure::invalid(match at.as_str() {
+            "." => why.to_string(),
+            _ => format!("{at}: {why}"),
+        })
+    })
+}
+
 /// JSON as others write it. JavaScript cuts text between the halves of a character, and writes the half that is left as
 /// it is; that isn't text, so it is read as U+FFFD, as everywhere where text becomes bytes.
 pub fn json(bytes: &[u8]) -> serde_json::Result<Value> {

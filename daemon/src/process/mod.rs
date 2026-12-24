@@ -8,11 +8,11 @@ mod tests;
 mod tree;
 
 use crate::module::{Caller, Ctx, Method, Module};
+use crate::safe;
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use daepilot_protocol::{ErrorKind, Failure, Grant, Process, ProcessStart, Terminal};
 use proc::{Proc, Times};
 use serde::Deserialize;
-use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, Weak};
@@ -64,10 +64,6 @@ struct Resize {
     name: String,
     #[serde(flatten)]
     size: Terminal,
-}
-
-fn read<T: DeserializeOwned>(params: Value) -> Result<T, Failure> {
-    serde_json::from_value(params).map_err(Failure::invalid)
 }
 
 impl Processes {
@@ -219,11 +215,13 @@ impl Module for Processes {
             who.is_cli(method)?;
             return Ok(json!({ "running": self.count() }));
         }
-        let named = |params| read::<Name>(params).and_then(|n| self.find(who, &n.name));
+        let named = |params| safe::params::<Name>(params).and_then(|n| self.find(who, &n.name));
         match method {
-            "process.start" => return Ok(json!({ "process": self.start(who, read(params)?)? })),
+            "process.start" => {
+                return Ok(json!({ "process": self.start(who, safe::params(params)?)? }));
+            }
             "process.open" => {
-                let open: Open = read(params)?;
+                let open: Open = safe::params(params)?;
                 let proc = self.find(who, &open.name)?;
                 proc.attach(who.conn, &open.from.unwrap_or_default())?;
                 return Ok(json!({ "process": proc.info() }));
@@ -235,12 +233,12 @@ impl Module for Processes {
             }
             "process.detach" => named(params)?.detach(who.conn),
             "process.write" => {
-                let write: Write = read(params)?;
+                let write: Write = safe::params(params)?;
                 let data = B64.decode(&write.b64).map_err(Failure::invalid)?;
                 self.find(who, &write.name)?.write(data)?;
             }
             "process.resize" => {
-                let resize: Resize = read(params)?;
+                let resize: Resize = safe::params(params)?;
                 self.find(who, &resize.name)?.resize(resize.size)?;
             }
             "process.closeInput" => named(params)?.close_input()?,

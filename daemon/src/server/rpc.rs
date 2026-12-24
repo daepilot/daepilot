@@ -9,7 +9,7 @@ use crate::module::{Caller, Kind, Opens, Outbox, Question, Way, Who};
 use crate::{peer, safe};
 use daepilot_protocol::{CLOSE_REMOVED, ErrorKind, Failure, Grant, PROTOCOL};
 use serde::Deserialize;
-use serde::de::{DeserializeOwned, IgnoredAny};
+use serde::de::IgnoredAny;
 use serde_json::{Value, json};
 use std::io::{BufReader, Read};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -353,10 +353,6 @@ pub fn act(server: &Arc<Server>, method: &str, params: Value) -> Answer {
     }
 }
 
-fn read<T: DeserializeOwned>(params: Value) -> Result<T, Failure> {
-    serde_json::from_value(params).map_err(Failure::invalid)
-}
-
 fn unauthorized(message: &str) -> Failure {
     Failure::new(ErrorKind::Unauthorized, message)
 }
@@ -369,7 +365,7 @@ struct Prove {
 }
 
 fn prove(server: &Server, conn: &Conn, params: Value) -> Answer {
-    let p: Prove = read(params)?;
+    let p: Prove = safe::params(params)?;
     let proof = safe::proof(&server.token, server.info.port, &p.nonce)
         .ok_or_else(|| Failure::invalid("nonce: not 32 bytes as base64url"))?;
     if conn.proved.swap(true, Ordering::SeqCst) {
@@ -399,7 +395,7 @@ struct Hello {
 }
 
 fn hello(server: &Server, conn: &Conn, params: Value) -> Answer {
-    let h: Hello = read(params)?;
+    let h: Hello = safe::params(params)?;
     // all it ever spoke: every app shares this daemon, and only some are new
     if !(1..=PROTOCOL).contains(&h.protocol) {
         let why = format!(
@@ -579,7 +575,7 @@ fn wants(grants: &[Grant], korean: bool) -> String {
 }
 
 fn register(server: &Server, conn: &Conn, params: Value) -> Answer {
-    let mut r: Register = read(params)?;
+    let mut r: Register = safe::params(params)?;
     if !safe::same(&safe::hash(&r.daemon_token), &safe::hash(&server.token)) {
         return Err(unauthorized("register refused"));
     }
@@ -690,7 +686,7 @@ struct Pair {
 }
 
 fn pair(server: &Server, conn: &Conn, params: Value) -> Answer {
-    let p: Pair = read(params)?;
+    let p: Pair = safe::params(params)?;
     let what = || {
         Failure::invalid(format!(
             "name is 1 to {NAME_MAX} visible characters, none of \u{201c}\u{201d}, and not daepilot"
@@ -737,7 +733,7 @@ fn own(server: &Arc<Server>, method: &str, params: Value) -> Answer {
             "cannotAsk": server.consent.cannot(),
         })),
         "daemon.stop" => {
-            let how: Stop = read(params)?;
+            let how: Stop = safe::params(params)?;
             if how.when_idle || how.restart {
                 server.stop_when_idle(how.restart);
             } else {
@@ -754,7 +750,7 @@ fn own(server: &Arc<Server>, method: &str, params: Value) -> Answer {
             Ok(json!({ "apps": apps.collect::<Vec<_>>() }))
         }
         "app.remove" => {
-            let app = read::<Remove>(params)?.app;
+            let app = safe::params::<Remove>(params)?.app;
             if !hub.apps.remove(&app)? {
                 return Err(Failure::new(ErrorKind::NotFound, format!("no app {app}")));
             }

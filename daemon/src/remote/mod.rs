@@ -982,13 +982,13 @@ impl Module for Remote {
         }
         match method {
             "remote.enable" => {
-                let p: Enable = serde_json::from_value(params).map_err(Failure::invalid)?;
+                let p: Enable = safe::params(params)?;
                 self.enable(who, p)
             }
             "remote.disable" => self.disable(),
             "remote.status" => Ok(json!({ "remote": self.view(&self.lock()) })),
             "remote.invite" => {
-                let p: Grants = serde_json::from_value(params).map_err(Failure::invalid)?;
+                let p: Grants = safe::params(params)?;
                 self.invite(who, p.grants)
             }
             "device.list" => {
@@ -1005,7 +1005,7 @@ impl Module for Remote {
                 Ok(json!({ "devices": mine.map(view).collect::<Vec<_>>() }))
             }
             "device.remove" => {
-                let p: Id = serde_json::from_value(params).map_err(Failure::invalid)?;
+                let p: Id = safe::params(params)?;
                 self.remove(who, &p.id)
             }
             _ => Err(Failure::new(ErrorKind::UnknownMethod, method)),

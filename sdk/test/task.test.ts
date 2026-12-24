@@ -26,6 +26,27 @@ test("text without a schema", async () => {
   assert.equal(await task.result(), "hello");
 });
 
+test("mistakes that TypeScript would find", async () => {
+  const run = (options: object) => daepilot.run("x", options);
+  const wrong: [() => Promise<unknown>, RegExp][] = [
+    [() => run({ shema: {} }), /^run: there is no option "shema", did you mean "schema"\?$/],
+    [() => run({ cwd: "." }), /^run: there is no option "cwd", there are system, agent, /],
+    [() => run({ schema: "cards" }), /^schema: a schema of zod or a JSON Schema is expected, not "cards"$/],
+    [() => run({ schema: { cards: z.array(z.string()) } }), /^schema: "cards" is no keyword of JSON Schema: did you forget z\.object/],
+    [() => run({ schema: { title: z.string() } }), /^schema: "title" is no keyword/],
+    [() => run({ schema: { name: "Madrid" } }), /^schema: "name" is no keyword/],
+    [() => daepilot.process.start({ name: "a", command: ["b"], cwd: "." } as never), /^process\.start: there is no option "cwd"/],
+    [() => daepilot.remote.enable({ rely: "wss://x" } as never), /^remote\.enable: .* did you mean "relay"\?$/],
+    [() => connect(undefined as never), /^connect: app and name are missing/],
+    [() => connect({ ...options, grant: ["run"] } as never), /^connect: .* did you mean "grants"\?$/],
+  ];
+  const before = daemon.seen.length;
+  for (const [make, message] of wrong) await assert.rejects(make, { kind: "invalid", message });
+  assert.equal(daemon.seen.length, before);
+  // these are schemas
+  for (const schema of [{}, { $ref: "#/$defs/a", $defs: { a: {} } }, { enum: ["a"] }]) await run({ schema });
+});
+
 test("an agent that does it only loosely", async () => {
   const [agent] = await daepilot.agents();
   assert.deepEqual([agent!.answers.hold, agent!.folder.hold], ["strict", "loose"]);

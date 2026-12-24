@@ -5,6 +5,7 @@ import { Daepilot, sayHello } from "./daepilot.ts";
 import { DaepilotError, hasKind } from "./error.ts";
 import { Link, REASONS, type Dial } from "./link.ts";
 import { callback } from "./listeners.ts";
+import { check, invalid } from "./options.ts";
 import { cancellable } from "./sleep.ts";
 import type { Grant } from "./wire.ts";
 
@@ -33,13 +34,18 @@ export interface ConnectOptions {
   onAsking?: () => void;
 }
 
+const OPTIONS: Record<keyof ConnectOptions, true> = { app: true, name: true, grants: true, program: true, signal: true, onAsking: true };
+
 /**
  * Connects to the daemon, installing and starting it when it isn't there. The first time, the user is asked to agree.
  */
-export async function connect({ app, name, grants = ["run"], program, signal, onAsking }: ConnectOptions): Promise<Daepilot> {
+export async function connect(options: ConnectOptions): Promise<Daepilot> {
+  check("connect", options ?? {}, OPTIONS);
+  const { app, name, grants = ["run"], program, signal, onAsking } = options ?? {};
+  if (typeof app !== "string" || typeof name !== "string") throw invalid("connect: app and name are missing, or no texts");
   // Checked here because the id becomes a file name.
   if (!/^[a-z0-9._-]{1,64}$/.test(app) || /^\.+$/.test(app)) {
-    throw new DaepilotError("invalid", `not an app id: "${app}" (use 1 to 64 of a-z 0-9 . _ -)`);
+    throw invalid(`not an app id: "${app}" (use 1 to 64 of a-z 0-9 . _ -)`);
   }
   const link = new Link(dialAsApp(app, name, grants, program, onAsking), resolve, true);
   const daepilot = new Daepilot(link);

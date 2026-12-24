@@ -20,7 +20,7 @@ mod tests;
 mod usage;
 
 use crate::module::{Approver, Caller, Ctx, Method, Module, Outbox};
-use crate::safe::now_ms as now;
+use crate::safe::{self, now_ms as now};
 pub use find::only_in;
 
 use agent::{Agent, Answer, Held, Job, Run};
@@ -172,10 +172,6 @@ fn agents() -> Vec<Box<dyn Agent>> {
         all.push(Box::new(a));
     }
     all
-}
-
-fn read<T: serde::de::DeserializeOwned>(params: Value) -> Result<T, Failure> {
-    serde_json::from_value(params).map_err(Failure::invalid)
 }
 
 impl Tasks {
@@ -772,17 +768,19 @@ impl Module for Tasks {
         }
         match method {
             "task.all" => Ok(json!({ "tasks": self.all() })),
-            "task.stop" => self.stop_any(&read::<Get>(params)?.id),
+            "task.stop" => self.stop_any(&safe::params::<Get>(params)?.id),
             "task.usage" => Ok(json!({ "usage": self.used() })),
             "agent.list" => Ok(json!({ "agents": self.agents() })),
-            "task.run" => self.start(who, read(params)?).map(task),
+            "task.run" => self.start(who, safe::params(params)?).map(task),
             "task.get" => {
-                let p: Get = read(params)?;
+                let p: Get = safe::params(params)?;
                 let wait = Duration::from_millis(p.wait_ms.unwrap_or(0).min(WAIT_MAX_MS));
                 self.get(&who.app, &p.id, wait).map(task)
             }
             "task.list" => Ok(json!({ "tasks": self.list(&who.app) })),
-            "task.cancel" => self.cancel(&who.app, &read::<Get>(params)?.id).map(task),
+            "task.cancel" => self
+                .cancel(&who.app, &safe::params::<Get>(params)?.id)
+                .map(task),
             _ => Err(Failure::new(ErrorKind::UnknownMethod, method)),
         }
     }

@@ -186,7 +186,7 @@ function explain(error: unknown): string | undefined {
     case "consent_denied":
       return "You didn't allow this. You can try again and choose Yes.";
     case "agent_missing":
-      return "No coding agent was found on this computer. Install one, log in to it, and try again.";
+      return `There is no coding agent for this. Install one, log in to it, or choose another. It says: ${error.message}`;
     case "agent_login":
       return "Your coding agent isn't logged in. Open it in a terminal, log in, and try again.";
     case "agent_limit":
@@ -272,7 +272,7 @@ Without a `reason` it was a crash or the network. A stopped daemon starts, and a
 With the `process` grant the daemon runs programs for your app. With `keep` they stay when the app is closed, and it finds them again by name:
 
 ```ts process part
-import { DaepilotError, type Process } from "@daepilot/sdk";
+import { hasKind, type Process } from "@daepilot/sdk";
 
 async function devServer(): Promise<Process> {
   const command = ["node", "server.js"];
@@ -280,7 +280,7 @@ async function devServer(): Promise<Process> {
     return await daepilot.process.start({ name: "dev-server", command, folder: ".", baseEnv: process.env, keep: true });
   } catch (error) {
     // It still runs, from before.
-    if (error instanceof DaepilotError && error.kind === "exists") return daepilot.process.open("dev-server");
+    if (hasKind(error, "exists")) return daepilot.process.open("dev-server");
     throw error;
   }
 }

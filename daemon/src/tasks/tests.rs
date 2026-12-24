@@ -1502,6 +1502,25 @@ fn apps_take_turns() {
 }
 
 #[test]
+fn a_wrong_parameter_is_named() {
+    let d = daemon();
+    for (params, words) in [
+        (
+            json!({ "prompt": "x", "continue": {} }),
+            "continue: invalid type: map",
+        ),
+        (
+            json!({ "prompt": "x", "model": 3 }),
+            "model: invalid type: integer",
+        ),
+        (json!({}), "missing field `prompt`"),
+    ] {
+        let e = d.call("task.run", params).unwrap_err();
+        assert!(e.message.starts_with(words), "{e}");
+    }
+}
+
+#[test]
 fn an_app_queues_only_so_much() {
     let d = daemon();
     let far = json!({ "prompt": "x".repeat(15 << 20) });

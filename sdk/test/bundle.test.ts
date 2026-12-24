@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
@@ -50,6 +51,18 @@ test("what isn't there for a browser is noticed", async () => {
   await assert.rejects(bundle("index.ts", { platform: "browser", format: "esm" }), /node:/);
   const { text } = await bundle("proof.ts", { platform: "node", format: "esm", define });
   assert.match(text, /NODE_ONLY_Buffer/);
+});
+
+test("the main entry in a page says where it belongs", async () => {
+  const { exports } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+  assert.deepEqual(Object.keys(exports["."]), ["types", "browser", "default"]);
+  assert.equal(exports["."].browser, "./dist/browser.js");
+  const { text } = await bundle("browser.ts", { platform: "browser", format: "iife", globalName: "sdk", define });
+  assert.deepEqual(text.match(/NODE_ONLY_\w+/g), null);
+  const failed = runInNewContext(`${text}; sdk.connect({}).catch((error) => error)`);
+  assert.match((await failed).message, /doesn't work in a browser: .* @daepilot\/sdk\/device/);
+  // what is there by name for one is there for the other, else the bundler's own error comes first
+  assert.deepEqual(Object.keys(await import("../src/browser.ts")), Object.keys(await import("../src/index.ts")));
 });
 
 test("the Node entry doesn't load the crypto", async () => {

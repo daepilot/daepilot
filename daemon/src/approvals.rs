@@ -404,7 +404,7 @@ impl Module for Approvals {
         match method {
             "approval.ask" => {
                 let bytes = params.to_string().len();
-                let ask: ApprovalAsk = serde_json::from_value(params).map_err(Failure::invalid)?;
+                let ask: ApprovalAsk = safe::params(params)?;
                 self.room(&who.app, bytes)?;
                 let approval = self.put(&who.app, None, ask, bytes, AnsweredBy::App);
                 let approval = approval
@@ -412,20 +412,20 @@ impl Module for Approvals {
                 Ok(json!({ "approval": approval }))
             }
             "approval.wait" => {
-                let p: Wait = serde_json::from_value(params).map_err(Failure::invalid)?;
+                let p: Wait = safe::params(params)?;
                 let max = Duration::from_millis(p.wait_ms).min(WAIT_MAX);
                 let here = || self.ctx.out.is_open(who.conn);
                 Ok(json!({ "choice": self.wait(&who.app, &p.id, Some(max), &here)? }))
             }
             "approval.answer" => {
-                let p: Answer = serde_json::from_value(params).map_err(Failure::invalid)?;
+                let p: Answer = safe::params(params)?;
                 if p.choice == Choice::Withdrawn {
                     return Err(Failure::invalid("choice is allow, always or deny"));
                 }
                 self.once(who, &p.id, p.choice)
             }
             "approval.withdraw" => {
-                let p: Id = serde_json::from_value(params).map_err(Failure::invalid)?;
+                let p: Id = safe::params(params)?;
                 self.once(who, &p.id, Choice::Withdrawn)
             }
             "approval.list" => {

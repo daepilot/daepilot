@@ -219,7 +219,7 @@ function openFirst(urls: string[], key: Uint8Array, handlers: Handlers, signal: 
 const sealedUrl = (url: string): string => url.replace(/\/v1$/, "/v1/sealed");
 
 export { VERSION } from "./version.ts";
-export { DaepilotError } from "./error.ts";
+export { DaepilotError, hasKind } from "./error.ts";
 export type { ErrorKind, Reason } from "./error.ts";
 export type { ConnectionState } from "./link.ts";
 export type { Approvals, Daepilot, Extensions, Question, Remote } from "./daepilot.ts";

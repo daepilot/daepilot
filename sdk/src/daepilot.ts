@@ -1,6 +1,7 @@
 import { DaepilotError } from "./error.ts";
 import type { ConnectionState, Link } from "./link.ts";
 import { Listeners, quiet } from "./listeners.ts";
+import { check } from "./options.ts";
 import { Processes } from "./process.ts";
 import type { Socket } from "./socket.ts";
 import { Tasks, type AnySchema, type JsonSchema, type RunOptions, type StandardSchema, type Task } from "./task.ts";
@@ -23,6 +24,7 @@ import {
   type TaskInfo,
 } from "./wire.ts";
 
+const REMOTE_OPTIONS: Record<keyof RemoteOptions, true> = { port: true, lan: true, relay: true, relayToken: true };
 const HELLO_MS = 10_000;
 const APPROVAL_WAIT_MS = 60_000;
 const LOOK_MS = 50;
@@ -331,7 +333,8 @@ export class Remote {
   }
 
   /** The user is asked to agree the first time, and again for other options, which take the place of the old. */
-  enable(options: RemoteOptions = {}): Promise<RemoteInfo> {
+  async enable(options: RemoteOptions = {}): Promise<RemoteInfo> {
+    check("remote.enable", options, REMOTE_OPTIONS);
     return this.#link.request("remote.enable", options, ({ remote }) => remote);
   }
 
