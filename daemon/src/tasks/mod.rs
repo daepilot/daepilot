@@ -21,6 +21,8 @@ mod usage;
 
 use crate::module::{Approver, Caller, Ctx, Method, Module, Outbox};
 use crate::safe::now_ms as now;
+pub use find::only_in;
+
 use agent::{Agent, Answer, Held, Job, Run};
 use daepilot_protocol::{AgentInfo, ErrorKind, Failure, Grant, Hold, Task, TaskRun, TaskState};
 use loose::Loose;

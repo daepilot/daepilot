@@ -28,8 +28,13 @@ pub struct DaemonInfo {
 pub fn default_home() -> PathBuf {
     match std::env::var_os("DAEPILOT_HOME").filter(|h| !h.is_empty()) {
         Some(h) => h.into(),
-        None => std::env::home_dir().unwrap_or_default().join(".daepilot"),
+        None => usual().unwrap_or_else(|| ".daepilot".into()),
     }
+}
+
+/// `~/.daepilot`, the user's own.
+pub fn usual() -> Option<PathBuf> {
+    Some(std::env::home_dir()?.join(".daepilot"))
 }
 
 /// The daemon's binary: `DAEPILOT_BIN`, then the one installed in `home`, then `PATH`.
@@ -137,6 +142,8 @@ fn run(bin: &Path, args: &[&str], home: &Path, max: Duration) -> Result<String, 
     // a daemon must not hold a pipe of ours open; one that says its version starts none
     let says = args == ["--version"];
     let mut cmd = Command::new(bin);
+    #[cfg(feature = "testing")]
+    crate::testing::starts(home, &mut cmd)?;
     cmd.args(args)
         .env("DAEPILOT_HOME", home)
         .stdin(Stdio::null())

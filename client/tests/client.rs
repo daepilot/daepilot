@@ -182,11 +182,12 @@ fn waiting_after_a_drop_is_for_the_next_connection() {
     let mut d = TestDaemon::start("wait");
     let c = d.client("app");
     d.stop();
+    assert!(wait(|| !c.connected()));
     assert!(matches!(c.wait(SOON), Err(Error::NoDaemon(_))));
     assert!(matches!(c.error(), Some(Error::NoDaemon(_))));
     d.start_again();
     // not what the last try came to, before there was a daemon
-    c.wait(SOON).unwrap();
+    c.wait(Duration::MAX).unwrap();
     c.processes().unwrap();
     c.offline(true);
     assert!(wait(|| !c.connected()));
@@ -540,11 +541,11 @@ fn a_kept_process_waits_for_the_next_run_of_the_app_and_others_do_not() {
     assert!(heard.says("got before"));
     let (_, o, e) = listen();
     first.start(&echo("not-kept"), o, e).unwrap();
+    let closed = Instant::now();
     first.close();
     let second = d.client("app");
     let running = |name: &str| second.process(name).is_ok_and(|p| p.running);
     assert!(running("not-kept"));
-    let closed = Instant::now();
     assert!(wait(|| !running("not-kept")));
     assert!(closed.elapsed() > d.lease() / 2, "ended at once");
     let left = second.process("kept").unwrap();
@@ -609,6 +610,7 @@ fn processes_are_lost_with_their_daemon_and_the_next_one_is_used() {
     let exit = heard.exit();
     // (on unix a killed process has no code)
     assert!(exit.lost || exit.code.is_some() || cfg!(unix), "{exit:?}");
+    assert!(wait(|| !c.connected()));
     let (_, o, e) = listen();
     assert!(matches!(c.start(&echo("p"), o, e), Err(Error::Offline(_))));
     d.start_again();

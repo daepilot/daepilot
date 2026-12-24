@@ -13,6 +13,7 @@ use crate::module::Consent;
 use crate::remote;
 use crate::safe;
 use crate::server::{self, Limits, Options, Refused, VERSION, files};
+use crate::tasks;
 use link::Link;
 use serde_json::json;
 use show::What;
@@ -69,6 +70,10 @@ enum Command {
     Env,
     #[cfg(windows)]
     Interrupt(u32),
+    Agent {
+        port: u16,
+        args: Vec<String>,
+    },
     Stop {
         when_idle: bool,
     },
@@ -113,6 +118,11 @@ fn parse(args: &[String]) -> Result<Command, String> {
         ["daemon", "interrupt", pid] => {
             Command::Interrupt(pid.parse().map_err(|_| format!("not a process: {pid}"))?)
         }
+        // for tests, see `agent`
+        ["daemon", "agent", port, args @ ..] => Command::Agent {
+            port: port.parse().map_err(|_| format!("not a port: {port}"))?,
+            args: args.iter().map(|a| a.to_string()).collect(),
+        },
         ["daemon", "stop"] => Command::Stop { when_idle: false },
         ["daemon", "stop", "--when-idle"] => Command::Stop { when_idle: true },
         ["daemon", "status"] => Command::Status,
@@ -160,6 +170,9 @@ pub fn run(args: &[String]) -> u8 {
             .map_err(|e| (1, e.to_string())),
         #[cfg(windows)]
         Command::Interrupt(pid) => crate::process::interrupt(pid)
+            .map(|()| String::new())
+            .map_err(|e| (1, e.to_string())),
+        Command::Agent { port, args } => agent(port, &args)
             .map(|()| String::new())
             .map_err(|e| (1, e.to_string())),
         c => home()
@@ -271,7 +284,9 @@ fn on_home(c: Command, home: &Path, named: bool) -> Result<String, String> {
         }
         Command::Reset => reset(home),
         Command::Uninstall { yes } => uninstall::uninstall(home, yes),
-        Command::Help | Command::Version | Command::Env => Ok(String::new()),
+        Command::Help | Command::Version | Command::Env | Command::Agent { .. } => {
+            Ok(String::new())
+        }
         #[cfg(windows)]
         Command::Interrupt(_) => Ok(String::new()),
     }
@@ -280,6 +295,21 @@ fn on_home(c: Command, home: &Path, named: bool) -> Result<String, String> {
 /// `--consent`, for an automated run whose daemon somebody else starts: a client, or the daemon it takes the place of.
 fn answers_from() -> Option<PathBuf> {
     std::env::var_os("DAEPILOT_CONSENT").map(PathBuf::from)
+}
+
+/// An agent's program for a test: it does nothing itself, but passes its arguments, its folder and its input on to the
+/// test, which listens at `port`, and says what comes back.
+fn agent(port: u16, args: &[String]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut test = std::net::TcpStream::connect(("127.0.0.1", port))?;
+    let started = json!({ "args": args, "cwd": std::env::current_dir()? });
+    test.write_all(format!("{started}\n").as_bytes())?;
+    let mut to = test.try_clone()?;
+    std::thread::spawn(move || {
+        let _ = std::io::copy(&mut std::io::stdin(), &mut to);
+        let _ = to.shutdown(std::net::Shutdown::Write);
+    });
+    std::io::copy(&mut test, &mut std::io::stdout()).map(drop)
 }
 
 /// Lets this command change what starts with the computer. Not in an automated run: the entries are the user's.
@@ -316,6 +346,9 @@ fn serve(home: &Path, named: bool, file: Option<PathBuf>) -> Result<String, Stri
             );
             eprintln!("{warning}");
             files::log(home, &warning);
+            if let Some(dir) = std::env::var_os("DAEPILOT_AGENTS") {
+                tasks::only_in(dir.into());
+            }
             Arc::new(FromFile {
                 file,
                 home: home.into(),
@@ -477,6 +510,14 @@ mod tests {
             p("daemon run --consent f"),
             Ok(Command::Run {
                 consent: Some("f".into())
+            })
+        );
+        // what an agent is given is its own business
+        assert_eq!(
+            p("daemon agent 80 --version -p"),
+            Ok(Command::Agent {
+                port: 80,
+                args: vec!["--version".into(), "-p".into()]
             })
         );
         assert_eq!(p("install"), Ok(Command::Install));

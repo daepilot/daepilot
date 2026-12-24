@@ -1,6 +1,15 @@
 //! Where an agent's program is and what starts it.
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+static ONLY: OnceLock<PathBuf> = OnceLock::new();
+
+/// From here on agents are looked for in `dir` and nowhere else. For a test, whose agents are scripted: one of the
+/// user's would work for real, and spend their plan.
+pub fn only_in(dir: PathBuf) {
+    let _ = ONLY.set(dir);
+}
 
 pub fn home() -> Option<PathBuf> {
     std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from)
@@ -55,6 +64,9 @@ fn expand(home: &Path, dir: &str) -> Vec<PathBuf> {
 /// What starts `bin`: PATH first (what a terminal would run), then where its installers put it (`dirs`, under the
 /// user's home): the daemon may have a PATH from before the install, or a desktop app's short one.
 pub fn command(bin: &str, dirs: &[&str]) -> Option<Vec<String>> {
+    if let Some(only) = ONLY.get() {
+        return find_in(bin, [only.clone()]).map(|p| starter(&p));
+    }
     let home = home().unwrap_or_default();
     let usual = [".local/bin", "AppData/Roaming/npm", ".npm-global/bin"];
     let own = dirs.iter().chain(&usual).flat_map(|d| expand(&home, d));

@@ -272,6 +272,28 @@ pub struct TaskRun {
     pub loose: bool,
 }
 
+impl TaskRun {
+    /// Only an answer to `prompt`, from the first agent that does it strictly.
+    pub fn new(prompt: impl Into<String>) -> TaskRun {
+        TaskRun {
+            prompt: prompt.into(),
+            ..TaskRun::default()
+        }
+    }
+}
+
+impl From<&str> for TaskRun {
+    fn from(prompt: &str) -> TaskRun {
+        TaskRun::new(prompt)
+    }
+}
+
+impl From<String> for TaskRun {
+    fn from(prompt: String) -> TaskRun {
+        TaskRun::new(prompt)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Task {

@@ -4,23 +4,28 @@
 //! let the app in, and connects again after a drop. A process started or opened through it goes on across drops: its
 //! output continues at the byte where it stopped, nothing lost (as far back as the daemon keeps it) and nothing twice.
 //!
-//! A daemon the user stopped isn't started again by itself, only when the app wants something new of it (starts a
-//! process, puts a prompt up). That request still fails with `Error::Offline`; the ones after `Link::Up` don't.
+//! A daemon the user stopped isn't started again by itself, only when the app wants something new of it (gives a
+//! task, starts a process, puts a prompt up). What is about tasks waits for the connection. Any other request fails
+//! with `Error::Offline` while there is none.
 //!
 //! Output and events are handed over on the connection's reading thread. A callback may send (`write`, `resize`) but
 //! not wait for an answer: a request made there fails.
 
+mod approvals;
 mod home;
 mod link;
+mod task;
 #[cfg(feature = "testing")]
 pub mod testing;
 mod ws;
 
 pub use daepilot_protocol as protocol;
 pub use home::{DaemonInfo, binary, default_home, info as daemon_info};
+pub use task::Task;
 
 use daepilot_protocol::{
-    Approval, ApprovalAsk, Choice, End, ErrorKind, Failure, Grant, Process, ProcessStart, Terminal,
+    AgentInfo, Approval, ApprovalAsk, Choice, End, ErrorKind, Failure, Grant, Process,
+    ProcessStart, TaskRun, Terminal,
 };
 use link::Inner;
 use serde::de::DeserializeOwned;
@@ -261,6 +266,56 @@ impl Client {
         self.inner.on_event(Arc::new(f))
     }
 
+    // ---- tasks ----
+
+    /// Gives the user's agent a task: a prompt alone, or a `TaskRun` with more. Needs the grant `run`, for one in a
+    /// folder `folder` too. This and all about tasks waits for a connection, for a minute at most. A `loose` agent
+    /// takes as long as the user does to say yes.
+    pub fn run(&self, what: impl Into<TaskRun>) -> Result<Task, Error> {
+        let mut what = what.into();
+        what.folder = what.folder.map(full).transpose()?;
+        let tasks = self.inner.tasks.clone();
+        // known before its first event is looked at
+        let take = move |answer: Value| {
+            if let Ok(one) = task::One::deserialize(&answer) {
+                tasks.new_one(&one.task);
+            }
+            answer
+        };
+        let one: task::One = self
+            .inner
+            .ask("task.run", json!(what), Duration::MAX, take)?;
+        Ok(self.task(&one.task.id))
+    }
+
+    /// A task of this app by its id, also one from before the app was started again. Nothing is asked of the daemon
+    /// yet: one it doesn't know is `not_found` later.
+    pub fn task(&self, id: &str) -> Task {
+        Task::new(self.inner.clone(), self.inner.tasks.known(id))
+    }
+
+    /// The app's tasks, newest first: all that run, and those that ended in the last 30 days, at most 200.
+    pub fn tasks(&self) -> Result<Vec<protocol::Task>, Error> {
+        #[derive(Deserialize)]
+        struct All {
+            tasks: Vec<protocol::Task>,
+        }
+        let all: All = self.inner.ask("task.list", json!({}), WAIT, |v| v)?;
+        Ok(all.tasks)
+    }
+
+    /// The agents daepilot knows, installed or not, and what each can do. Takes a moment: they are asked.
+    pub fn agents(&self) -> Result<Vec<AgentInfo>, Error> {
+        #[derive(Deserialize)]
+        struct All {
+            agents: Vec<AgentInfo>,
+        }
+        let all: All = self
+            .inner
+            .ask("agent.list", json!({}), Duration::from_secs(60), |v| v)?;
+        Ok(all.agents)
+    }
+
     // ---- processes ----
 
     /// Starts a process. When this fails with `maybe_done`, the process is ended as soon as the daemon can be told:
@@ -271,7 +326,10 @@ impl Client {
         on_output: OnOutput,
         on_exit: OnExit,
     ) -> Result<Proc, Error> {
-        let params = serde_json::to_value(what).map_err(|e| Error::Refused(Failure::invalid(e)))?;
+        let mut params = json!(what);
+        if let Some(folder) = &what.folder {
+            params["folder"] = json!(full(folder.clone())?);
+        }
         let process = self.inner.attach(
             "process.start",
             params,
@@ -344,7 +402,7 @@ impl Client {
     /// (a minute at most) is killed; `Process::end` says which it was.
     pub fn stop(&self, name: &str, max: Duration) -> Result<Process, Error> {
         let params = json!({ "name": name, "waitMs": max.as_millis() as u64 });
-        self.call::<One<Process>>("process.stop", params, max + WAIT)
+        self.call::<One<Process>>("process.stop", params, max.saturating_add(WAIT))
             .map(|p| p.process)
     }
 
@@ -355,6 +413,22 @@ impl Client {
     }
 
     // ---- approvals ----
+
+    /// The prompts that wait for an answer: the app's own, and those of its tasks.
+    pub fn approvals(&self) -> Result<Vec<Approval>, Error> {
+        let all: approvals::All = self.inner.ask("approval.list", json!({}), WAIT, |v| v)?;
+        Ok(all.approvals)
+    }
+
+    /// Hears of all prompts that wait for an answer, the oldest first: now, after every change, and after each
+    /// reconnect. An app with the grant `process` shows those with `AnsweredBy::App` and gives its `answer`; the
+    /// others are up in a dialog of the system. Called on the reading thread, as output is.
+    pub fn on_waiting(&self, f: impl Fn(&[Approval]) + Send + Sync + 'static) {
+        self.inner.prompts.add(Arc::new(f));
+        if let Some(conn) = self.inner.conn() {
+            self.inner.prompts.back(&conn);
+        }
+    }
 
     /// Puts a prompt up. An app with the `process` grant answers it itself, from any of its connections and devices.
     pub fn ask(&self, ask: &ApprovalAsk) -> Result<Approval, Error> {
@@ -373,7 +447,7 @@ impl Client {
             choice: Option<Choice>,
         }
         // the daemon holds a wait for a minute at most
-        let until = Instant::now() + max;
+        let until = link::until(max);
         loop {
             let left = until
                 .saturating_duration_since(Instant::now())
@@ -388,6 +462,7 @@ impl Client {
         }
     }
 
+    /// The user's answer. `not_found`: it was answered elsewhere, or nobody waits for it any more.
     pub fn answer(&self, id: &str, choice: Choice) -> Result<(), Error> {
         self.call::<Value>(
             "approval.answer",
@@ -409,6 +484,16 @@ impl Client {
         self.call::<Value>("dashboard.open", json!({}), WAIT)
             .map(drop)
     }
+}
+
+/// A folder as the daemon wants it, which knows nothing of this app's own.
+fn full(folder: String) -> Result<String, Error> {
+    let path = std::path::Path::new(&folder);
+    if path.is_absolute() {
+        return Ok(folder);
+    }
+    let full = std::path::absolute(path).map_err(|e| Error::Refused(Failure::invalid(e)))?;
+    Ok(full.to_string_lossy().into_owned())
 }
 
 #[derive(serde::Deserialize)]

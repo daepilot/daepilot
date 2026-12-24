@@ -1,6 +1,9 @@
-//! The daemon's side of docs/protocol.md, as far as an app with the `process` grant sees it: hello, consent, processes
-//! and approvals. It runs what it's asked to; it checks no executables and shows no dialog.
+//! The daemon's side of docs/protocol.md, as far as an app sees it: hello, consent, tasks, processes and approvals. It
+//! runs what it's asked to; it checks no executables and shows no dialog.
 
+mod tasks;
+
+use super::apart;
 use crate::home;
 use crate::ws;
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
@@ -13,12 +16,13 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
+pub use tasks::{Tasks, known};
 
 pub const LEASE: Duration = Duration::from_millis(1200);
 const KEEP_TERMINAL: usize = 1024 * 1024;
@@ -36,7 +40,8 @@ fn no(kind: ErrorKind) -> Failure {
 struct Peer {
     out: mpsc::Sender<String>,
     stream: TcpStream,
-    app: Mutex<Option<String>>,
+    /// after its hello: the app, and what it holds
+    app: Mutex<Option<(String, Vec<Grant>)>>,
 }
 
 struct Running {
@@ -79,28 +84,32 @@ struct Shared {
     running: Mutex<HashMap<(String, String), Arc<Running>>>,
     prompts: Mutex<HashMap<String, Prompt>>,
     answered: Condvar,
+    tasks: Tasks,
+    home: PathBuf,
 }
 
 pub struct Fake {
     shared: Arc<Shared>,
     port: u16,
     threads: Vec<thread::JoinHandle<()>>,
-    home: std::path::PathBuf,
 }
 
 impl Fake {
-    pub fn serve(home: &Path) -> Fake {
+    pub fn serve(home: &Path, tasks: Tasks) -> Fake {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let shared = Arc::new(Shared {
             stop: AtomicBool::new(false),
-            next: AtomicU64::new(1),
+            // no id is one that the daemon before it gave
+            next: AtomicU64::new(now()),
             daemon_token: format!("{:016x}", ws::random()),
             tokens: Mutex::default(),
             peers: Mutex::default(),
             running: Mutex::default(),
             prompts: Mutex::default(),
             answered: Condvar::new(),
+            tasks,
+            home: home.into(),
         });
         // registered apps outlive a daemon
         if let Ok(text) = std::fs::read_to_string(home.join("apps.json")) {
@@ -109,15 +118,15 @@ impl Fake {
         home::write_token(&home.join("daemon.token"), &shared.daemon_token).unwrap();
         let info = json!({ "pid": std::process::id(), "port": port, "version": "0.0.0-fake", "protocol": PROTOCOL, "startedAt": now() });
         std::fs::write(home.join("daemon.json"), info.to_string()).unwrap();
-        let (s, h) = (shared.clone(), home.to_path_buf());
+        let s = shared.clone();
         let accepting = thread::spawn(move || {
             for stream in listener.incoming() {
                 if s.stop.load(SeqCst) {
                     return;
                 }
-                let (s, h) = (s.clone(), h.clone());
+                let s = s.clone();
                 if let Ok(stream) = stream {
-                    thread::spawn(move || s.connection(stream, &h));
+                    thread::spawn(move || s.connection(stream));
                 }
             }
         });
@@ -132,7 +141,6 @@ impl Fake {
             shared,
             port,
             threads: vec![accepting, tending],
-            home: home.into(),
         }
     }
 
@@ -140,13 +148,14 @@ impl Fake {
         let s = &self.shared;
         s.stop.store(true, SeqCst);
         let _ = TcpStream::connect(("127.0.0.1", self.port));
-        let _ = std::fs::remove_file(self.home.join("daemon.json"));
+        let _ = std::fs::remove_file(s.home.join("daemon.json"));
         let running: Vec<_> = s.running.lock().unwrap().values().cloned().collect();
         thread::scope(|scope| {
             for r in &running {
                 scope.spawn(|| r.kill(End::Daemon));
             }
         });
+        s.tasks.interrupt();
         for p in s.peers.lock().unwrap().values() {
             let _ = p.out.send(STOPPED.into());
         }
@@ -176,8 +185,13 @@ impl Shared {
         }
     }
 
-    fn event_to_app(&self, app: &str, method: &str, params: &Value) {
-        let theirs = |p: &Peer| p.app.lock().unwrap().as_deref() == Some(app);
+    /// To the connections of the app that hold `needs`.
+    fn event_to_app(&self, app: &str, needs: Option<Grant>, method: &str, params: &Value) {
+        let theirs = |p: &Peer| {
+            let peer = p.app.lock().unwrap();
+            peer.as_ref()
+                .is_some_and(|(a, grants)| a == app && needs.is_none_or(|n| grants.contains(&n)))
+        };
         let conns: Vec<u64> = self
             .peers
             .lock()
@@ -189,7 +203,7 @@ impl Shared {
         conns.iter().for_each(|c| self.event(*c, method, params));
     }
 
-    fn connection(self: Arc<Self>, stream: TcpStream, home: &Path) {
+    fn connection(self: Arc<Self>, stream: TcpStream) {
         let mut reader = BufReader::new(stream.try_clone().unwrap());
         loop {
             let mut line = String::new();
@@ -245,13 +259,24 @@ impl Shared {
                 }
             };
             let app = peer.app.lock().unwrap().clone();
-            let Some(app) = app else {
-                reply(self.before_hello(&peer, &method, &v["params"], home));
+            let Some((app, grants)) = app else {
+                reply(self.before_hello(&peer, &method, &v["params"]));
                 continue;
             };
+            let needs = match method.split_once('.') {
+                Some(("process", _)) => Some(Grant::Process),
+                Some(("task" | "agent", _)) => Some(Grant::Run),
+                Some(("approval", what)) if what != "list" => Some(Grant::Process),
+                _ => None,
+            };
+            if needs.is_some_and(|g| !grants.contains(&g)) {
+                let why = format!("{method} needs a grant this app doesn't have");
+                reply(Err(Failure::new(ErrorKind::Forbidden, why)));
+                continue;
+            }
             let slow = matches!(
                 method.as_str(),
-                "approval.wait" | "process.kill" | "process.stop"
+                "approval.wait" | "process.kill" | "process.stop" | "task.get"
             );
             let me = self.clone();
             let run = move || {
@@ -271,7 +296,7 @@ impl Shared {
         }
     }
 
-    fn before_hello(&self, peer: &Peer, method: &str, p: &Value, home: &Path) -> Answer {
+    fn before_hello(&self, peer: &Peer, method: &str, p: &Value) -> Answer {
         match method {
             "daemon.prove" => {
                 let port = peer.stream.local_addr().map_err(Failure::internal)?.port();
@@ -289,7 +314,7 @@ impl Shared {
                 if p["token"] != json!(token) {
                     return Err(no(ErrorKind::Unauthorized));
                 }
-                *peer.app.lock().unwrap() = Some(app.clone());
+                *peer.app.lock().unwrap() = Some((app.clone(), grants.clone()));
                 Ok(
                     json!({ "protocol": PROTOCOL, "version": "0.0.0-fake", "app": app, "grants": grants }),
                 )
@@ -298,12 +323,7 @@ impl Shared {
                 if p["daemonToken"] != json!(self.daemon_token) {
                     return Err(no(ErrorKind::Unauthorized));
                 }
-                let log = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(home.join("daemon.log"));
-                let _ = writeln!(log.map_err(Failure::internal)?, "NOBODY WAS ASKED");
-                if std::fs::read_to_string(home.join("consent")).is_ok_and(|t| t != "allow") {
+                if !self.consent() {
                     let why = "the user said no";
                     return Err(Failure::new(ErrorKind::ConsentDenied, why));
                 }
@@ -312,7 +332,13 @@ impl Shared {
                     serde_json::from_value(p["grants"].clone()).map_err(Failure::invalid)?;
                 let app = p["app"].as_str().unwrap_or("");
                 for other in self.peers.lock().unwrap().values() {
-                    if other.app.lock().unwrap().as_deref() == Some(app) {
+                    if other
+                        .app
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .is_some_and(|o| o.0 == app)
+                    {
                         let _ = other.stream.shutdown(Shutdown::Both);
                     }
                 }
@@ -321,12 +347,27 @@ impl Shared {
                     p["app"].as_str().unwrap_or("").into(),
                     (token.clone(), grants.clone()),
                 );
-                std::fs::write(home.join("apps.json"), json!(*tokens).to_string())
+                std::fs::write(self.home.join("apps.json"), json!(*tokens).to_string())
                     .map_err(Failure::internal)?;
                 Ok(json!({ "token": token, "grants": grants }))
             }
             _ => Err(no(ErrorKind::Unauthorized)),
         }
+    }
+
+    /// What the person at the computer says.
+    fn consent(&self) -> bool {
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.home.join("daemon.log"));
+        writeln!(log.unwrap(), "NOBODY WAS ASKED").unwrap();
+        std::fs::read_to_string(self.home.join("consent")).is_ok_and(|t| t == "allow")
+    }
+
+    fn grants(&self, app: &str) -> Vec<Grant> {
+        let tokens = self.tokens.lock().unwrap();
+        tokens.get(app).map(|t| t.1.clone()).unwrap_or_default()
     }
 
     /// None: it answered already.
@@ -424,22 +465,17 @@ impl Shared {
             "approval.ask" => serde_json::from_value(p.clone())
                 .map_err(Failure::invalid)
                 .map(|ask| {
-                    let approval = self.ask(app, ask);
+                    let approval = self.ask(app, ask, None);
                     json!({ "approval": approval })
                 }),
             "approval.wait" => {
                 let id = p["id"].as_str().unwrap_or("");
                 let max = Duration::from_millis(p["waitMs"].as_u64().unwrap_or(0));
+                let choice = self.answer_to(id, max);
                 let prompts = self.prompts.lock().unwrap();
-                let unanswered =
-                    |m: &mut HashMap<String, Prompt>| m.get(id).is_some_and(|x| x.choice.is_none());
-                let (prompts, _) = self
-                    .answered
-                    .wait_timeout_while(prompts, max, unanswered)
-                    .unwrap();
-                match prompts.get(id).filter(|x| x.app == app) {
-                    Some(x) => Ok(json!({ "choice": x.choice })),
-                    None => Err(no(ErrorKind::NotFound)),
+                match prompts.get(id).is_some_and(|x| x.app == app) {
+                    true => Ok(json!({ "choice": choice })),
+                    false => Err(no(ErrorKind::NotFound)),
                 }
             }
             "approval.answer" => match serde_json::from_value(p["choice"].clone()) {
@@ -456,20 +492,20 @@ impl Shared {
                     .filter(|x| x.app == app && x.choice.is_none());
                 Ok(json!({ "approvals": open.map(|x| &x.approval).collect::<Vec<_>>() }))
             }
-            _ => Err(no(ErrorKind::UnknownMethod)),
+            _ => self.task_call(app, method, p),
         })
     }
 
     fn changed(&self, r: &Running) {
         let params = json!({ "process": r.wire() });
-        self.event_to_app(&r.app, "process.changed", &params);
+        self.event_to_app(&r.app, Some(Grant::Process), "process.changed", &params);
     }
 
-    fn ask(&self, app: &str, ask: ApprovalAsk) -> Approval {
+    fn ask(&self, app: &str, ask: ApprovalAsk, task: Option<String>) -> Approval {
         let approval = Approval {
             id: format!("a{}", self.id()),
             ask,
-            task: None,
+            task,
             answered_by: AnsweredBy::App,
             asked_at: now(),
         };
@@ -482,8 +518,18 @@ impl Shared {
             .lock()
             .unwrap()
             .insert(approval.id.clone(), prompt);
-        self.event_to_app(app, "approval.requested", &json!({ "approval": approval }));
+        let params = json!({ "approval": approval });
+        self.event_to_app(app, None, "approval.requested", &params);
         approval
+    }
+
+    /// Waits for the answer to a prompt for at most `max`.
+    fn answer_to(&self, id: &str, max: Duration) -> Option<Choice> {
+        let prompts = self.prompts.lock().unwrap();
+        let unanswered =
+            |m: &mut HashMap<String, Prompt>| m.get(id).is_some_and(|x| x.choice.is_none());
+        let waited = self.answered.wait_timeout_while(prompts, max, unanswered);
+        waited.unwrap().0.get(id)?.choice
     }
 
     fn resolve(&self, app: &str, id: &Value, choice: Choice) -> Result<(), Failure> {
@@ -493,6 +539,7 @@ impl Shared {
         prompt.ok_or_else(|| no(ErrorKind::NotFound))?.choice = Some(choice);
         self.event_to_app(
             app,
+            None,
             "approval.resolved",
             &json!({ "id": id, "choice": choice }),
         );
@@ -541,14 +588,11 @@ impl Shared {
         }
         let mut command = start.command.clone();
         let line = line_for_cmd(&mut command);
-        let program = command
-            .first()
-            .ok_or_else(|| no(ErrorKind::Invalid))?
-            .clone();
-        let mut env: BTreeMap<String, String> = start
-            .base_env
-            .clone()
-            .unwrap_or_else(|| std::env::vars().collect());
+        let mut env: BTreeMap<String, String> = start.base_env.clone().unwrap_or_else(|| {
+            let own = apart::environment(&self.home).into_iter();
+            own.filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+                .collect()
+        });
         for (k, v) in &start.env {
             env.retain(|name, _| !(name == k || cfg!(windows) && name.eq_ignore_ascii_case(k)));
             env.extend(v.clone().map(|v| (k.clone(), v)));
@@ -556,6 +600,11 @@ impl Shared {
         if line {
             env.insert(CMD_QUOTE.0.into(), CMD_QUOTE.1.into());
         }
+        let path = env.iter().find(|(k, _)| k.eq_ignore_ascii_case("PATH"));
+        let path = path.map_or("", |(_, v)| v);
+        let program = command.first().ok_or_else(|| no(ErrorKind::Invalid))?;
+        let program = apart::find(program, path)
+            .ok_or_else(|| Failure::invalid(format!("command: not found: {program}")))?;
         let id = format!("p{}", self.id());
         let state = |streams| {
             Mutex::new(Ran {

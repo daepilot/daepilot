@@ -1,6 +1,8 @@
 //! The connection: made, kept, made again, and what goes over it.
 
+use crate::approvals::Prompts;
 use crate::home::{self, DaemonInfo};
+use crate::task::Tasks;
 use crate::{Error, Exit, Link, OnExit, OnOutput, Options, Output, ws};
 use base64::{
     Engine as _,
@@ -8,6 +10,7 @@ use base64::{
 };
 use daepilot_protocol::{CLOSE_STOPPED, ErrorKind, Failure, Grant, PROTOCOL, Process, proof, same};
 use semver::Version;
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{BufReader, Write};
@@ -33,6 +36,11 @@ const RETRY_LAST: Duration = Duration::from_secs(60);
 const LOOK: Duration = Duration::from_secs(2);
 /// How often a client tries at once when it comes upon a daemon that makes room for a newer one.
 const ROOM_TRIES: u32 = 5;
+/// How long a request that may wait does so for a connection, and for a daemon that isn't there.
+const PATIENCE: Duration = Duration::from_secs(60);
+const PATIENCE_NONE: Duration = Duration::from_secs(2);
+/// The first wait before asking a daemon again that makes room, doubled each time.
+const ROOM_WAIT: Duration = Duration::from_millis(50);
 /// What starts a daemon that the user stopped.
 const NEW: [&str; 9] = [
     "task.run",
@@ -47,19 +55,29 @@ const NEW: [&str; 9] = [
 ];
 
 /// A callback that panicked must not take the connection with it.
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The moment `max` from now, for `Duration::MAX` too.
+pub fn until(max: Duration) -> Instant {
+    const YEARS: Duration = Duration::from_secs(30 * 365 * 24 * 3600);
+    Instant::now() + max.min(YEARS)
+}
+
 type Answer = Result<Value, Failure>;
+/// Runs on the reading thread, before anything that came after the answer is looked at.
+type Take = Box<dyn FnOnce(Answer) + Send>;
 
 /// An open connection that said hello.
 pub struct Conn {
     stream: Mutex<TcpStream>,
-    /// requests waiting for their answer; None once the connection has ended
-    waiting: Mutex<Option<HashMap<u64, mpsc::Sender<Answer>>>>,
+    /// who takes the answers that are still to come; None once the connection has ended
+    waiting: Mutex<Option<HashMap<u64, Take>>>,
     next: AtomicU64,
     reader: OnceLock<ThreadId>,
+    /// the daemon ended it to make room for a newer one: new things it hadn't answered weren't done
+    room: AtomicBool,
     /// told once it has ended
     over: mpsc::Sender<()>,
 }
@@ -89,30 +107,64 @@ impl Conn {
         )
     }
 
-    pub fn call(&self, method: &str, params: Value, max: Duration) -> Result<Value, Error> {
-        if self.reader.get() == Some(&thread::current().id()) {
-            return Err(Error::Offline(format!(
-                "{method} asked for in a callback, where its answer can't be read"
-            )));
-        }
+    /// Asks without waiting: `take` gets the answer, or is dropped when there will be none.
+    pub fn ask(
+        &self,
+        method: &str,
+        params: Value,
+        take: impl FnOnce(Answer) + Send + 'static,
+    ) -> Result<u64, Error> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = mpsc::channel();
         match lock(&self.waiting).as_mut() {
-            Some(w) => w.insert(id, tx),
+            Some(w) => w.insert(id, Box::new(take)),
             None => return Err(Error::Offline("not connected to daepilot".into())),
         };
         let message = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
-        let answer = self
-            .send(ws::TEXT, message.to_string().as_bytes())
-            .and_then(|()| match rx.recv_timeout(max) {
-                Ok(answer) => answer.map_err(Error::Refused),
-                Err(mpsc::RecvTimeoutError::Timeout) => Err(Error::Timeout),
-                Err(mpsc::RecvTimeoutError::Disconnected) => Err(Error::Lost),
-            });
+        self.send(ws::TEXT, message.to_string().as_bytes())
+            .inspect_err(|_| self.forget(id))?;
+        Ok(id)
+    }
+
+    fn forget(&self, id: u64) {
         if let Some(w) = lock(&self.waiting).as_mut() {
             w.remove(&id);
         }
-        answer
+    }
+
+    pub fn call(&self, method: &str, params: Value, max: Duration) -> Result<Value, Error> {
+        self.call_with(method, params, max, |v| v)
+    }
+
+    /// `take` gets the answer before anything that came after it is looked at.
+    pub fn call_with<T: Send + 'static>(
+        &self,
+        method: &str,
+        params: Value,
+        max: Duration,
+        take: impl FnOnce(Value) -> T + Send + 'static,
+    ) -> Result<T, Error> {
+        self.may_wait(method)?;
+        let (tx, rx) = mpsc::channel();
+        let id = self.ask(method, params, move |answer| {
+            let _ = tx.send(answer.map(take));
+        })?;
+        match rx.recv_timeout(max) {
+            Ok(answer) => answer.map_err(Error::Refused),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                self.forget(id);
+                Err(Error::Timeout)
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(Error::Lost),
+        }
+    }
+
+    pub fn may_wait(&self, method: &str) -> Result<(), Error> {
+        if self.reader.get() != Some(&thread::current().id()) {
+            return Ok(());
+        }
+        Err(Error::Offline(format!(
+            "{method} asked for in a callback, where its answer can't be read"
+        )))
     }
 
     fn alive(&self) -> bool {
@@ -283,6 +335,8 @@ struct State {
     over: bool,
     /// the app wants the next try now
     now: bool,
+    /// since when there is no connection
+    down: Option<Instant>,
     /// the first try that counts since the app asked for another
     counts: u64,
     /// the user was asked and this came of it: not asked again before the app wants it
@@ -309,6 +363,10 @@ pub struct Inner {
     /// processes to end at the next connect: killed while offline, or started without the app hearing of it
     doomed: Mutex<Vec<String>>,
     on_event: Mutex<Vec<OnEvent>>,
+    pub tasks: Tasks,
+    pub prompts: Prompts,
+    /// the thread that makes the connections: it can't wait for one
+    keeper: OnceLock<ThreadId>,
     /// the user stopped the daemon: it isn't started from here until the app wants something new
     stopped: Arc<AtomicBool>,
     /// the daemon ended a connection that hadn't said hello to make room for a newer one
@@ -332,6 +390,9 @@ impl Inner {
             tracks: Mutex::default(),
             doomed: Mutex::default(),
             on_event: Mutex::default(),
+            tasks: Tasks::default(),
+            prompts: Prompts::default(),
+            keeper: OnceLock::new(),
             stopped: Arc::default(),
             room: Arc::default(),
             wanted: AtomicBool::new(true),
@@ -373,6 +434,74 @@ impl Inner {
         })
     }
 
+    /// For a request that may wait for a connection. Asked again when that does no harm, or when the daemon says that
+    /// it wasn't done. `take` gets the answer before anything that came after it is looked at.
+    pub fn ask<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: Value,
+        max: Duration,
+        take: impl Fn(Value) -> Value + Clone + Send + 'static,
+    ) -> Result<T, Error> {
+        let until = Instant::now() + PATIENCE;
+        let mut tries = 0;
+        let answer = loop {
+            let conn = self.live_soon(method, until)?;
+            conn.may_wait(method)?;
+            let answer = conn.call_with(method, params.clone(), max, take.clone());
+            let again = match &answer {
+                Err(Error::Refused(f)) => f.kind == ErrorKind::Draining,
+                Err(Error::Lost) => !NEW.contains(&method) || conn.room.load(Ordering::SeqCst),
+                // not sent
+                Err(Error::Offline(_)) => true,
+                _ => false,
+            };
+            if !again || tries == ROOM_TRIES {
+                break answer?;
+            }
+            thread::sleep(ROOM_WAIT * 2u32.pow(tries));
+            tries += 1;
+        };
+        serde_json::from_value(answer)
+            .map_err(|e| Error::Refused(Failure::internal(format!("{method}: {e}"))))
+    }
+
+    /// `live_for`, waiting until there is a connection.
+    fn live_soon(&self, method: &str, until: Instant) -> Result<Arc<Conn>, Error> {
+        loop {
+            let e = match self.live_for(method) {
+                Ok(conn) => return Ok(conn),
+                Err(e) => e,
+            };
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() || self.keeper.get() == Some(&thread::current().id()) {
+                return Err(e);
+            }
+            if let Err(why) = self.wait(left) {
+                return Err(if lasts(&why) { why } else { e });
+            }
+        }
+    }
+
+    /// Why whoever waits for something of the daemon shouldn't any more: there will be no connection.
+    pub fn hopeless(&self) -> Option<Error> {
+        if self.conn().is_some() {
+            return None;
+        }
+        let state = lock(&self.state);
+        if state.closed {
+            return Some(Error::Offline("closed".into()));
+        }
+        let why = state.tried.clone()?.err()?;
+        let patience = match &why {
+            // another one may be on its way
+            Error::NoDaemon(_) => PATIENCE_NONE,
+            e if lasts(e) => Duration::ZERO,
+            _ => PATIENCE,
+        };
+        (state.down?.elapsed() >= patience).then_some(why)
+    }
+
     pub fn on_event(&self, f: OnEvent) {
         lock(&self.on_event).push(f);
     }
@@ -381,7 +510,7 @@ impl Inner {
         if self.conn().is_some() {
             return Ok(());
         }
-        let until = Instant::now() + max;
+        let until = until(max);
         let mut state = lock(&self.state);
         // what an earlier try came upon may be over: another one now, unless one is on its way
         let fresh = if state.over && !max.is_zero() {
@@ -433,6 +562,7 @@ impl Inner {
         self.hang_up();
         // their callbacks go too: whoever reads a process's output through them sees its end
         drop(std::mem::take(&mut *lock(&self.tracks)));
+        self.tasks.clear();
     }
 
     pub fn offline(&self, away: bool) {
@@ -456,6 +586,7 @@ impl Inner {
 
     /// The client's thread: connects, reads until the connection ends, and again.
     pub fn keep(self: Arc<Self>, on_link: &dyn Fn(Link)) {
+        let _ = self.keeper.set(thread::current().id());
         let mut retry = RETRY_FIRST;
         let mut down_since = Instant::now();
         loop {
@@ -521,6 +652,7 @@ impl Inner {
             let mut s = lock(&self.state);
             s.tried = Some(Err(e.clone()));
             s.over = true;
+            s.down.get_or_insert_with(Instant::now);
             s.closed
         };
         self.changed.notify_all();
@@ -553,6 +685,8 @@ impl Inner {
                 o.app
             ))));
         }
+        #[cfg(feature = "testing")]
+        crate::testing::may_use(&o.home)?;
         let path = home::app_token(&o.home, &o.app);
         let mut refused = None;
         while let Some(token) = self.other_token(&path, refused.as_deref()) {
@@ -757,6 +891,7 @@ impl Inner {
             waiting: Mutex::new(Some(HashMap::new())),
             next: AtomicU64::new(1),
             reader: OnceLock::new(),
+            room: AtomicBool::new(false),
             over,
         });
         let (me, c) = (self.clone(), conn.clone());
@@ -785,10 +920,13 @@ impl Inner {
         for t in tracks {
             self.go_on(&conn, &t);
         }
+        self.tasks.back(&conn);
+        self.prompts.back(&conn);
         if conn.alive() {
             let mut state = lock(&self.state);
             state.tried = Some(Ok(()));
             state.over = true;
+            state.down = None;
             drop(state);
             self.changed.notify_all();
             up();
@@ -810,6 +948,7 @@ impl Inner {
                 ws::PING => drop(conn.send(ws::PONG, &data)),
                 ws::CLOSE => {
                     self.stopped.store(says_stopped(&data), Ordering::SeqCst);
+                    conn.room.store(says_restart(&data), Ordering::SeqCst);
                     break;
                 }
                 _ => {}
@@ -822,8 +961,8 @@ impl Inner {
             let answer = v["id"]
                 .as_u64()
                 .and_then(|id| lock(&conn.waiting).as_mut()?.remove(&id));
-            if let Some(tx) = answer {
-                let _ = tx.send(answer_of(v));
+            if let Some(take) = answer {
+                take(answer_of(v));
             }
             return;
         };
@@ -866,7 +1005,10 @@ impl Inner {
                     );
                 }
             }
-            _ => {}
+            _ => {
+                self.tasks.event(conn, &method, &params);
+                self.prompts.event(&method, &params);
+            }
         }
         let listeners = lock(&self.on_event).clone();
         for f in listeners {
