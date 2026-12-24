@@ -644,7 +644,7 @@ test("the user allows a change", async () => {
 ```
 
 - From `startTestDaemon` on, `connect` finds this daemon and no other, also in programs that the test starts. After `close` it finds none. A test daemon never starts at login.
-- `agent` returns a text, or data for a schema. It is told all that the task has: `system`, `model`, `folder`, `readOnly`, the prompts before it, and by `signal` that it was cancelled. A text for a schema is taken as JSON: for `z.string()` return `'"a"'`.
+- `agent` returns a text, or data for a schema. It is told all that the task has: `system`, `model`, `folder`, `readOnly`, the prompts before it, and by `signal` that it was cancelled. A text for a schema is taken as JSON: for `z.string()` return `'"a"'`. With a schema for an object, `claude` shows what it writes only at the end, as the real one does.
 - To see how your app takes a failure, throw one: `throw new DaepilotError("agent_limit", "resets at 3 pm")`. `startTestDaemon({ loggedIn: false })` is a user who isn't logged in.
 - `startTestDaemon({ agents: ["claude", "droid"] })` has two agents, and your function plays both: `droid` is a `loose` one that does no `readOnly`, `copilot` is `strict` when it only answers. With `agents: []` there is none; a `PATH` in `env` hides none.
 - `daemon.consent = "deny"` is a user who says no, `"wait"` one who takes their time: the question stays until it is `"allow"` or `"deny"`. `daemon.asked` holds what they were asked.

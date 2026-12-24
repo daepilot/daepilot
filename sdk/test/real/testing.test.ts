@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, test } from "node:test";
 import { promisify } from "node:util";
-import { connect, DaepilotError, type Daepilot } from "../../src/index.ts";
+import { connect, DaepilotError, type Daepilot, type RunOptions } from "../../src/index.ts";
 import { startTestDaemon, type TestDaemon, type TestDaemonOptions, type Turn } from "../../src/testing.ts";
 import { program, until } from "./site.ts";
 
@@ -144,6 +144,37 @@ test("a task that may only read: what else the agent wants is refused, and the u
   assert.equal(read.at(-1)!.readOnly, true);
   await assert.rejects(answer(daepilot, "x", { ...loose, agent: "droid" }), { kind: "unsupported", message: /change files/ });
   await assert.rejects(answer(daepilot, "x", { readOnly: true }), { kind: "invalid", message: /readOnly/ });
+});
+
+test("data of `claude` comes at once, at the end, as with the real one", async () => {
+  const daemon = await start({
+    agents: ["claude", "copilot"],
+    agent: async ({ say, use, folder }) => {
+      if (folder) {
+        say("Let me see.");
+        await use("Write", { file_path: "a", content: "b" });
+      }
+      for (const piece of ['{"all"', ":[1", ",2]}"]) {
+        say(piece);
+        await new Promise((done) => setTimeout(done, 100));
+      }
+    },
+  });
+  const daepilot = await app({ grants: ["run", "folder", "process"] });
+  daepilot.approvals.onRequested(({ id }) => void daepilot.approvals.answer(id, "allow"));
+  const heard = async (options: RunOptions & { schema?: object }) => {
+    const task = await daepilot.run("x", options);
+    const all: string[] = [];
+    task.onText((text) => all.push(text));
+    await task.result();
+    return all;
+  };
+  const schema = { type: "object", properties: { all: { type: "array" } } };
+  const data = '{"all":[1,2]}';
+  assert.deepEqual(await heard({ schema }), [data]);
+  assert.deepEqual(await heard({ schema, folder: daemon.folder }), ["Let me see.", data]);
+  assert.equal((await heard({})).length, 3);
+  assert.equal((await heard({ schema, agent: "copilot" })).length, 3);
 });
 
 test("a user who takes their time", async () => {

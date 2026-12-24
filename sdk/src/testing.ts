@@ -56,7 +56,10 @@ export interface Turn {
   readOnly: boolean;
   /** Aborted when the task was cancelled, or the daemon is gone. */
   signal: AbortSignal;
-  /** Writes a piece of the answer. */
+  /**
+   * Writes a piece of the answer. The app sees it at once, but data for a schema with an object (as from `z.object`)
+   * only at the end when the agent is `claude`: the real one doesn't show it before either.
+   */
   say(text: string): void;
   /**
    * Asks to use a tool, `Write` or `Bash` for example, and tells whether it may. Nothing is done: the test does what
@@ -297,11 +300,16 @@ export class TestDaemon {
     for (;;) {
       const { message } = await line.take();
       line.put({ type: "system", subtype: "init", tools, mcp_servers: [], permissionMode: "default" });
-      const write = (text: string, anew: boolean) => {
+      const stream = (text: string, anew: boolean) => {
         if (anew) line.put({ type: "stream_event", event: { type: "message_start" } });
         line.put({ type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text } } });
       };
+      // Data it gives with a tool, so none of it is seen before the end. What it says before another tool is no data.
+      let unseen = "";
+      const write = own ? (text: string, anew: boolean) => void (unseen = anew ? text : unseen + text) : stream;
       const ask = async (id: string, name: string, input: object) => {
+        if (unseen) stream(unseen, true);
+        unseen = "";
         line.put({ type: "assistant", message: { content: [{ type: "tool_use", id, name, input }] } });
         const request = { subtype: "can_use_tool", tool_name: name, input, tool_use_id: id };
         const { response } = await line.ask(id, { type: "control_request", request_id: id, request });
