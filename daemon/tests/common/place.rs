@@ -61,7 +61,7 @@ impl Place {
         }
         #[cfg(target_os = "macos")]
         assert!(
-            Command::new("codesign")
+            Command::new("/usr/bin/codesign")
                 .args(["-f", "-s", "-"])
                 .arg(&path)
                 .status()
