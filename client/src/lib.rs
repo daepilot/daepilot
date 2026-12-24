@@ -325,7 +325,8 @@ impl Client {
 
     /// Gives the user's agent a task: a prompt alone, or a `TaskRun` with more. Needs the grant `run`, for one in a
     /// folder `folder` too. This and all about tasks waits for a connection, for a minute at most. A `loose` agent
-    /// takes as long as the user does to say yes.
+    /// takes as long as the user does to say yes. One that is `read_only` is `unknown_method` to a daemon that is
+    /// older than that: nothing runs.
     pub fn run(&self, what: impl Into<TaskRun>) -> Result<Task, Error> {
         let mut what = what.into();
         what.folder = what.folder.map(full).transpose()?;
@@ -337,9 +338,12 @@ impl Client {
             }
             answer
         };
-        let one: task::One = self
-            .inner
-            .ask("task.run", json!(what), Duration::MAX, take)?;
+        let method = if what.read_only {
+            "task.runReadOnly"
+        } else {
+            "task.run"
+        };
+        let one: task::One = self.inner.ask(method, json!(what), Duration::MAX, take)?;
         Ok(self.task(&one.task.id))
     }
 

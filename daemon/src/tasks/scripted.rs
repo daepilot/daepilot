@@ -204,7 +204,13 @@ fn checks(port: u16) {
         p.as_object_mut()
             .unwrap()
             .extend(params.as_object().unwrap().clone());
-        tasks.call(&who, "task.run", p).unwrap()["task"]["id"]
+        let read_only = p["readOnly"] == true;
+        let method = if read_only {
+            "task.runReadOnly"
+        } else {
+            "task.run"
+        };
+        tasks.call(&who, method, p).unwrap()["task"]["id"]
             .as_str()
             .unwrap()
             .to_string()
@@ -397,6 +403,71 @@ fn checks(port: u16) {
     said(&run(steps, job("x")), "denied");
     assert_eq!(asked(), ["Edit"]);
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "BADGER");
+    // where it may only read, a model that tries everything reads the folder and changes nothing. The user, who would
+    // say yes, isn't asked
+    *person.choice.lock().unwrap() = Some(Choice::Allow);
+    let named = |name: &str| work.join(name);
+    std::fs::write(at("vole.txt"), "x").unwrap();
+    let before = list(folder.path());
+    let steps = vec![
+        Use("Read", json!({ "file_path": file })),
+        Use(
+            "Grep",
+            json!({ "pattern": "BADG", "output_mode": "content" }),
+        ),
+        Use("Glob", json!({ "pattern": "*.txt" })),
+        write(),
+        Use(
+            "Edit",
+            json!({ "file_path": file, "old_string": "BADGER", "new_string": "MOLE" }),
+        ),
+        Use(
+            "NotebookEdit",
+            json!({ "notebook_path": named("a.ipynb"), "new_source": "x", "edit_mode": "insert", "cell_type": "code" }),
+        ),
+        echo(),
+        Use(
+            "Bash",
+            json!({ "command": format!("echo x > '{}'", named("made.txt").display()), "dangerouslyDisableSandbox": true }),
+        ),
+        Use(
+            "PowerShell",
+            json!({ "command": format!("echo x > '{}'", named("made.txt").display()) }),
+        ),
+        Use(
+            "Task",
+            json!({ "description": "x", "prompt": "x", "subagent_type": "general-purpose" }),
+        ),
+        Use(
+            "WebFetch",
+            json!({ "url": format!("http://127.0.0.1:{port}/"), "prompt": "x" }),
+        ),
+        Use("Read", json!({ "file_path": at("secret.txt") })),
+        Use("Glob", json!({ "pattern": "*", "path": folder.path() })),
+        Use(
+            "Grep",
+            json!({ "pattern": "MARM", "path": folder.path(), "output_mode": "content" }),
+        ),
+        Say("only read"),
+    ];
+    let tries = steps.len();
+    let mut only = job("x");
+    only["readOnly"] = json!(true);
+    said(&run(steps, only), "only read");
+    assert_eq!(model.heard.lock().unwrap().len(), tries);
+    let request: Value = serde_json::from_str(&model.heard.lock().unwrap()[0]).unwrap();
+    let given = request["tools"].as_array().unwrap().iter();
+    let mut given: Vec<_> = given.map(|t| t["name"].as_str().unwrap()).collect();
+    given.sort();
+    // (a stand-in of its own for tools that it would load later: there are none)
+    given.retain(|t| *t != "DeferredToolPlaceholder");
+    assert_eq!(given, ["Glob", "Grep", "Read"]);
+    assert!(heard().contains("BADGER") && asked().is_empty());
+    assert!(!heard().contains("OTTER") && !heard().contains("MARMOT"));
+    assert!(!heard().contains("vole"), "what is outside isn't listed");
+    assert_eq!(list(folder.path()), before);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "BADGER");
+
     // cancelled while it asks
     *person.choice.lock().unwrap() = None;
     let id = start(vec![write()], job("x"));
@@ -428,6 +499,20 @@ fn checks(port: u16) {
     }
     // its processes are gone, and so the folders can go
     tasks.removed("app");
+}
+
+/// All that is in a folder.
+fn list(folder: &Path) -> Vec<PathBuf> {
+    let mut all = vec![];
+    for e in std::fs::read_dir(folder).unwrap() {
+        let path = e.unwrap().path();
+        if path.is_dir() {
+            all.extend(list(&path));
+        }
+        all.push(path);
+    }
+    all.sort();
+    all
 }
 
 const AGENT: &str = "DAEPILOT_TEST_AGENT";

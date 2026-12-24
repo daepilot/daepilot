@@ -2,7 +2,7 @@
 //! rest of the daemon. The program is this test binary, started again on its `agent` test.
 
 use super::acp::{self, Acp, Login};
-use super::agent::{Agent, Answer, Held, Job, Run};
+use super::agent::{Agent, Answer, Held, Job, Run, Work};
 use crate::module::{Answering, Approver, Consent, Ctx, Outbox, Question};
 use daepilot_protocol::{ApprovalAsk, Choice, ErrorKind, Failure, Grant};
 use serde_json::{Value, json};
@@ -85,8 +85,11 @@ impl<A: Agent> Agent for Fake<A> {
         c.extend(self.1.iter().map(|s| s.to_string()));
         Some(c)
     }
-    fn held(&self, folder: bool) -> Held {
-        self.0.held(folder)
+    fn held(&self, work: Work) -> Held {
+        self.0.held(work)
+    }
+    fn forks(&self) -> bool {
+        self.0.forks()
     }
     fn oldest(&self) -> &'static str {
         self.0.oldest()
@@ -112,8 +115,11 @@ impl<A: Agent> Agent for Missing<A> {
     fn command(&self) -> Option<Vec<String>> {
         None
     }
-    fn held(&self, folder: bool) -> Held {
-        self.0.held(folder)
+    fn held(&self, work: Work) -> Held {
+        self.0.held(work)
+    }
+    fn forks(&self) -> bool {
+        self.0.forks()
     }
     fn logged_in(&self, _: &[String]) -> Option<bool> {
         None

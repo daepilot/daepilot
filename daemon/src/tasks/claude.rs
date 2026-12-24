@@ -8,8 +8,9 @@
 //!   switched off
 //! - an `ask` rule for every tool: without it, commands it takes for harmless (`echo`, `ls`) run unasked
 //! - `--restricted` keeps the file tools in the folder, through links too
+//! - for a task that may only read, `--tools` leaves only those that do; the others are denied, and refused if it asks
 
-use super::agent::{ASKED, Agent, Answer, Held, Job, Run, Silence, TICK, converse, failure};
+use super::agent::{ASKED, Agent, Answer, Held, Job, Run, Silence, TICK, Work, converse, failure};
 use super::child::{self, Child, Input, Next};
 use super::find;
 use daepilot_protocol::{ErrorKind, Failure};
@@ -21,7 +22,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-const TOOLS: [&str; 8] = [
+const TOOLS: &[&str] = &[
     "Read",
     "Glob",
     "Grep",
@@ -31,8 +32,13 @@ const TOOLS: [&str; 8] = [
     "Bash",
     "PowerShell",
 ];
+/// Those that only read. They come first in `TOOLS`.
+const READS: usize = 3;
 /// The tool it answers a schema with; it does nothing.
 const ANSWER: &str = "StructuredOutput";
+/// What it is told when it may not.
+const NO: &str = "The user didn't allow this.";
+const ONLY_READS: &str = "This task may only read, and only in its folder.";
 
 pub struct Claude;
 
@@ -49,7 +55,7 @@ impl Agent for Claude {
         find::command("claude", &[".claude/local"])
     }
 
-    fn held(&self, _folder: bool) -> Held {
+    fn held(&self, _work: Work) -> Held {
         Held::Strict
     }
 
@@ -95,17 +101,19 @@ impl Agent for Claude {
     }
 }
 
+/// The tools a task has, and those it hasn't.
+fn tools(job: &Job) -> (&'static [&'static str], &'static [&'static str]) {
+    TOOLS.split_at(match job.work() {
+        Work::Answers => 0,
+        Work::ReadOnly => READS,
+        Work::Folder => TOOLS.len(),
+    })
+}
+
 fn args(job: &Job, session: &str) -> Vec<String> {
-    let rules = match job.folder {
-        Some(_) => json!({ "ask": TOOLS }),
-        None => json!({ "deny": TOOLS }),
-    };
-    let tools = if job.folder.is_some() {
-        TOOLS.join(",")
-    } else {
-        String::new()
-    };
-    let settings = json!({ "permissions": rules }).to_string();
+    let (given, kept) = tools(job);
+    let tools = given.join(",");
+    let settings = json!({ "permissions": { "ask": given, "deny": kept } }).to_string();
     let fixed = "-p --verbose --include-partial-messages --input-format stream-json --output-format stream-json \
                  --strict-mcp-config --safe-mode --restricted --disable-slash-commands --permission-mode manual \
                  --permission-prompt-tool stdio --system-prompt-snapshot off";
@@ -255,11 +263,7 @@ impl Talk<'_> {
             let one = |t: &Value| t.as_str().or(t["name"].as_str()).unwrap_or("?").to_string();
             v.as_array().into_iter().flatten().map(one).collect()
         };
-        let given: &[&str] = if self.job.folder.is_some() {
-            &TOOLS
-        } else {
-            &[]
-        };
+        let (given, _) = tools(self.job);
         let mut extra = names(&init["tools"]);
         extra.retain(|t| t != ANSWER && !given.contains(&t.as_str()));
         extra.extend(names(&init["mcp_servers"]));
@@ -302,16 +306,20 @@ impl Talk<'_> {
         let id = text(&v["request"]["tool_use_id"]);
         let given = v["request"]["input"].clone();
         let (asks, input) = (self.asks.clone(), self.child.input.clone());
+        let no = if self.job.read_only { ONLY_READS } else { NO };
         let folder = self
             .job
             .folder
             .as_ref()
-            .filter(|_| TOOLS.contains(&tool.as_str()));
+            .filter(|_| tools(self.job).0.contains(&tool.as_str()));
         let Some(folder) = folder else {
-            return answer(&input, &asks, &request, &id, given, false);
+            return answer(&input, &asks, &request, &id, given, Err(no));
         };
         if reads_inside(&tool, &given, folder) && spares(&tool, &given, folder, &self.job.home) {
-            return answer(&input, &asks, &request, &id, given, true);
+            return answer(&input, &asks, &request, &id, given, Ok(()));
+        }
+        if self.job.read_only {
+            return answer(&input, &asks, &request, &id, given, Err(no));
         }
         asks.open.fetch_add(1, Ordering::SeqCst);
         let answered = self.run.ask(&tool, given.clone());
@@ -322,6 +330,7 @@ impl Talk<'_> {
             };
             let yes = answered(&still);
             if still() {
+                let yes = if yes { Ok(()) } else { Err(no) };
                 answer(&input, &asks, &request, &id, given, yes);
             }
             asks.open.fetch_sub(1, Ordering::SeqCst);
@@ -370,12 +379,21 @@ impl Talk<'_> {
     }
 }
 
-fn answer(input: &Input, asks: &Asks, request: &str, id: &str, given: Value, yes: bool) {
-    let response = if yes {
-        asks.agreed.lock().unwrap().insert(id.into());
-        json!({ "behavior": "allow", "updatedInput": given })
-    } else {
-        json!({ "behavior": "deny", "message": "The user didn't allow this." })
+/// `may`: or why not, in words for the model.
+fn answer(
+    input: &Input,
+    asks: &Asks,
+    request: &str,
+    id: &str,
+    given: Value,
+    may: Result<(), &str>,
+) {
+    let response = match may {
+        Ok(()) => {
+            asks.agreed.lock().unwrap().insert(id.into());
+            json!({ "behavior": "allow", "updatedInput": given })
+        }
+        Err(why) => json!({ "behavior": "deny", "message": why }),
     };
     let response = json!({ "subtype": "success", "request_id": request, "response": response });
     input.line(&json!({ "type": "control_response", "response": response }));

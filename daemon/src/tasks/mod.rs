@@ -19,12 +19,14 @@ mod store;
 mod tests;
 mod usage;
 
-use crate::module::{Approver, Caller, Ctx, Method, Module, Outbox};
+use crate::module::{Answering, Approver, Caller, Ctx, Method, Module, Outbox};
 use crate::safe::{self, now_ms as now};
 pub use find::only_in;
 
-use agent::{Agent, Answer, Held, Job, Run};
-use daepilot_protocol::{AgentInfo, ErrorKind, Failure, Grant, Hold, Task, TaskRun, TaskState};
+use agent::{Agent, Answer, Held, Job, Run, Work};
+use daepilot_protocol::{
+    AgentInfo, ApprovalAsk, Choice, ErrorKind, Failure, Grant, Hold, Task, TaskRun, TaskState,
+};
 use loose::Loose;
 use schema::Schema;
 use serde::Deserialize;
@@ -58,6 +60,7 @@ const ALL_MAX: usize = 100;
 const METHODS: &[Method] = &[
     ("agent.list", Some(Grant::Run)),
     ("task.run", Some(Grant::Run)),
+    ("task.runReadOnly", Some(Grant::Run)),
     ("task.get", Some(Grant::Run)),
     ("task.list", Some(Grant::Run)),
     ("task.cancel", Some(Grant::Run)),
@@ -111,6 +114,16 @@ struct Entry {
     /// while it is queued
     job: Option<Box<Job>>,
     run: Arc<Run>,
+}
+
+/// Stands where the person does for a task that may only read.
+struct Refuses;
+
+impl Approver for Refuses {
+    fn ask(&self, _app: &str, _task: &str, _ask: ApprovalAsk) -> Answering {
+        Box::new(|_| Choice::Deny)
+    }
+    fn continues(&self, _app: &str, _task: &str, _before: &str) {}
 }
 
 impl State {
@@ -279,8 +292,8 @@ impl Tasks {
             let known = || before.iter().find(|b| b.id == a.id())?.version.clone();
             let version = version.or_else(|| command.as_ref().and_then(|_| known()));
             let old = version.as_ref().is_some_and(|v| find::older(v, a.oldest()));
-            let way = |folder| {
-                let mut way = a.held(folder).way();
+            let way = |work| {
+                let mut way = a.held(work).way();
                 if old && way.hold != Hold::No {
                     way.hold = Hold::No;
                     way.why = Some(format!("It is older than {}.", a.oldest()));
@@ -293,8 +306,10 @@ impl Tasks {
                 installed: command.is_some(),
                 version,
                 logged_in,
-                answers: way(false),
-                folder: way(true),
+                answers: way(Work::Answers),
+                folder: way(Work::Folder),
+                read_only: way(Work::ReadOnly),
+                forks: a.forks(),
             }
         };
         thread::scope(|s| {
@@ -308,12 +323,12 @@ impl Tasks {
     }
 
     /// The agent for a task: the one that is named, else the first installed one that does it strictly.
-    fn pick(&self, named: Option<&str>, folder: bool) -> Result<&dyn Agent, Failure> {
+    fn pick(&self, named: Option<&str>, work: Work) -> Result<&dyn Agent, Failure> {
         let missing = |words: String| Failure::new(ErrorKind::AgentMissing, words);
         if let Some(id) = named {
             let agent = self.agents.iter().find(|a| a.id() == id);
             let agent = agent.ok_or_else(|| Failure::invalid(format!("agent: unknown: {id}")))?;
-            if let Held::No(why) = agent.held(folder) {
+            if let Held::No(why) = agent.held(work) {
                 let words = format!("{} can't do this: {why}", agent.name());
                 return Err(Failure::new(ErrorKind::Unsupported, words));
             }
@@ -326,7 +341,7 @@ impl Tasks {
             .agents
             .iter()
             .map(|a| a.as_ref())
-            .filter(|a| a.held(folder) == Held::Strict)
+            .filter(|a| a.held(work) == Held::Strict)
             .collect();
         able.iter()
             .find(|a| a.command().is_some())
@@ -342,8 +357,8 @@ impl Tasks {
 
     /// Whether this app may give this agent a task: one that isn't held to all of it needs the app's `loose`.
     /// True: and the user must have agreed.
-    fn needs_yes(agent: &dyn Agent, folder: bool, loose: bool) -> Result<bool, Failure> {
-        match agent.held(folder) {
+    fn needs_yes(agent: &dyn Agent, work: Work, loose: bool) -> Result<bool, Failure> {
+        match agent.held(work) {
             Held::Strict => Ok(false),
             Held::Loose(..) if loose => Ok(true),
             Held::Loose(why, _) | Held::No(why) => Err(Failure::new(
@@ -387,8 +402,14 @@ impl Tasks {
                 }
                 Some(f)
             }
+            None if ask.read_only => {
+                return Err(Failure::invalid(
+                    "readOnly: a task without a folder reads nothing",
+                ));
+            }
             None => None,
         };
+        let work = Work::of(folder.is_some(), ask.read_only);
         if let Some(m) = &ask.model {
             check_model(m)?;
         }
@@ -409,8 +430,8 @@ impl Tasks {
                 "agent: this conversation is with {agent}"
             )));
         }
-        let agent = self.pick(named.as_deref(), folder.is_some())?;
-        if Tasks::needs_yes(agent, folder.is_some(), ask.loose)? {
+        let agent = self.pick(named.as_deref(), work)?;
+        if Tasks::needs_yes(agent, work, ask.loose)? {
             self.loose.ask(&self.store, who, agent)?;
         }
         let agent = agent.id();
@@ -442,6 +463,7 @@ impl Tasks {
             model: ask.model.or_else(|| talk.as_ref()?.model.clone()),
             schema,
             folder,
+            read_only: ask.read_only,
             home: claude::plain(&self.store.home().map_err(Failure::internal)?),
             empty: self.store.empty(&who.app).map_err(Failure::internal)?,
             files: self.store.files(&who.app, &id).map_err(Failure::internal)?,
@@ -452,6 +474,11 @@ impl Tasks {
         if let Some(before) = &ask.continues {
             self.approver.continues(&who.app, &id, before);
         }
+        // whatever its agent asks for, nobody is asked
+        let approver = match work {
+            Work::ReadOnly => Arc::new(Refuses),
+            _ => self.approver.clone(),
+        };
         st.count += 1;
         let task = Task {
             id: id.clone(),
@@ -477,7 +504,7 @@ impl Tasks {
             first: ask.first,
             needs,
             job: Some(job),
-            run: Run::new(&who.app, &id, self.out.clone(), self.approver.clone()),
+            run: Run::new(&who.app, &id, self.out.clone(), approver),
         };
         self.tell(&entry);
         st.entries.insert(id.clone(), entry);
@@ -560,9 +587,9 @@ impl Tasks {
     }
 
     fn work(&self, agent: &str, job: &Job, run: &Arc<Run>) -> Result<Answer, Failure> {
-        let agent = self.pick(Some(agent), job.folder.is_some())?;
+        let agent = self.pick(Some(agent), job.work())?;
         // (an agent may have become less strict while the task waited)
-        if Tasks::needs_yes(agent, job.folder.is_some(), job.loose)?
+        if Tasks::needs_yes(agent, job.work(), job.loose)?
             && !self.loose.agreed(&self.store, &run.app, agent)
         {
             let words = "the user didn't agree to this agent";
@@ -794,7 +821,10 @@ impl Module for Tasks {
     }
 
     fn slow(&self, method: &str) -> bool {
-        matches!(method, "agent.list" | "task.run" | "task.get")
+        matches!(
+            method,
+            "agent.list" | "task.run" | "task.runReadOnly" | "task.get"
+        )
     }
 
     fn call(&self, who: &Caller, method: &str, params: Value) -> Result<Value, Failure> {
@@ -807,7 +837,20 @@ impl Module for Tasks {
             "task.stop" => self.stop_any(&safe::params::<Get>(params)?.id),
             "task.usage" => Ok(json!({ "usage": self.used() })),
             "agent.list" => Ok(json!({ "agents": self.agents() })),
-            "task.run" => self.start(who, safe::params(params)?).map(task),
+            "task.run" => {
+                let ask: TaskRun = safe::params(params)?;
+                if ask.read_only {
+                    return Err(Failure::invalid(
+                        "readOnly: ask for it with task.runReadOnly, which an older daemon refuses",
+                    ));
+                }
+                self.start(who, ask).map(task)
+            }
+            "task.runReadOnly" => {
+                let mut ask: TaskRun = safe::params(params)?;
+                ask.read_only = true;
+                self.start(who, ask).map(task)
+            }
             "task.get" => {
                 let p: Get = safe::params(params)?;
                 let wait = Duration::from_millis(p.wait_ms.unwrap_or(0).min(WAIT_MAX_MS));

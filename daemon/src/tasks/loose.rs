@@ -1,7 +1,7 @@
 //! What the user agreed to for agents that can't be held to all a task promises: once per app and agent, in a system
 //! dialog that says what the agent may do. Kept in the app's folder, so it goes with the app.
 
-use super::agent::{Agent, Held};
+use super::agent::{Agent, Held, Work};
 use super::store::Store;
 use crate::module::{Caller, Ctx, Question};
 use crate::safe;
@@ -34,11 +34,15 @@ struct State {
 fn risks(agent: &dyn Agent) -> [String; 2] {
     let (mut en, mut ko) = (vec![], vec![]);
     let ways = [
-        (false, "When it only answers:", "답만 할 때:"),
-        (true, "When it works in a folder:", "폴더에서 일할 때:"),
+        (Work::Answers, "When it only answers:", "답만 할 때:"),
+        (
+            Work::Folder,
+            "When it works in a folder:",
+            "폴더에서 일할 때:",
+        ),
     ];
-    for (folder, title, title_ko) in ways {
-        if let Held::Loose(e, k) = agent.held(folder) {
+    for (work, title, title_ko) in ways {
+        if let Held::Loose(e, k) = agent.held(work) {
             en.push(format!("{title} {e}"));
             ko.push(format!("{title_ko} {k}"));
         }

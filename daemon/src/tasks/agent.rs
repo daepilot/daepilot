@@ -20,6 +20,17 @@ pub const TICK: Duration = Duration::from_millis(500);
 /// How long an agent has to say its version, or whether it is logged in.
 pub const ASKED: Duration = Duration::from_secs(8);
 
+/// The kinds of tasks, by what the agent may do in them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Work {
+    /// it only answers
+    Answers,
+    /// it reads in a folder, and nobody is asked for more
+    ReadOnly,
+    /// it reads in a folder, and asks before the rest
+    Folder,
+}
+
 /// How far an agent can be held to a kind of task.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Held {
@@ -28,6 +39,16 @@ pub enum Held {
     Loose(&'static str, &'static str),
     /// why it can't do it at all
     No(&'static str),
+}
+
+impl Work {
+    pub fn of(folder: bool, read_only: bool) -> Work {
+        match (folder, read_only) {
+            (false, _) => Work::Answers,
+            (true, true) => Work::ReadOnly,
+            (true, false) => Work::Folder,
+        }
+    }
 }
 
 impl Held {
@@ -49,8 +70,13 @@ pub trait Agent: Send + Sync {
     fn name(&self) -> &'static str;
     /// The argv prefix that starts it. None: not installed.
     fn command(&self) -> Option<Vec<String>>;
-    /// How far it is held to a task that only answers, or to one with a folder.
-    fn held(&self, folder: bool) -> Held;
+    /// How far it is held to such a task. The user agrees to `Loose` for all kinds at once, and isn't told of
+    /// `ReadOnly`: there it is as for `Folder`, or doesn't do it.
+    fn held(&self, work: Work) -> Held;
+    /// Whether two tasks can go on from the same one, neither knowing of the other.
+    fn forks(&self) -> bool {
+        true
+    }
     /// The version from which on that is so. An older one is given nothing.
     fn oldest(&self) -> &'static str {
         "0.0.0"
@@ -75,6 +101,8 @@ pub struct Job {
     pub schema: Option<Schema>,
     /// where it may work; None = it only answers
     pub folder: Option<PathBuf>,
+    /// it may only read there
+    pub read_only: bool,
     /// the daemon's own, with nothing in it for an agent
     pub home: PathBuf,
     /// an empty folder to answer in
@@ -90,6 +118,10 @@ pub struct Job {
 }
 
 impl Job {
+    pub fn work(&self) -> Work {
+        Work::of(self.folder.is_some(), self.read_only)
+    }
+
     /// The system prompt of a task that only answers.
     pub fn answering(&self) -> &str {
         self.system.as_deref().unwrap_or(ANSWERING)

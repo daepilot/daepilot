@@ -28,6 +28,7 @@ struct Job {
     app: String,
     task: Task,
     folder: Option<String>,
+    read_only: bool,
     /// the whole conversation's, its own last
     prompts: Vec<String>,
     /// tools that got a yes for the whole conversation
@@ -47,7 +48,9 @@ impl Tasks {
             version: Some("9.8.7".into()),
             logged_in: Some(true),
             answers: strict.clone(),
-            folder: strict,
+            folder: strict.clone(),
+            read_only: strict,
+            forks: true,
         };
         Tasks(Arc::new(Held {
             script,
@@ -77,6 +80,7 @@ impl Tasks {
     fn pick(&self, ask: &TaskRun) -> Result<(String, Way), Failure> {
         let agents = self.0.agents.lock().unwrap();
         let way = |a: &AgentInfo| match ask.folder {
+            Some(_) if ask.read_only => a.read_only.clone(),
             Some(_) => a.folder.clone(),
             None => a.answers.clone(),
         };
@@ -121,8 +125,14 @@ impl Shared {
         let held = &self.tasks.0;
         match method {
             "agent.list" => Ok(json!({ "agents": *held.agents.lock().unwrap() })),
-            "task.run" => {
-                let ask = serde_json::from_value(p.clone()).map_err(Failure::invalid)?;
+            "task.run" | "task.runReadOnly" => {
+                let mut ask: TaskRun =
+                    serde_json::from_value(p.clone()).map_err(Failure::invalid)?;
+                if method == "task.runReadOnly" {
+                    ask.read_only = true;
+                } else if ask.read_only {
+                    return Err(Failure::invalid("readOnly: only with task.runReadOnly"));
+                }
                 Ok(json!({ "task": self.run(app, ask)? }))
             }
             "task.list" => {
@@ -178,6 +188,10 @@ impl Shared {
                 return Err(Failure::invalid(format!("folder: not one: {folder}")));
             }
         }
+        if ask.read_only && ask.folder.is_none() {
+            let why = "readOnly: a task without a folder reads nothing";
+            return Err(Failure::invalid(why));
+        }
         let held = &self.tasks.0;
         let (mut prompts, mut always) = (vec![], HashSet::new());
         if let Some(id) = &ask.continues {
@@ -214,6 +228,7 @@ impl Shared {
                 error: None,
             },
             folder: ask.folder.clone(),
+            read_only: ask.read_only,
             prompts,
             always,
         };
@@ -294,6 +309,7 @@ impl Stage for Live {
             let may = match tool {
                 _ if job.folder.is_none() => Some(false),
                 "Read" | "Glob" | "Grep" => Some(true),
+                _ if job.read_only => Some(false),
                 _ => job.always.contains(tool).then_some(true),
             };
             (job.app.clone(), may)

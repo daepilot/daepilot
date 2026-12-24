@@ -273,7 +273,9 @@ pub fn agent(id: &str, hold: Hold) -> AgentInfo {
         version: Some("1.0.0".into()),
         logged_in: Some(true),
         answers: way.clone(),
-        folder: way,
+        folder: way.clone(),
+        read_only: way,
+        forks: true,
     }
 }
 
