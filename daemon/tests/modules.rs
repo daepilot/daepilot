@@ -4,7 +4,7 @@ mod common;
 
 use common::{Client, Home, MAX, kind, wait_for};
 use daepilot::module::*;
-use daepilot::server::{Daemon, Limits, Modules, Options, serve};
+use daepilot::server::{Daemon, Limits, Modules, Options, files, serve};
 use daepilot_protocol::{ErrorKind, Failure, Grant};
 use serde_json::{Value, json};
 use std::net::{TcpListener, TcpStream};
@@ -561,6 +561,35 @@ fn an_extension_and_a_device() {
     assert_eq!(c.call("dashboard.open", json!({})), kind("forbidden"));
     assert_eq!(x.call("dashboard.open", json!({})), kind("forbidden"));
     assert!(c.call("fake.echo", json!("x".repeat(100_000))).is_ok());
+}
+
+#[test]
+fn one_that_waited_for_its_turn_does_not_undo_a_stop() {
+    let home = Home::new();
+    let begin = || {
+        let modules = |_: Ctx, _: Accept| Modules {
+            all: vec![],
+            extensions: None,
+            devices: None,
+            started: vec![],
+        };
+        let options = Options {
+            consent: Arc::new(Yes::default()),
+            modules: Box::new(modules),
+            limits: Limits::default(),
+        };
+        serve(&home.0, options)
+    };
+    let lock = files::take_lock(&home.0).unwrap();
+    std::thread::scope(|s| {
+        let second = s.spawn(begin);
+        std::thread::sleep(Duration::from_millis(200));
+        std::fs::write(files::stopped_file(&home.0), "").unwrap();
+        drop(lock);
+        assert!(second.join().unwrap().is_err());
+    });
+    // one that is started after it is wanted
+    assert!(begin().is_ok());
 }
 
 #[test]

@@ -332,8 +332,14 @@ pub struct Daemon {
 /// Starts serving `home`: `daemon.json` is there once this returns.
 pub fn serve(home: &Path, options: Options) -> Result<Daemon, Refused> {
     safe::create_dir(home)?;
+    let stopped = files::stopped_file(home);
+    let before = stopped.exists();
     let held = files::take_lock(home)?.ok_or(Refused::Running)?;
-    let _ = std::fs::remove_file(files::stopped_file(home));
+    // two were started, and this one waited while the other was stopped: that was meant for both
+    if stopped.exists() && !before {
+        return Err(Refused::Failed("daepilot was just stopped".into()));
+    }
+    let _ = std::fs::remove_file(stopped);
     #[cfg(unix)]
     if crate::unix::tidy(&files::lock_file(home)).unwrap_or(false) {
         files::log(
