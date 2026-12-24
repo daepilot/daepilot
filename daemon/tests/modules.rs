@@ -587,14 +587,19 @@ fn one_that_waited_for_its_turn_does_not_undo_a_stop() {
         };
         serve(&home.0, options)
     };
-    let lock = files::take_lock(&home.0).unwrap();
-    std::thread::scope(|s| {
-        let second = s.spawn(begin);
-        std::thread::sleep(Duration::from_millis(200));
-        std::fs::write(files::stopped_file(&home.0), "").unwrap();
-        drop(lock);
-        assert!(second.join().unwrap().is_err());
-    });
+    // the second time the file of the stop before is still there when both are started
+    for _ in 0..2 {
+        let lock = files::take_lock(&home.0).unwrap();
+        std::thread::scope(|s| {
+            let second = s.spawn(begin);
+            std::thread::sleep(Duration::from_millis(200));
+            // the first takes that away, and is stopped
+            let _ = std::fs::remove_file(files::stopped_file(&home.0));
+            std::fs::write(files::stopped_file(&home.0), "").unwrap();
+            drop(lock);
+            assert!(second.join().unwrap().is_err());
+        });
+    }
     // one that is started after it is wanted
     assert!(begin().is_ok());
 }

@@ -333,13 +333,14 @@ pub struct Daemon {
 pub fn serve(home: &Path, options: Options) -> Result<Daemon, Refused> {
     safe::create_dir(home)?;
     let stopped = files::stopped_file(home);
-    let before = stopped.exists();
+    let when = || std::fs::metadata(&stopped).and_then(|m| m.modified()).ok();
+    let before = when();
     let held = files::take_lock(home)?.ok_or(Refused::Running)?;
     // two were started, and this one waited while the other was stopped: that was meant for both
-    if stopped.exists() && !before {
+    if when().is_some_and(|now| Some(now) != before) {
         return Err(Refused::Failed("daepilot was just stopped".into()));
     }
-    let _ = std::fs::remove_file(stopped);
+    let _ = std::fs::remove_file(&stopped);
     #[cfg(unix)]
     if crate::unix::tidy(&files::lock_file(home)).unwrap_or(false) {
         files::log(
