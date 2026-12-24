@@ -191,7 +191,7 @@ fn message(server: &Arc<Server>, conn: &Arc<Conn>, text: &str) {
         Err(f) => return no(f),
     };
     if slow {
-        if !conn.slow_begins(module) {
+        if !conn.slow_begins(module, &method) {
             return no(Failure::invalid("too many requests at once"));
         }
         let (s, c, i) = (server.clone(), conn.clone(), id.cloned());

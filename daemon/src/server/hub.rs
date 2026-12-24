@@ -20,6 +20,8 @@ type Answer = Result<Value, Failure>;
 
 /// Calls one connection may have on threads of their own.
 const SLOW_MAX: usize = 256;
+/// As many of them stay free of calls to extensions.
+const SLOW_REST: usize = 64;
 /// What a queued frame costs besides its bytes.
 const FRAME_COST: usize = 64;
 /// Bytes that may wait for a connection before its `hello`.
@@ -157,10 +159,13 @@ impl Conn {
         lock(&self.asked).clear();
     }
 
-    /// Counts a call on a thread of its own. False: there are too many.
-    pub fn slow_begins(&self, module: Option<usize>) -> bool {
+    /// Counts a call on a thread of its own. False: there are too many. `method` is what it calls.
+    pub fn slow_begins(&self, module: Option<usize>, method: &str) -> bool {
         let mut slow = lock(&self.slow);
-        let room = slow.len() < SLOW_MAX;
+        // an extension may leave all its calls waiting: that leaves room for the rest
+        let calls = || slow.iter().filter(|m| **m == module).count();
+        let room =
+            slow.len() < SLOW_MAX && (method != "extension.call" || calls() < SLOW_MAX - SLOW_REST);
         if room {
             slow.push(module);
         }
