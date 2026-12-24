@@ -29,10 +29,11 @@ const BEFORE_HELLO: [&str; 4] = ["daemon.prove", "hello", "app.register", "devic
 const NEW_WORK: [&str; 3] = ["process.start", "task.run", "extension.start"];
 /// They ask the person, do who knows what, or end what kept the daemon from its update: nobody can just call them again,
 /// so that waits until they are answered. For new work too.
-const NOT_TWICE: [&str; 5] = [
+const NOT_TWICE: [&str; 6] = [
     "extension.install",
     "extension.call",
     "remote.enable",
+    "process.stop",
     "process.kill",
     "task.cancel",
 ];

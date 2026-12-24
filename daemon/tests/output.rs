@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const CHILD: &str = "DAEPILOT_TEST_FLOOD";
+const LEAVES: &str = "DAEPILOT_TEST_LEAVES";
 const LINES: usize = 3_000_000; // 9 bytes each: many times what may wait for a connection here
 
 struct Yes;
@@ -215,4 +216,38 @@ fn an_extension_that_emits_fast_loses_nothing() {
     }
     // the extension runs in the home, which can't go before it
     drop(daemon);
+}
+
+/// Not a test: ends soon and leaves something behind.
+#[test]
+fn leaves() {
+    let Ok(what) = std::env::var(LEAVES) else {
+        return;
+    };
+    if what == "first" {
+        let mut left = std::process::Command::new(std::env::current_exe().unwrap());
+        left.args(["--exact", "leaves"]).env(LEAVES, "left");
+        left.spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        std::process::exit(0);
+    }
+    std::thread::sleep(Duration::from_secs(20));
+}
+
+/// Nothing counts as running any more, but whoever stopped it doesn't know yet.
+#[test]
+fn an_update_waits_until_a_stop_is_answered() {
+    let (daemon, home) = start();
+    let mut c = home.app("one", json!(["process"]));
+    let exe = std::env::current_exe().unwrap();
+    let command = json!([exe, "--exact", "leaves", "--nocapture"]);
+    let params = json!({ "name": "a", "command": command, "env": { LEAVES: "first" } });
+    c.call("process.start", params).unwrap();
+    let mut cli = home.cli();
+    cli.call("daemon.stop", json!({ "restart": true })).unwrap();
+    // (what is left holds its output open: it counts for 2 s more)
+    let stop = json!({ "name": "a", "waitMs": 4000 });
+    let stopped = c.call("process.stop", stop).unwrap();
+    assert_eq!(stopped["process"]["treeGone"], true);
+    daemon.wait();
 }
