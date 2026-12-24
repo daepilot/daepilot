@@ -413,6 +413,13 @@ fn the_daemon_asks_a_connection() {
         assert_eq!(c.answer(id), want);
     }
     assert_eq!(c.call("fake.back", json!({})), kind("timeout"));
+    assert_eq!(c.event()["method"], "ask");
+    // an answer nobody can read is one too
+    let id = c.send("fake.back", json!("q"));
+    let ask = c.event();
+    let deep = format!("{}{}", "[".repeat(500), "]".repeat(500));
+    c.send_text(&format!(r#"{{"id":{},"result":{deep}}}"#, ask["id"]));
+    assert_eq!(c.answer(id), kind("invalid"));
 }
 
 #[test]

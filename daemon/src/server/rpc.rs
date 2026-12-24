@@ -9,7 +9,7 @@ use crate::module::{Caller, Kind, Opens, Outbox, Question, Way, Who};
 use crate::{peer, safe};
 use daepilot_protocol::{CLOSE_REMOVED, ErrorKind, Failure, Grant, PROTOCOL};
 use serde::Deserialize;
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, IgnoredAny};
 use serde_json::{Value, json};
 use std::io::{BufReader, Read};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -127,14 +127,32 @@ pub fn speak(server: &Arc<Server>, opens: Opens, way: Way) {
     }
 }
 
+/// What a message is about, also of one that is nested too deeply to be read.
+#[derive(Deserialize)]
+struct Outline {
+    #[serde(default)]
+    id: Value,
+    method: Option<IgnoredAny>,
+}
+
 fn message(server: &Arc<Server>, conn: &Arc<Conn>, text: &str) {
     let refuse = |f: Failure| {
         conn.push(server.hub.answer(&Value::Null, &Err(f)));
     };
-    let mut m = match serde_json::from_str(text) {
+    let mut m = match safe::json(text.as_bytes()) {
         Ok(Value::Object(m)) => m,
         Ok(_) => return refuse(Failure::invalid("a message is one JSON object")),
-        Err(e) => return refuse(Failure::invalid(format!("not JSON: {e}"))),
+        Err(e) => {
+            let why = Err(Failure::invalid(format!("this can't be read: {e}")));
+            // who waits for an answer is told all the same
+            let id = match serde_json::from_str(text) {
+                Ok(Outline { id, method: None }) => return conn.answered(&id, why),
+                Ok(Outline { id, .. }) if id.is_string() || id.is_number() => id,
+                _ => Value::Null,
+            };
+            conn.push(server.hub.answer(&id, &why));
+            return;
+        }
     };
     let id = m.remove("id");
     if id

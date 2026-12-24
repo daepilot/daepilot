@@ -234,6 +234,25 @@ fn what_an_app_may_not_do() {
     assert!(c.call("daemon.status", json!({})).is_ok());
 }
 
+/// Whatever is in it: who asks waits for an answer.
+#[test]
+fn a_request_that_cannot_be_read_is_answered() {
+    let d = run();
+    let mut c = d.home.app("one", json!(["run"]));
+    let deep = format!("{}{}", "[".repeat(500), "]".repeat(500));
+    c.send_text(&format!(
+        r#"{{"jsonrpc":"2.0","id":"x","method":"task.get","params":{deep}}}"#
+    ));
+    let e = c.event();
+    assert_eq!(
+        (&e["id"], &e["error"]["data"]["kind"]),
+        (&json!("x"), &json!("invalid"))
+    );
+    // half of an emoji is no reason to refuse a text
+    c.send_text(r#"{"jsonrpc":"2.0","id":7,"method":"task.get","params":{"id":"a\ud83d"}}"#);
+    assert_eq!(c.answer(7), kind("not_found"));
+}
+
 /// Only what is changed about an app itself ends its connections.
 #[test]
 fn an_app_that_registers_ends_no_connection_of_another() {

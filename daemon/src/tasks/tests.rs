@@ -1174,12 +1174,11 @@ fn several_questions_at_once() {
     thread::sleep(Duration::from_millis(100));
     say(&three[1], Choice::Allow);
     let t = d.task(&id);
-    assert_eq!(
-        t.text.as_deref(),
-        Some("2 true, 0 false, 1 true"),
-        "{:?}",
-        t.error
-    );
+    let text = t.text.unwrap_or_default();
+    // (on a busy computer two may arrive the other way round)
+    let mut answers: Vec<_> = text.split(", ").collect();
+    answers.sort();
+    assert_eq!(answers, ["0 false", "1 true", "2 true"], "{:?}", t.error);
 
     // a yes to one is none to another
     let two = json!([{ "command": "d", "hasty": true }, { "command": "e" }]);

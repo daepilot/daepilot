@@ -5,6 +5,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use daepilot_protocol::Failure;
 pub use daepilot_protocol::{proof, same};
 use serde::{Serialize, de::DeserializeOwned};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::path::Path;
@@ -314,6 +315,38 @@ pub fn read<T: DeserializeOwned>(path: &Path) -> Option<T> {
     serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }
 
+/// JSON as others write it. JavaScript cuts text between the halves of a character, and writes the half that is left as
+/// it is; that isn't text, so it is read as U+FFFD, as everywhere where text becomes bytes.
+pub fn json(bytes: &[u8]) -> serde_json::Result<Value> {
+    serde_json::from_slice(bytes).or_else(|e| serde_json::from_slice(&whole(bytes)).map_err(|_| e))
+}
+
+/// `json` with each half of a surrogate pair that stands alone replaced.
+fn whole(json: &[u8]) -> Vec<u8> {
+    let unit = |at: usize| {
+        let hex = json.get(at..at + 6)?.strip_prefix(b"\\u")?;
+        u16::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()
+    };
+    let mut out = Vec::with_capacity(json.len());
+    let mut at = 0;
+    while let Some(&b) = json.get(at) {
+        let long = match (b, unit(at)) {
+            (b'\\', Some(0xd800..=0xdbff)) if matches!(unit(at + 6), Some(0xdc00..=0xdfff)) => 12,
+            (b'\\', Some(0xd800..=0xdfff)) => {
+                out.extend(b"\\ufffd");
+                at += 6;
+                continue;
+            }
+            // an escaped backslash isn't the start of what follows it
+            (b'\\', _) => 2,
+            _ => 1,
+        };
+        out.extend(json.iter().skip(at).take(long));
+        at += long;
+    }
+    String::from_utf8_lossy(&out).into_owned().into_bytes()
+}
+
 /// Stand-ins for the server, for the tests of approvals, extensions and remote.
 #[cfg(test)]
 pub mod fakes {
@@ -519,6 +552,25 @@ pub mod fakes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn half_a_character_is_read_as_a_mark() {
+        for (json, text) in [
+            (
+                r#""\ud83d\ude00 \u00e9 \\ud83d""#,
+                "\u{1f600} \u{e9} \\ud83d",
+            ),
+            (r#""a\ud83d""#, "a\u{fffd}"),
+            (r#""\ude00\ud83d\ud83d\ude00""#, "\u{fffd}\u{fffd}\u{1f600}"),
+            (r#""\uD83Dx\n\\\udc00\"""#, "\u{fffd}x\n\\\u{fffd}\""),
+        ] {
+            assert_eq!(super::json(json.as_bytes()).unwrap(), text, "{json}");
+        }
+        assert_eq!(super::json(b"\"a\xff\"").unwrap(), "a\u{fffd}");
+        for broken in ["", "{", r#""\ud83d"#, r#""\ud8"#, r#""\x""#] {
+            assert!(super::json(broken.as_bytes()).is_err(), "{broken}");
+        }
+    }
 
     #[test]
     fn tokens_differ_and_compare() {

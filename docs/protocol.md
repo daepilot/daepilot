@@ -12,6 +12,7 @@ All apps share one daemon, and it is as new as the newest of them. So a daemon s
 - Requests go both ways. A client request without an `id` is a notification: no answer.
 - An event is a notification from the daemon: `{"jsonrpc":"2.0","method":"process.output","params":{…}}`.
 - An error carries `data.kind` (`ErrorKind`, snake_case). Clients decide by `kind`, never by the message.
+- What can't be read is answered with `invalid`: with its own `id` when that can be told, as for one nested more than 127 deep, else with null. Half of a surrogate pair (`"\ud83d"`), which JavaScript writes when it cut a text there, is read as U+FFFD.
 - Requests of one connection are handled in order, except slow ones, which answer when they are done.
 - A handshake with an `Origin` header is refused: web pages can't talk to the daemon.
 - A close frame is answered with one, then the socket is closed.

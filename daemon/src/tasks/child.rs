@@ -1,5 +1,7 @@
 //! An agent's process: JSON lines out of it, JSON lines into it, and everything it starts ended with it.
 
+use crate::safe;
+use serde::de::IgnoredAny;
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
@@ -168,7 +170,8 @@ impl Input {
     }
 }
 
-/// Passes on each line that is JSON (what isn't is some program's chatter), up to the end or one longer than `max`.
+/// Passes on each line that is JSON (what isn't is some program's chatter), up to the end, one longer than `max` or one
+/// nested too deeply to be read: it may say what the agent did.
 fn listen(from: impl Read, max: usize, to: &Sender<Value>) {
     let mut from = BufReader::new(from);
     let mut line = vec![];
@@ -180,9 +183,11 @@ fn listen(from: impl Read, max: usize, to: &Sender<Value>) {
         if !n.is_ok_and(|n| 0 < n && n <= max) {
             break;
         }
-        if let Ok(v) = serde_json::from_slice(&line)
-            && to.send(v).is_err()
-        {
+        let over = match safe::json(&line) {
+            Ok(v) => to.send(v).is_err(),
+            Err(_) => serde_json::from_slice::<IgnoredAny>(&line).is_ok(),
+        };
+        if over {
             break;
         }
     }
@@ -348,6 +353,15 @@ mod tests {
         listen(&b"1\nchatter\n22\n[3,3,3,3,3]\n4\n"[..], 8, &tx);
         drop(tx);
         assert_eq!(rx.iter().collect::<Vec<_>>(), [1, 22]);
+    }
+
+    #[test]
+    fn no_line_is_passed_over_because_of_what_is_in_it() {
+        let (tx, rx) = mpsc::channel();
+        let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+        listen(format!("\"a\\ud83d\"\n{deep}\n2\n").as_bytes(), 1000, &tx);
+        drop(tx);
+        assert_eq!(rx.iter().collect::<Vec<_>>(), ["a\u{fffd}"]);
     }
 
     #[test]
