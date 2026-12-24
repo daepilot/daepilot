@@ -18,23 +18,21 @@ mod tree;
 use crate::autostart::{Part, System};
 use crate::module::*;
 use crate::safe;
-use crate::server::files;
+use crate::server::{files, lock};
 use daepilot_protocol::{ErrorKind, Failure, Grant};
 use install::{before, finish, put_back, rename};
 use log::Log;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 const ANSWER: Duration = Duration::from_secs(60);
-/// What one that is about to be ended has to finish.
-const FINISH: Duration = Duration::from_secs(3);
 /// An extension that emits faster than its app reads is held up while this much is on its way to the app, but not for
 /// longer than that: an app that doesn't read at all is dropped by the server.
 const ON_ITS_WAY: usize = 4 * 1024 * 1024;
@@ -58,6 +56,8 @@ struct Times {
     /// the first pause before it is started again; doubled up to 60 of them
     pause: Duration,
     window: Duration,
+    /// what one that is about to be ended has to finish
+    finish: Duration,
 }
 
 /// An installed extension, as the person agreed to it: `extensions/<name>.json`, next to its folder.
@@ -184,8 +184,8 @@ struct State {
     ran: Option<Vec<String>>,
     /// those that start by themselves were started
     begun: bool,
-    /// is stopped only to start again, in another version or with other grants
-    again: Option<String>,
+    /// is stopped only to start again, in another version or with other grants, and whether it ran
+    again: Option<(String, bool)>,
     stopped: bool,
 }
 
@@ -212,7 +212,36 @@ pub struct Extensions {
     at_login: AtomicBool,
     looked: Mutex<Instant>,
     /// held by whoever starts, stops, puts in place or removes one: one at a time
-    ops: Mutex<()>,
+    ops: Turns,
+    /// by app, taken before `ops`: one whose extensions take long to stop holds up mostly itself
+    queues: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+}
+
+/// A lock that is had in the order it was asked for, so nobody who asks again and again keeps others from it.
+#[derive(Default)]
+struct Turns {
+    /// whose turn it is, and the next one's number
+    now: Mutex<(u64, u64)>,
+    over: Condvar,
+}
+
+struct Turn<'a>(&'a Turns);
+
+impl Turns {
+    fn take(&self) -> Turn<'_> {
+        let mut now = lock(&self.now);
+        let mine = now.1;
+        now.1 += 1;
+        drop(self.over.wait_while(now, |now| now.0 != mine));
+        Turn(self)
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        lock(&self.0.now).0 += 1;
+        self.0.over.notify_all();
+    }
 }
 
 fn not_found() -> Failure {
@@ -230,6 +259,7 @@ impl Extensions {
                 settle: secs(60),
                 pause: secs(1),
                 window: secs(300),
+                finish: secs(3),
             },
             Part::system(),
         )
@@ -264,7 +294,8 @@ impl Extensions {
             dir,
             times,
             state: Mutex::new(state),
-            ops: Mutex::default(),
+            ops: Turns::default(),
+            queues: Mutex::default(),
         })
     }
 
@@ -282,7 +313,7 @@ impl Extensions {
             let own = st.all.values().map(|e| &e.record).filter(goes);
             own.map(|r| (r.name.clone(), r.app.clone())).collect()
         };
-        let _op = self.ops.lock().unwrap();
+        let _op = self.ops.take();
         for (name, app) in names {
             // the daemon may have ended while its app was being removed
             if self.most(&app).is_some() {
@@ -290,6 +321,11 @@ impl Extensions {
             }
         }
         self.lock().begun = true;
+    }
+
+    fn queue(&self, who: &Caller) -> Arc<Mutex<()>> {
+        let mut queues = self.queues.lock().unwrap();
+        queues.entry(who.app.clone()).or_default().clone()
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -339,7 +375,11 @@ impl Extensions {
 
     /// `f` stops extension `name` and starts it again: a call waits for that.
     fn again<T>(&self, name: &str, f: impl FnOnce() -> T) -> T {
-        self.lock().again = Some(name.into());
+        {
+            let mut st = self.lock();
+            let ran = st.all.get(name).is_some_and(|e| e.is != Is::Stopped);
+            st.again = Some((name.into(), ran));
+        }
         let done = f();
         self.lock().again = None;
         done
@@ -351,7 +391,7 @@ impl Extensions {
         loop {
             {
                 let mut st = self.lock();
-                let soon = !st.begun || st.again.as_deref() == Some(name);
+                let soon = !st.begun || st.again.as_ref().is_some_and(|(n, _)| n == name);
                 let ext = find(&mut st, who, name)?;
                 // one may be over without this part knowing yet
                 let open = |conn: &&u64| self.ctx.out.is_open(**conn);
@@ -652,7 +692,9 @@ impl Module for Extensions {
             }
             "extension.remove" | "extension.start" | "extension.stop" => {
                 let name = name(params)?;
-                let _op = self.ops.lock().unwrap();
+                let queue = self.queue(who);
+                let _next = queue.lock().unwrap();
+                let _op = self.ops.take();
                 view(&name)?;
                 let by = match who.kind {
                     Kind::Cli => "stopped by the user",
@@ -690,7 +732,12 @@ impl Module for Extensions {
 
     fn makes_room(&self) {
         let st = self.lock();
-        let ran = st.all.iter().filter(|(_, e)| e.is != Is::Stopped);
+        // one may be on its way: to its end, or only to another version
+        let runs = |name: &str, e: &Ext| match &st.again {
+            Some((again, ran)) if again == name => *ran,
+            _ => e.is != Is::Stopped && !e.record.off,
+        };
+        let ran = st.all.iter().filter(|(name, e)| runs(name, e));
         let ran: Vec<&String> = ran.map(|(name, _)| name).collect();
         if !st.all.is_empty() {
             let _ = safe::write(&self.dir.join(RAN), &ran);
@@ -736,7 +783,7 @@ impl Module for Extensions {
     }
 
     fn changed(&self, app: &str) {
-        let _op = self.ops.lock().unwrap();
+        let _op = self.ops.take();
         let names: Vec<String> = self
             .lock()
             .all
@@ -766,7 +813,7 @@ impl Module for Extensions {
         if app.starts_with("ext:") {
             return;
         }
-        let _op = self.ops.lock().unwrap();
+        let _op = self.ops.take();
         let names: Vec<String> = self
             .lock()
             .all
@@ -781,16 +828,17 @@ impl Module for Extensions {
     }
 
     fn stop(&self) {
-        self.lock().stopped = true;
-        let _op = self.ops.lock().unwrap();
-        let names: Vec<String> = {
-            let st = self.lock();
-            // all at once, then each is waited for
+        {
+            let mut st = self.lock();
+            // from here on none is started
+            st.stopped = true;
+            // all at once, also those that others are about to stop; then each is waited for
             st.all
                 .values()
                 .for_each(|e| e.tell(Msg::Stop(Stop::Warned)));
-            st.all.keys().cloned().collect()
-        };
+        }
+        let _op = self.ops.take();
+        let names: Vec<String> = self.lock().all.keys().cloned().collect();
         for name in names {
             self.halt(&name, "the daemon stops", Stop::Warned);
         }

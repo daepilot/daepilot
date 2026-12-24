@@ -84,6 +84,7 @@ const FAST: Times = Times {
     settle: Duration::from_secs(20),
     pause: Duration::from_millis(5),
     window: Duration::from_secs(300),
+    finish: Duration::from_secs(3),
 };
 
 impl Scene {
@@ -946,7 +947,7 @@ fn it_is_told_before_it_is_ended() {
         let mut all = s.w.out.requests.lock().unwrap();
         let ms = |(conn, method, params, max): (u64, String, Value, Duration)| {
             assert_eq!(params, json!({ "ms": 3000 }));
-            assert!(method == "extension.stopping" && max == FINISH);
+            assert!(method == "extension.stopping" && max == FAST.finish);
             conn
         };
         all.drain(..).map(ms).collect::<Vec<_>>()
@@ -1274,4 +1275,95 @@ fn its_token_is_not_in_what_it_answers_as_it_stops() {
     let log = log(&s);
     assert!(log.iter().any(|l| l.contains("it failed as it stopped: ")));
     assert!(log.iter().all(|l| !l.contains(kid.token())), "{log:?}");
+}
+
+/// Installs `n` of app `who` that run and never answer.
+fn silent(s: &Scene, who: &str, n: u64) -> Vec<Kid> {
+    let one = |i| {
+        let name = format!("{who}-{i}");
+        s.install(&app(who), &s.folder(json!({ "name": name })))
+            .unwrap();
+        let kid = s.kid();
+        let conn = 100 + i;
+        s.w.out.refuse.lock().unwrap().insert(conn, None);
+        let Who { app, kind, grants } = s.x.hello(&name, kid.token()).unwrap();
+        s.x.came(&Caller {
+            conn,
+            app,
+            kind,
+            grants,
+        });
+        kid
+    };
+    (0..n).map(one).collect()
+}
+
+const FINISH: Duration = Duration::from_millis(500);
+
+#[test]
+fn many_that_do_not_finish_keep_the_daemon_no_longer_than_one() {
+    let s = Scene::new(Times {
+        finish: FINISH,
+        ..FAST
+    });
+    let _kids = silent(&s, "a", 9);
+    let x = &s.x;
+    std::thread::scope(|t| {
+        for i in 0..8 {
+            let p = json!({ "name": format!("a-{i}") });
+            t.spawn(move || x.call(&app("a"), "extension.stop", p));
+        }
+        std::thread::sleep(FINISH / 4);
+        let began = Instant::now();
+        x.stop();
+        let took = began.elapsed();
+        assert!(took < 5 * FINISH, "{took:?}");
+    });
+}
+
+#[test]
+fn an_app_whose_extensions_do_not_finish_does_not_hold_up_another() {
+    let s = Scene::new(Times {
+        finish: FINISH,
+        ..FAST
+    });
+    s.install(
+        &app("b"),
+        &s.folder(json!({ "name": "other", "autostart": false })),
+    )
+    .unwrap();
+    let _kids = silent(&s, "a", 10);
+    let x = &s.x;
+    std::thread::scope(|t| {
+        for i in 0..10 {
+            let p = json!({ "name": format!("a-{i}") });
+            t.spawn(move || x.call(&app("a"), "extension.stop", p));
+        }
+        std::thread::sleep(FINISH / 4);
+        let began = Instant::now();
+        x.call(&app("b"), "extension.start", json!({ "name": "other" }))
+            .unwrap();
+        let took = began.elapsed();
+        assert!(took < 5 * FINISH, "{took:?}");
+    });
+}
+
+/// A stop that is under way as a newer daemon takes over.
+#[test]
+fn what_is_being_stopped_does_not_go_on_after_an_update() {
+    let s = Scene::new(Times {
+        finish: FINISH,
+        ..FAST
+    });
+    let _kids = silent(&s, "a", 1);
+    let name = json!({ "name": "a-0" });
+    std::thread::scope(|t| {
+        t.spawn(|| s.call(&app("a"), "extension.stop", name).unwrap());
+        until("the stop", || s.x.lock().all["a-0"].record.off);
+        s.x.makes_room();
+    });
+    s.x.stop();
+    let next = with(&s.w);
+    next.started("ws://127.0.0.1:2/v1");
+    assert!(next.lock().all["a-0"].is == Is::Stopped);
 }

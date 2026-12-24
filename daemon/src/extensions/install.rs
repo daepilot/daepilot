@@ -147,7 +147,9 @@ impl Extensions {
             return Err(self.ctx.consent.denied());
         }
 
-        let _op = self.ops.lock().unwrap();
+        let queue = self.queue(who);
+        let _next = queue.lock().unwrap();
+        let _op = self.ops.take();
         // the person took a while: is all of it still so?
         taken()?;
         let most = self
@@ -264,7 +266,7 @@ impl Extensions {
     /// The new version failed at its run number `run`: the one before is put back and started. The person agreed to
     /// that one too.
     pub(super) fn go_back(&self, name: &str, run: u64) {
-        let _op = self.ops.lock().unwrap();
+        let _op = self.ops.take();
         let (failed, why, log) = {
             let st = self.lock();
             let ext = st.all.get(name).filter(|e| {

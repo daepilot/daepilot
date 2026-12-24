@@ -180,8 +180,9 @@ impl Extensions {
         let Some(conn) = conn.filter(|c| self.ctx.out.unanswered(*c) < QUIET) else {
             return;
         };
-        let ms = json!({ "ms": FINISH.as_millis() as u64 });
-        let done = self.ctx.out.request(conn, "extension.stopping", ms, FINISH);
+        let max = self.times.finish;
+        let ms = json!({ "ms": max.as_millis() as u64 });
+        let done = self.ctx.out.request(conn, "extension.stopping", ms, max);
         match done {
             Err(e) if e.kind == ErrorKind::Timeout => {
                 log.say("it is ended before it was done stopping");
