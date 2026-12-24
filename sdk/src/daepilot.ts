@@ -265,11 +265,12 @@ export class Extensions {
   }
 
   /**
-   * From a folder with a `daepilot.json`. The user is asked to agree, each time: look in `list` first whether this
-   * version is there. Done when it runs, or has an `error`.
+   * From a folder with a `daepilot.json`. The user is asked to agree, each time; with `ifChanged` only when a file is
+   * another one than those installed, so an app can call it whenever it starts. Done when it runs, or has an `error`,
+   * or stays `stopped`: without `autostart`, and after a `stop`.
    */
-  install(folder: string): Promise<ExtensionInfo> {
-    return this.#begin("extension.install", { path: this.#link.folder(folder) });
+  install(folder: string, { ifChanged = false }: { ifChanged?: boolean } = {}): Promise<ExtensionInfo> {
+    return this.#begin("extension.install", { path: this.#link.folder(folder), ifChanged });
   }
 
   remove(name: string): Promise<void> {

@@ -9,7 +9,12 @@ const LIMIT: folder::Limit = folder::Limit {
 };
 
 impl Extensions {
-    pub(super) fn install(&self, who: &Caller, path: &str) -> Result<Value, Failure> {
+    pub(super) fn install(
+        &self,
+        who: &Caller,
+        path: &str,
+        if_changed: bool,
+    ) -> Result<Value, Failure> {
         let from = Path::new(path);
         if !from.is_absolute() {
             return Err(Failure::invalid("path is an absolute path"));
@@ -20,22 +25,42 @@ impl Extensions {
             let message = "another install of this app isn't done yet";
             return Err(Failure::new(ErrorKind::Exists, message));
         }
-        let done = self.copied(who, from);
+        let done = self.copied(who, from, if_changed);
         self.lock().installing.remove(&who.app);
         done
     }
 
     /// Copies the folder, and goes on with the copy.
-    fn copied(&self, who: &Caller, from: &Path) -> Result<Value, Failure> {
+    fn copied(&self, who: &Caller, from: &Path, if_changed: bool) -> Result<Value, Failure> {
         safe::create_dir(&self.dir).map_err(Failure::internal)?;
         let new = self.dir.join(format!(".new-{}", safe::id()));
-        let done = folder::copy(from, &new, LIMIT).and_then(|()| self.agreed(who, from, &new));
+        let done = folder::copy(from, &new, LIMIT).and_then(|hash| {
+            if if_changed && let Some(same) = self.same(who, &new, &hash)? {
+                return Ok(same);
+            }
+            self.agreed(who, from, &new, hash)
+        });
         let _ = std::fs::remove_dir_all(&new);
         done
     }
 
+    /// The extension as it is, when the copy in `new` is what is installed, or what failed in its place.
+    fn same(&self, who: &Caller, new: &Path, hash: &str) -> Result<Option<Value>, Failure> {
+        let name = folder::manifest(new)?.name;
+        let st = self.lock();
+        let ext = st.all.get(&name).filter(|e| e.record.app == who.app);
+        let ext = ext.filter(|e| [&e.record.hash, &e.record.refused].contains(&&hash.to_string()));
+        Ok(ext.map(|e| json!({ "extension": e.view() })))
+    }
+
     /// Asks the person about the copy in `new`, and puts it in place.
-    fn agreed(&self, who: &Caller, from: &Path, new: &Path) -> Result<Value, Failure> {
+    fn agreed(
+        &self,
+        who: &Caller,
+        from: &Path,
+        new: &Path,
+        hash: String,
+    ) -> Result<Value, Failure> {
         let m = folder::manifest(new)?;
         let most = self.most(&who.app).unwrap_or_default();
         if let Some(g) = m.grants.iter().find(|g| !who.can(**g) || !most.contains(g)) {
@@ -119,17 +144,23 @@ impl Extensions {
             return Err(Failure::new(ErrorKind::Forbidden, "the app lost a grant"));
         }
         let name = m.name.clone();
-        self.again(&name, || self.put(who, m, new))?;
+        self.again(&name, || self.put(who, m, new, hash))?;
         self.of(who, &name, |e| json!({ "extension": e.view() }))
     }
 
     /// Puts what is in `new` in place, and starts it if it is to run. With `ops` held.
-    fn put(&self, who: &Caller, m: folder::Manifest, new: &Path) -> Result<(), Failure> {
-        let off = {
+    fn put(
+        &self,
+        who: &Caller,
+        m: folder::Manifest,
+        new: &Path,
+        hash: String,
+    ) -> Result<(), Failure> {
+        let last = {
             let st = self.lock();
-            st.all.get(&m.name).map(|e| e.record.off)
+            st.all.get(&m.name).map(|e| (e.record.clone(), e.trial))
         };
-        if off.is_none() {
+        if last.is_none() {
             // of one that is gone, maybe of another app
             self.clear(&m.name)?;
         }
@@ -150,7 +181,10 @@ impl Extensions {
             command: m.command,
             autostart: m.autostart,
             grants: m.grants,
-            off: off.unwrap_or(false),
+            works: false,
+            hash,
+            refused: String::new(),
+            off: last.as_ref().is_some_and(|(r, _)| r.off),
         };
         if let Err(e) =
             rename(new, &place).and_then(|()| safe::write(&self.record(&m.name), &record))
@@ -162,6 +196,12 @@ impl Extensions {
             }
             return Err(e);
         }
+        if let Some((last, false)) = last
+            && last.works
+        {
+            self.keep_before(&last, &old);
+        }
+        // one that is on trial itself isn't kept: the one before it is
         let _ = std::fs::remove_dir_all(&old);
         let start = (record.autostart && !record.off) || ran;
         {
@@ -179,6 +219,96 @@ impl Extensions {
             self.start(&m.name);
         }
         Ok(())
+    }
+}
+
+impl Extensions {
+    /// Keeps the version in `old`, which worked, in case the one in its place doesn't.
+    fn keep_before(&self, last: &Record, old: &Path) {
+        let (folder, record) = before(&self.dir, &last.name);
+        // the record is last: without it the folder is nothing
+        if rename(old, &folder).is_ok() {
+            let _ = safe::write(&record, last);
+        }
+    }
+
+    /// The version before isn't needed any more.
+    pub(super) fn settle(&self, name: &str) {
+        let (folder, record) = before(&self.dir, name);
+        let _ = std::fs::remove_file(record);
+        let _ = std::fs::remove_dir_all(folder);
+        if let Some(ext) = self.lock().all.get_mut(name) {
+            ext.trial = false;
+        }
+    }
+
+    /// The new version failed at its run number `run`: the one before is put back and started. The person agreed to
+    /// that one too.
+    pub(super) fn go_back(&self, name: &str, run: u64) {
+        let _op = self.ops.lock().unwrap();
+        let (failed, why, log) = {
+            let st = self.lock();
+            let ext = st.all.get(name).filter(|e| {
+                // not started again, nor replaced meanwhile
+                !st.stopped && e.trial && e.is == Is::Failed && e.run == run
+            });
+            let Some(ext) = ext else { return };
+            let why = ext.error.clone().unwrap_or_default();
+            (ext.record.clone(), why, ext.log.clone())
+        };
+        self.again(name, || {
+            self.halt(name, "", Stop::AtOnce);
+            let (folder, record) = before(&self.dir, name);
+            let (place, new) = (self.dir.join(name), aside(&self.dir, name));
+            let Some(mut last) = safe::read::<Record>(&record) else {
+                return;
+            };
+            (last.refused, last.off) = (failed.hash, false);
+            let moved = rename(&place, &new)
+                .and_then(|()| rename(&folder, &place).inspect_err(|_| _ = rename(&new, &place)));
+            if let Err(e) = moved.and_then(|()| safe::write(&self.record(name), &last)) {
+                return log.say(&format!(
+                    "the version before can't be put back: {}",
+                    e.message
+                ));
+            }
+            self.settle(name);
+            let _ = std::fs::remove_dir_all(&new);
+            let message = format!(
+                "version {} failed, so {} is back: {why}",
+                failed.version, last.version
+            );
+            log.say(&message);
+            let mut ext = Ext::new(last, log, &self.dir);
+            ext.last_error = Some(Trouble::now(message));
+            self.tell(&ext);
+            self.lock().all.insert(name.into(), ext);
+            self.start(name);
+        });
+    }
+}
+
+/// Where the version of extension `name` before this one is kept: its folder, and its record.
+pub(super) fn before(dir: &Path, name: &str) -> (PathBuf, PathBuf) {
+    let at = |end| dir.join(format!("{name}.before{end}"));
+    (at(""), at(".json"))
+}
+
+/// What a daemon that ended in the middle left of the versions before: a folder without its record is none, and a
+/// record without its folder is of one that was just put back.
+pub(super) fn finish(dir: &Path) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let file = entry.file_name().to_string_lossy().into_owned();
+        let name = file.split_once(".before").map(|(name, _)| name);
+        let Some(name) = name.filter(|n| folder::name_ok(n)) else {
+            continue;
+        };
+        let (folder, record) = before(dir, name);
+        if !record.exists() {
+            let _ = std::fs::remove_dir_all(folder);
+        } else if !folder.exists() {
+            let _ = std::fs::rename(record, dir.join(format!("{name}.json")));
+        }
     }
 }
 

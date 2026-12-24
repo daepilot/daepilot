@@ -35,6 +35,7 @@ impl Extensions {
                 pauses = 1;
             }
             let pause = self.times.pause * pauses;
+            let mut back = None;
             if let Some(ext) = self.lock().all.get_mut(name) {
                 ext.last_error = Some(Trouble::now(why.clone()));
                 ext.log.say(&if failed {
@@ -44,8 +45,14 @@ impl Extensions {
                 });
                 let is = if failed { Is::Failed } else { Is::Starting };
                 self.turn(ext, is, Some(why));
+                back = (failed && ext.trial).then_some(ext.run);
             }
             if failed {
+                // not from here: what puts it back waits for this thread to end
+                if let (Some(run), Some(me)) = (back, self.me.upgrade()) {
+                    let name = name.to_string();
+                    std::thread::spawn(move || me.go_back(&name, run));
+                }
                 return;
             }
             let until = Instant::now() + pause;
@@ -85,6 +92,7 @@ impl Extensions {
             Ok(tree) => {
                 let mut until = Instant::now() + self.times.hello;
                 let mut connected = false;
+                let mut since = Instant::now();
                 loop {
                     let wait = if connected {
                         self.times.look
@@ -100,6 +108,9 @@ impl Extensions {
                                 .is_some_and(|e| !e.conns.is_empty());
                             if connected && !now {
                                 until = Instant::now() + self.times.hello;
+                            }
+                            if now && !connected {
+                                since = Instant::now();
                             }
                             connected = now;
                         }
@@ -119,7 +130,11 @@ impl Extensions {
                             stopped = true;
                             tree.kill();
                         }
-                        Err(RecvTimeoutError::Timeout) if connected && self.answers(name) => {}
+                        Err(RecvTimeoutError::Timeout) if connected && self.answers(name) => {
+                            if since.elapsed() > self.times.settle {
+                                self.settled(name);
+                            }
+                        }
                         Err(RecvTimeoutError::Timeout) => {
                             let late = if connected {
                                 "it didn't answer for minutes, and was ended"
@@ -175,6 +190,14 @@ impl Extensions {
                 log.say(&format!("it failed as it stopped: {}", e.message));
             }
             _ => {}
+        }
+    }
+
+    /// It has run for a while: the version before it goes.
+    fn settled(&self, name: &str) {
+        let trial = self.lock().all.get(name).is_some_and(|e| e.trial);
+        if trial {
+            self.settle(name);
         }
     }
 

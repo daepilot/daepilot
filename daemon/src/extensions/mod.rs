@@ -17,7 +17,7 @@ mod tree;
 use crate::module::*;
 use crate::safe;
 use daepilot_protocol::{ErrorKind, Failure, Grant};
-use install::{put_back, rename};
+use install::{before, finish, put_back, rename};
 use log::Log;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -47,6 +47,8 @@ struct Times {
     hello: Duration,
     /// between two looks at whether it still answers
     look: Duration,
+    /// a new version that has run this long is there to stay
+    settle: Duration,
     /// the first pause before it is started again; doubled up to 60 of them
     pause: Duration,
     window: Duration,
@@ -62,9 +64,23 @@ struct Record {
     command: Vec<String>,
     autostart: bool,
     grants: Vec<Grant>,
+    /// it said hello once
+    #[serde(default = "yes")]
+    works: bool,
+    /// of its folder
+    #[serde(default)]
+    hash: String,
+    /// the hash of a newer version that failed, so that this one is back
+    #[serde(default)]
+    refused: String,
     /// was stopped by its app or the user, until one of them starts it
     #[serde(default)]
     off: bool,
+}
+
+/// Those from before this was kept.
+fn yes() -> bool {
+    true
 }
 
 #[derive(Clone, Copy, PartialEq, Serialize)]
@@ -111,6 +127,8 @@ struct Ext {
     last_error: Option<Trouble>,
     log: Arc<Log>,
     data: PathBuf,
+    /// the version before it is still there, until this one has run for `Times::settle`
+    trial: bool,
     /// hash of this run's token; None: nothing may say hello
     token: Option<String>,
     /// counts its runs; `greeted` is the one that last said hello
@@ -126,6 +144,7 @@ impl Ext {
     fn new(record: Record, log: Arc<Log>, dir: &Path) -> Ext {
         Ext {
             data: data(dir, &record.name),
+            trial: before(dir, &record.name).1.exists(),
             record,
             is: Is::Stopped,
             error: None,
@@ -206,6 +225,7 @@ impl Extensions {
             Times {
                 hello: secs(30),
                 look: secs(5),
+                settle: secs(60),
                 pause: secs(1),
                 window: secs(300),
             },
@@ -216,6 +236,7 @@ impl Extensions {
         let dir = ctx.home.join("extensions");
         let mut state = State::default();
         put_back(&dir);
+        finish(&dir);
         state.ran = safe::read(&dir.join(RAN));
         let _ = std::fs::remove_file(dir.join(RAN));
         for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
@@ -383,6 +404,7 @@ impl Extensions {
             return Err(e);
         }
         let _ = std::fs::remove_file(self.record(name));
+        self.settle(name);
         if let Some(ext) = self.lock().all.get(name) {
             ext.log.remove();
         }
@@ -475,8 +497,11 @@ struct Name {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Install {
     path: String,
+    #[serde(default)]
+    if_changed: bool,
 }
 
 #[derive(Deserialize)]
@@ -562,7 +587,7 @@ impl Module for Extensions {
         match method {
             "extension.install" => {
                 let p: Install = serde_json::from_value(params).map_err(Failure::invalid)?;
-                self.install(who, &p.path)
+                self.install(who, &p.path, p.if_changed)
             }
             "extension.list" => {
                 let st = self.lock();
@@ -636,6 +661,10 @@ impl Module for Extensions {
                 && ext.greeted == ext.run
             {
                 ext.conns.push(who.conn);
+                if !ext.record.works {
+                    ext.record.works = true;
+                    let _ = safe::write(&self.record(name), &ext.record);
+                }
                 self.turn(ext, Is::Running, None);
                 ext.tell(Msg::Conns);
                 return;

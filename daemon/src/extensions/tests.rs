@@ -81,6 +81,7 @@ impl Drop for Scene {
 const FAST: Times = Times {
     hello: Duration::from_secs(30),
     look: Duration::from_millis(5),
+    settle: Duration::from_secs(20),
     pause: Duration::from_millis(5),
     window: Duration::from_secs(300),
 };
@@ -724,6 +725,150 @@ fn what_was_stopped_stays_so_after_an_update() {
     next.started("ws://127.0.0.1:2/v1");
     let list = next.call(&cli(9), "extension.list", json!({})).unwrap();
     assert_eq!(list["extensions"][0]["state"], "stopped");
+}
+
+/// Installs `version`, which says hello as `conn`.
+fn runs(s: &Scene, version: &str, conn: u64) -> Kid {
+    let folder = s.folder(json!({ "version": version }));
+    s.install(&app("a"), &folder).unwrap();
+    let kid = s.kid();
+    s.hello(&kid, conn);
+    kid
+}
+
+fn version(x: &Extensions) -> (Value, Value) {
+    let list = x.call(&cli(9), "extension.list", json!({})).unwrap();
+    let e = &list["extensions"][0];
+    (e["version"].clone(), e["lastError"]["message"].clone())
+}
+
+#[test]
+fn an_update_that_fails_leaves_the_version_that_worked() {
+    let s = Scene::new(FAST);
+    let _one = runs(&s, "1", 7);
+    std::fs::write(s.x.dir.join("phone.data").join("mine"), "").unwrap();
+    // one that never starts, twice: the one that worked is kept over both
+    for v in ["2", "3"] {
+        let bad = json!({ "version": v, "command": ["./not-there"] });
+        s.install(&app("a"), &s.folder(bad)).unwrap();
+    }
+    let kid = s.kid();
+    s.hello(&kid, 8);
+    let (is, why) = version(&s.x);
+    let why = why.as_str().unwrap();
+    assert_eq!((is, s.state().0.as_str()), (json!("1"), "running"));
+    assert!(
+        why.starts_with("version 3 failed, so 1 is back: it can't be started"),
+        "{why}"
+    );
+    assert!(log(&s).iter().any(|l| l.ends_with(why)));
+    assert!(s.x.dir.join("phone.data").join("mine").is_file());
+    // its app hears of it
+    let events = s.w.out.events.lock().unwrap().clone();
+    let last = &events.last().unwrap().3["extension"];
+    assert_eq!(
+        (&last["version"], &last["state"]),
+        (&json!("1"), &json!("running"))
+    );
+
+    // one that says hello and keeps ending
+    drop(kid);
+    let mut kid = runs(&s, "4", 9);
+    for conn in 10..14 {
+        kid.exit(1);
+        kid = s.kid();
+        s.hello(&kid, conn);
+    }
+    kid.exit(1);
+    let kid = s.kid();
+    s.hello(&kid, 20);
+    assert_eq!(version(&s.x).0, "1");
+    // a daemon that starts then knows only that one
+    s.x.stop();
+    let next = Extensions::with(s.w.ctx(), FAST);
+    assert_eq!(version(&next).0, "1");
+    let mut left: Vec<_> = std::fs::read_dir(&s.x.dir).unwrap().collect();
+    left.retain(|f| f.as_ref().unwrap().file_name() != "phone.log");
+    assert_eq!(left.len(), 3, "{left:?}");
+}
+
+#[test]
+fn an_update_that_runs_for_a_while_stays() {
+    let s = Scene::new(Times {
+        settle: Duration::from_millis(50),
+        ..FAST
+    });
+    let _one = runs(&s, "1", 7);
+    let _two = runs(&s, "2", 8);
+    let (folder, record) = before(&s.x.dir, "phone");
+    until("the version before to go", || {
+        !folder.exists() && !record.exists()
+    });
+    until("the end of the trial", || !s.x.lock().all["phone"].trial);
+    // the one before is what ran last
+    let slow = Scene::new(FAST);
+    let _one = runs(&slow, "1", 7);
+    assert!(!slow.x.lock().all["phone"].trial);
+    let _two = runs(&slow, "2", 8);
+    assert!(slow.x.lock().all["phone"].trial);
+    let old: Record = safe::read(&before(&slow.x.dir, "phone").1).unwrap();
+    assert_eq!(old.version, "1");
+}
+
+/// The daemon ended while it kept a version, or while it put it back.
+#[test]
+fn a_way_back_cut_off_is_finished() {
+    let s = Scene::new(FAST);
+    let _one = runs(&s, "1", 7);
+    let _two = runs(&s, "2", 8);
+    s.x.stop();
+    let (folder, record) = before(&s.x.dir, "phone");
+    let new = || Extensions::with(s.w.ctx(), FAST);
+    // both there: still on trial
+    assert!(new().lock().all["phone"].trial && folder.exists());
+    // its folder is back, and its record not yet
+    let place = s.x.dir.join("phone");
+    std::fs::remove_dir_all(&place).unwrap();
+    std::fs::rename(&folder, &place).unwrap();
+    assert_eq!(version(&new()).0, "1");
+    assert!(!record.exists());
+    // its record wasn't written yet
+    std::fs::create_dir(&folder).unwrap();
+    let next = new();
+    assert!(version(&next).0 == "1" && !folder.exists() && !next.lock().all["phone"].trial);
+}
+
+#[test]
+fn what_is_the_same_is_not_asked_about_again() {
+    let s = Scene::new(FAST);
+    let install = |folder: &Path| {
+        let p = json!({ "path": folder, "ifChanged": true });
+        let made = s.call(&app("a"), "extension.install", p).unwrap();
+        let asked = s.w.person.asked.lock().unwrap().len();
+        (made["extension"]["version"].clone(), asked)
+    };
+    let folder = s.folder(json!({ "version": "1" }));
+    assert_eq!(install(&folder), (json!("1"), 1));
+    let mut kid = s.kid();
+    s.hello(&kid, 7);
+    assert_eq!(install(&folder), (json!("1"), 1));
+    assert_eq!(s.x.lock().all["phone"].run, 1);
+    // the same version, and other code
+    std::fs::write(folder.join("more"), "x").unwrap();
+    assert_eq!(install(&folder), (json!("1"), 2));
+    assert!(kid.dead());
+    kid = s.kid();
+    s.hello(&kid, 8);
+    // another app's is none of its own
+    let p = json!({ "path": folder, "ifChanged": true });
+    let other = s.call(&app("b"), "extension.install", p);
+    assert_eq!(other, Err(ErrorKind::Exists));
+    // one that failed isn't asked about at every start of its app
+    let bad = s.folder(json!({ "version": "2", "command": ["./not-there"] }));
+    assert_eq!(install(&bad), (json!("2"), 3));
+    let kid = s.kid();
+    s.hello(&kid, 9);
+    assert_eq!(install(&bad), (json!("1"), 3));
 }
 
 /// `autostart` starts nothing that somebody stopped, whatever comes: a new daemon, or another version.

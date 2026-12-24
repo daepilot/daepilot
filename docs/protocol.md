@@ -44,6 +44,7 @@ All apps share one daemon, and it is as new as the newest of them. So a daemon s
 | `extensions/<name>/`, `extensions/<name>.json` | installed extensions; what the user agreed to for each |
 | `extensions/<name>.log`, `extensions/<name>.log.1` | what it wrote, and what the daemon did with it: at most 1 MB, and the 1 MB before that |
 | `extensions/<name>.data/` | what an extension keeps |
+| `extensions/<name>.before/`, `extensions/<name>.before.json` | the version before, until the new one has run for a minute |
 | `devices.json` | paired devices, SHA-256 of their tokens; whether `remote` is on, its port and other options |
 | `remote.key` | the private half of the daemon's key for sealed connections, readable by this user only |
 
@@ -223,7 +224,7 @@ A program of its own that the daemon keeps running, so it works while the app is
 
 | Method | Params | Result |
 |---|---|---|
-| `extension.install` | `{path}` | `{extension}` |
+| `extension.install` | `{path, ifChanged?}` | `{extension}` |
 | `extension.remove` | `{name}` | `{}` |
 | `extension.list` | `{}` | `{extensions}` |
 | `extension.log` | `{name, lines?}` | `{lines: [{at, from, text}]}` |
@@ -234,7 +235,7 @@ A program of its own that the daemon keeps running, so it works while the app is
 - `version` is 1 to 64 of `a-z A-Z 0-9 . + - _`.
 - `command` is at most 500 characters. Its first part is looked for in `PATH`, or in the folder when it has a `/`.
 - An extension's grants are part of its app's, never `extension` or `remote`.
-- The folder is at most 256 MB and 50000 files, without links that lead out of it. Installing again replaces it.
+- The folder is at most 256 MB and 50000 files, without links that lead out of it. Installing again replaces it, whatever its version. With `ifChanged: true` nobody is asked and nothing happens when the files are those that are installed: the answer is the extension as it is, `stopped` or `failed` ones too.
 - An extension: `{name, version, app, state: "stopped" \| "starting" \| "running" \| "failed", error, lastError, grants, data}`. `data` is its folder `DAEPILOT_DATA`. `error` is why it doesn't run now, or that it doesn't answer. `lastError`: `{at, message}`, why it ended last, or didn't start, or null; it stays when it runs again, until the daemon ends.
 - `extension.log`: the last 200 lines, or `lines` of them, at most 10000, the oldest first. `from` is `stdout`, `stderr` or `daepilot`, which says when it was started, stopped and ended, and why. The log goes on over updates and restarts, and goes with the extension. The extension's token is left out of it and of the errors. A line of more than 8 KB is cut in several.
 - `install` copies the folder and asks the person at the computer, naming the command and its grants. One at a time per app: a second one meanwhile is `exists`. It belongs to the app that installed it; only that app and the command line see it.
@@ -244,6 +245,7 @@ A program of its own that the daemon keeps running, so it works while the app is
 - `autostart`: it starts with the daemon, and when it is installed. When a newer daemon takes over, those that ran go on there and the others don't start, whatever `autostart` says.
 - `extension.stop` lasts until `extension.start`: over a restart of the daemon, and another version doesn't start either.
 - One that ends by itself is started again after 1, 2, 4… up to 60 s. After 5 ends within 5 minutes it is `failed`.
+- An update that is `failed` before it has run for a minute is taken back, if the version before it had said `hello` once: that one is put in its place and started, and `lastError` says why. What the new one wrote to `DAEPILOT_DATA` stays. `ifChanged` with the files that failed does nothing then either.
 - One whose last connection is gone has 30 s to say `hello` again.
 - `extension.call`: the daemon asks the extension `extension.invoke {app, method, params}`, and it answers within 60 s. While it is `starting`, or replaced by another version, the call waits, up to 60 s, then it is `timeout`. When it is `stopped` or `failed` the call is `unsupported`, and the message says why it doesn't run. `interrupted`: it ended before it answered, and may have done some of it.
 - An extension answers the pings of its WebSocket, as every client does; that is all it takes to count as alive. One that left three unanswered (90 s) stays `running`, with an `error` that says so, until it is heard again: it may only be busy. After twenty (10 minutes) it is ended and started again. Work that keeps it from answering for longer belongs in a process or thread of its own.

@@ -117,6 +117,27 @@ describe("extensions of the real daemon", { skip: unready }, () => {
     assert.throws(() => readFileSync(join(data!, "count")), { code: "ENOENT" });
   });
 
+  test("an update that doesn't run gives way to the version that did, and nobody is asked twice", async () => {
+    const { extensions } = daepilot;
+    const good = await make('(await extension()).onCall(() => "good");');
+    await extensions.install(good);
+    assert.equal((await extensions.install(good, { ifChanged: true })).state, "running");
+    const bad = await make('throw new Error("BAD");', { version: "2" });
+    const first = await extensions.install(bad, { ifChanged: true });
+    assert.equal(first.version, "2");
+    assert.match(first.error!, /BAD/);
+    await until(async () => (await one()).version === "1");
+    assert.equal(await extensions.call("one", "x"), "good");
+    assert.match((await one()).lastError!.message, /^version 2 failed, so 1 is back: it ended.*BAD/s);
+    assert.equal((await extensions.install(bad, { ifChanged: true })).version, "1");
+    // Other code under the same version, as during development.
+    const better = await extensions.install(await make('(await extension()).onCall(() => "better");'), { ifChanged: true });
+    assert.equal(better.version, "1");
+    assert.equal(await extensions.call("one", "x"), "better");
+    const installed = (await extensions.log("one")).filter((l) => l.text.endsWith("is installed")).length;
+    assert.equal(installed, 3);
+  });
+
   test("a call right after a crash, and after a restart of the daemon, is answered", async () => {
     const { extensions } = daepilot;
     const states: string[] = [];
