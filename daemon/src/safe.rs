@@ -383,6 +383,8 @@ pub mod fakes {
         /// what each of `closed` was closed with
         pub codes: Mutex<Vec<u16>>,
         pub forgotten: Mutex<Vec<String>>,
+        /// extensions whose grants were told
+        pub changed: Mutex<Vec<(String, Vec<Grant>)>>,
         /// pings each connection didn't answer
         pub unanswered: Mutex<HashMap<u64, u32>>,
         /// connections that refuse every request with this, or never answer
@@ -465,6 +467,9 @@ pub mod fakes {
         }
         fn forget(&self, app: &str) {
             self.forgotten.lock().unwrap().push(app.into());
+        }
+        fn changed(&self, app: &str, now: &[Grant]) {
+            self.changed.lock().unwrap().push((app.into(), now.into()));
         }
     }
 

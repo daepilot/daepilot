@@ -130,6 +130,7 @@ impl Processes {
         let key = (who.app.clone(), req.name.clone());
         {
             let mut t = self.table.lock().unwrap();
+            self.ctx.out.still(who, Grant::Process)?;
             if t.stopping {
                 return Err(Failure::new(ErrorKind::Draining, "the daemon is stopping"));
             }
@@ -326,6 +327,12 @@ impl Module for Processes {
     fn gone(&self, who: &Caller) {
         for p in self.of(&who.app) {
             p.lost(who.conn);
+        }
+    }
+
+    fn changed(&self, app: &str, now: &[Grant]) {
+        if !now.contains(&Grant::Process) {
+            self.removed(app);
         }
     }
 

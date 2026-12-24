@@ -295,6 +295,11 @@ impl Hub {
             .set(modules.iter().map(Arc::downgrade).collect());
     }
 
+    fn modules(&self) -> impl Iterator<Item = Arc<dyn Module>> {
+        let all = self.modules.get().into_iter().flatten();
+        all.filter_map(Weak::upgrade)
+    }
+
     pub fn remove(&self, id: u64) {
         lock(&self.conns).retain(|c| c.id != id);
     }
@@ -462,14 +467,14 @@ impl Outbox for Hub {
         for c in self.of(app) {
             c.close(1000);
         }
-        for m in self
-            .modules
-            .get()
-            .into_iter()
-            .flatten()
-            .filter_map(Weak::upgrade)
-        {
+        for m in self.modules() {
             m.removed(app);
+        }
+    }
+
+    fn changed(&self, app: &str, now: &[Grant]) {
+        for m in self.modules() {
+            m.changed(app, now);
         }
     }
 }

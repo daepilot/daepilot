@@ -106,6 +106,8 @@ struct Entry {
     continues: Option<String>,
     /// it goes before its app's others
     first: bool,
+    /// what its app needs for it
+    needs: &'static [Grant],
     /// while it is queued
     job: Option<Box<Job>>,
     run: Arc<Run>,
@@ -221,6 +223,7 @@ impl Tasks {
                 asked: 0,
                 continues: None,
                 first: false,
+                needs: &[],
                 job: None,
                 run,
             };
@@ -412,8 +415,26 @@ impl Tasks {
         let agent = agent.id();
         let talk = earlier.map(|(_, t)| t);
         let id = store::new_id();
+
+        let mut st = self.lock();
+        self.out.still(who, Grant::Run)?;
+        if folder.is_some() {
+            self.out.still(who, Grant::Folder)?;
+        }
+        if st.stopping {
+            return Err(Failure::new(ErrorKind::Draining, "the daemon is stopping"));
+        }
+        room(&st, &who.app, asked)?;
+        // (it may have been tidied up while the user was asked)
+        if let Some(before) = &ask.continues {
+            own(&st, &who.app, before)?;
+        }
         let before = ask.continues.as_ref();
         let before = before.map(|b| self.store.files(&who.app, b)).transpose();
+        let needs: &[Grant] = match folder {
+            Some(_) => &[Grant::Run, Grant::Folder],
+            None => &[Grant::Run],
+        };
         let job = Box::new(Job {
             prompt: ask.prompt,
             system: ask.system.or_else(|| talk.as_ref()?.system.clone()),
@@ -428,16 +449,6 @@ impl Tasks {
         });
         if let Some(before) = &ask.continues {
             self.approver.continues(&who.app, &id, before);
-        }
-
-        let mut st = self.lock();
-        if st.stopping {
-            return Err(Failure::new(ErrorKind::Draining, "the daemon is stopping"));
-        }
-        room(&st, &who.app, asked)?;
-        // (it may have been tidied up while the user was asked)
-        if let Some(before) = &ask.continues {
-            own(&st, &who.app, before)?;
         }
         st.count += 1;
         let task = Task {
@@ -462,6 +473,7 @@ impl Tasks {
             asked,
             continues: ask.continues,
             first: ask.first,
+            needs,
             job: Some(job),
             run: Run::new(&who.app, &id, self.out.clone(), self.approver.clone()),
         };
@@ -805,6 +817,21 @@ impl Module for Tasks {
                 .map(task),
             _ => Err(Failure::new(ErrorKind::UnknownMethod, method)),
         }
+    }
+
+    fn changed(&self, app: &str, now: &[Grant]) {
+        let mut st = self.lock();
+        for e in st.entries.values_mut() {
+            if e.record.app == app && !e.needs.iter().all(|g| now.contains(g)) {
+                let why = "its app may not do this any more";
+                let why = Failure::new(ErrorKind::Forbidden, why);
+                self.end(e, TaskState::Failed, Some(why));
+            }
+        }
+        let st = &mut *st;
+        let left = |id: &String| st.entries.get(id).is_some_and(|e| !e.ended());
+        st.queue.retain(left);
+        self.changed.notify_all();
     }
 
     fn removed(&self, app: &str) {

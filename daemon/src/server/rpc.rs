@@ -675,7 +675,7 @@ fn ask(
         c.close(1000);
     }
     for m in &server.modules {
-        m.changed(app);
+        m.changed(app, grants);
     }
     Ok((token, grants.to_vec()))
 }

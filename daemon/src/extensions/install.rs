@@ -152,9 +152,9 @@ impl Extensions {
         let _op = self.ops.take();
         // the person took a while: is all of it still so?
         taken()?;
-        let most = self
-            .most(&who.app)
-            .ok_or_else(|| Failure::new(ErrorKind::Forbidden, "the app was removed"))?;
+        let most = self.most(&who.app).ok_or_else(|| {
+            Failure::new(ErrorKind::Forbidden, "the app may install none any more")
+        })?;
         if m.grants.iter().any(|g| !most.contains(g)) {
             return Err(Failure::new(ErrorKind::Forbidden, "the app lost a grant"));
         }
@@ -236,6 +236,8 @@ impl Extensions {
             self.tell(&ext);
             st.all.insert(m.name.clone(), ext);
         }
+        // the person agreed to less this time
+        self.cut(&m.name);
         if start {
             self.start(&m.name);
         }
@@ -304,6 +306,7 @@ impl Extensions {
             ext.last_error = Some(Trouble::now(message));
             self.tell(&ext);
             self.lock().all.insert(name.into(), ext);
+            self.cut(name);
             self.starts_at_login(None);
             self.start(name);
         });

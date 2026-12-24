@@ -1479,6 +1479,7 @@ fn apps_take_turns() {
         asked: 0,
         continues: None,
         first: false,
+        needs: &[],
         job: None,
         run: Run::new(app, id, d.events.clone(), d.person.clone()),
     };
@@ -1828,6 +1829,47 @@ fn a_removed_app_leaves_nothing() {
     );
     assert_eq!((d.tasks.busy(), d.task(&kept).state), (0, TaskState::Done));
     d.tasks.removed("never there");
+}
+
+/// Its call was on its way when the app was removed, or allowed again with less.
+#[test]
+fn an_app_that_may_no_more_gets_no_task() {
+    let d = daemon();
+    let folder = temp();
+    let inside = json!({ "prompt": "say x", "folder": folder.path() });
+    *d.events.may.lock().unwrap() = Some(Some(vec![Grant::Run]));
+    assert_eq!(d.refused(inside.clone()), ErrorKind::Forbidden);
+    assert_eq!(d.said(json!({ "prompt": "say x" })), "x");
+    *d.events.may.lock().unwrap() = Some(None);
+    d.tasks.removed("app");
+    assert_eq!(d.refused(inside), ErrorKind::Forbidden);
+    assert_eq!(
+        d.refused(json!({ "prompt": "say x" })),
+        ErrorKind::Forbidden
+    );
+    assert_eq!(d.tasks.busy(), 0);
+    assert!(!d.home.path().join("tasks").join("app").exists());
+}
+
+/// The user allowed it again, without folders.
+#[test]
+fn what_needs_a_lost_grant_ends() {
+    let d = daemon();
+    let folder = temp();
+    let (inside, pid) = hang(&d, "in", json!({ "folder": folder.path() }));
+    let (answers, other) = hang(&d, "out", json!({}));
+    d.tasks.changed("app", &[Grant::Run]);
+    let t = d.task(&inside);
+    assert_eq!(
+        (t.state, t.error.unwrap().kind),
+        (TaskState::Failed, ErrorKind::Forbidden)
+    );
+    eventually("its agent is gone", || !alive(pid));
+    assert!(alive(other) && d.tasks.busy() == 1);
+    d.tasks.changed("app", &[]);
+    assert_eq!(d.task(&answers).state, TaskState::Failed);
+    // what was done stays
+    assert_eq!(d.tasks.list("app").len(), 2);
 }
 
 // ---------- the real programs, on the user's own subscription: `cargo test -p daepilot real_ -- --ignored` ----------
