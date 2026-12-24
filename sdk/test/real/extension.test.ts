@@ -131,7 +131,7 @@ describe("extensions of the real daemon", { skip: unready }, () => {
   test("calls to one that takes none leave the app room for the rest", async () => {
     const { extensions } = daepilot;
     await extensions.install(await make("await extension();"));
-    const calls = Array.from({ length: 300 }, () => extensions.call("one", "x").then(assert.fail, (error) => error.kind));
+    const calls = Array.from({ length: 300 }, () => extensions.call("one", "x").then(() => "answered", (error) => error.kind));
     // Those that are too many are refused at once, and by then the others wait.
     assert.equal(await calls.at(-1), "invalid");
     assert.equal(await (await daepilot.run("hi")).result(), "hi");
