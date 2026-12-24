@@ -78,7 +78,6 @@ export class Daepilot {
       this.process._back();
       this.#tasks.back();
       this.approvals._back();
-      this.extensions._back();
     };
     link.onEvent = (method, params) => {
       switch (method) {
@@ -96,6 +95,8 @@ export class Daepilot {
           return this.approvals._settled(params.id, params.choice);
         case "extension.event":
           return this.extensions._event.emit(params.name, params.event, params.params);
+        case "extension.changed":
+          return this.extensions._changed.emit(params.extension);
       }
     };
   }
@@ -254,8 +255,8 @@ export interface Question {
 export class Extensions {
   /** @internal */
   readonly _event = new Listeners<[name: string, event: string, params: any]>();
-  /** Seen running since this connection began. */
-  #running = new Set<string>();
+  /** @internal */
+  readonly _changed = new Listeners<[extension: ExtensionInfo]>();
   #link: Link;
 
   /** @internal */
@@ -293,35 +294,34 @@ export class Extensions {
     return this.#link.request("extension.stop", { name }, ({ extension }) => extension);
   }
 
-  /** Asks the extension itself, once it has started. `unsupported` when it doesn't run. */
-  async call<T = unknown>(name: string, method: string, params: unknown = {}): Promise<T> {
-    this.#link.restart();
-    if (!this.#running.has(name)) await this.#started((await this.list()).find((e) => e.name === name));
+  /**
+   * Asks the extension itself. While it starts this waits, up to a minute, and then up to a minute for the answer.
+   * `unsupported` when it doesn't run and won't by itself; `interrupted` when it ended before it answered.
+   */
+  call<T = unknown>(name: string, method: string, params: unknown = {}): Promise<T> {
     return this.#link.request("extension.call", { name, method, params });
   }
 
+  /** What the extension sends with `emit`. What it sends while the app isn't connected is lost. */
   onEvent(listener: (name: string, event: string, params: any) => void): () => void {
     return this._event.add(listener);
   }
 
-  async #begin(method: string, params: object): Promise<ExtensionInfo> {
-    return (await this.#started(await this.#link.request(method, params, ({ extension }) => extension)))!;
+  /** An extension's state, error or version is another one now. Not for one that was removed. */
+  onChanged(listener: (extension: ExtensionInfo) => void): () => void {
+    return this._changed.add(listener);
   }
 
   /** The daemon gives it 30 s to start, and then says what is wrong. */
-  async #started(extension: ExtensionInfo | undefined): Promise<ExtensionInfo | undefined> {
-    const name = extension?.name;
-    while (extension?.state === "starting" && !extension.error) {
+  async #begin(method: string, params: object): Promise<ExtensionInfo> {
+    let extension: ExtensionInfo = await this.#link.request(method, params, (result) => result.extension);
+    while (extension.state === "starting" && !extension.error) {
       await new Promise((done) => setTimeout(done, LOOK_MS));
-      extension = (await this.list()).find((e) => e.name === name);
+      const now = (await this.list()).find(({ name }) => name === extension.name);
+      if (!now) throw new DaepilotError("not_found", `${extension.name} was removed`);
+      extension = now;
     }
-    if (extension?.state === "running") this.#running.add(extension.name);
     return extension;
-  }
-
-  /** @internal Connected again. */
-  _back(): void {
-    this.#running.clear();
   }
 }
 

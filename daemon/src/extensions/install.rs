@@ -118,6 +118,13 @@ impl Extensions {
         if m.grants.iter().any(|g| !most.contains(g)) {
             return Err(Failure::new(ErrorKind::Forbidden, "the app lost a grant"));
         }
+        let name = m.name.clone();
+        self.again(&name, || self.put(who, m, new))?;
+        self.of(who, &name, |e| json!({ "extension": e.view() }))
+    }
+
+    /// Puts what is in `new` in place, and starts it if it is to run. With `ops` held.
+    fn put(&self, who: &Caller, m: folder::Manifest, new: &Path) -> Result<(), Failure> {
         let ran = self.halt(&m.name, "stopped for another version");
         let place = self.dir.join(&m.name);
         let old = aside(&self.dir, &m.name);
@@ -155,12 +162,14 @@ impl Extensions {
                 None => Arc::new(Log::new(&self.dir, &m.name)),
             };
             log.say(&format!("version {} is installed", record.version));
-            st.all.insert(m.name.clone(), Ext::new(record, log));
+            let ext = Ext::new(record, log);
+            self.tell(&ext);
+            st.all.insert(m.name.clone(), ext);
         }
         if start {
             self.start(&m.name);
         }
-        self.of(who, &m.name, |e| json!({ "extension": e.view() }))
+        Ok(())
     }
 }
 

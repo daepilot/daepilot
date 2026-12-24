@@ -211,15 +211,6 @@ fn installed_started_called_and_stopped() {
         (&child.is["url"], &child.is["name"]),
         (&json!("ws://127.0.0.1:1/v1"), &json!("phone"))
     );
-    // not running yet: nobody to ask
-    assert_eq!(
-        s.call(
-            &app("a"),
-            "extension.call",
-            json!({ "name": "phone", "method": "m" })
-        ),
-        Err(ErrorKind::Unsupported)
-    );
     assert!(
         s.x.hello("phone", "wrong").is_none()
             && s.x.hello("phone", "").is_none()
@@ -260,13 +251,13 @@ fn installed_started_called_and_stopped() {
     .unwrap();
     let event = json!({ "name": "phone", "event": "rang", "params": { "n": 1 } });
     assert_eq!(
-        *s.w.out.events.lock().unwrap(),
-        [(
+        s.w.out.events.lock().unwrap().last(),
+        Some(&(
             "a".into(),
             Some(Grant::Extension),
             "extension.event".into(),
             event
-        )]
+        ))
     );
     assert_eq!(
         s.call(&app("a"), "extension.emit", json!({ "event": "rang" })),
@@ -550,6 +541,105 @@ fn a_lost_connection_may_come_back() {
     s.x.lock().all.get_mut("phone").unwrap().run += 1;
     s.x.came(&Caller { conn: 9, ..first });
     assert_eq!(*s.w.out.closed.lock().unwrap(), [9]);
+}
+
+/// What the app hears of its extension, as `state: error`.
+fn told(s: &Scene) -> Vec<String> {
+    let events = s.w.out.events.lock().unwrap();
+    let changes = events.iter().filter(|e| e.2 == "extension.changed");
+    let say = |(app, needs, _, e): &(String, Option<Grant>, String, Value)| {
+        assert!(app == "a" && *needs == Some(Grant::Extension));
+        let e = &e["extension"];
+        let error = e["error"].as_str().unwrap_or("").split(" (");
+        let state = e["state"].as_str().unwrap();
+        format!("{state}: {}", error.into_iter().next().unwrap())
+    };
+    changes.map(say).collect()
+}
+
+#[test]
+fn its_app_hears_of_every_change() {
+    let s = Scene::new(FAST);
+    s.install(&app("a"), &s.folder(json!({}))).unwrap();
+    for conn in [7, 8] {
+        let kid = s.kid();
+        let who = s.hello(&kid, conn);
+        // a second one changes nothing
+        s.hello(&kid, conn + 10);
+        s.x.gone(&who);
+        s.x.gone(&Caller {
+            conn: conn + 10,
+            ..who
+        });
+        kid.exit(1);
+        until("the end", || {
+            told(&s).last().unwrap() == "starting: it ended"
+        });
+    }
+    s.call(&app("a"), "extension.stop", json!({ "name": "phone" }))
+        .unwrap();
+    let once = ["running: ", "starting: ", "starting: it ended"];
+    let new = ["stopped: ", "starting: "];
+    let all = [&new[..], &once, &once, &["stopped: "]].concat();
+    assert_eq!(told(&s), all);
+}
+
+fn ask(x: &Extensions) -> Result<Value, Failure> {
+    let call = json!({ "name": "phone", "method": "m" });
+    x.call(&app("a"), "extension.call", call)
+}
+
+#[test]
+fn a_call_waits_while_it_starts() {
+    let s = Scene::new(FAST);
+    s.install(&app("a"), &s.folder(json!({}))).unwrap();
+    let answered = |conn| Ok(json!({ "answered": conn }));
+    std::thread::scope(|t| {
+        // at its first start, and when it is about to start again
+        for conn in [7, 8] {
+            let call = t.spawn(|| ask(&s.x));
+            let kid = s.kid();
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!call.is_finished());
+            s.hello(&kid, conn);
+            assert_eq!(call.join().unwrap(), answered(conn));
+            // the connection is over, and nobody told this part yet
+            s.w.out.close(conn);
+            kid.exit(1);
+        }
+    });
+    // before a new daemon came to starting it
+    s.kid();
+    s.x.stop();
+    let next = Extensions::with(s.w.ctx(), FAST);
+    std::thread::scope(|t| {
+        let early = t.spawn(|| ask(&next));
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!early.is_finished());
+        next.started("ws://127.0.0.1:2/v1");
+        let kid = s.kid();
+        let Who { app, kind, grants } = next.hello("phone", kid.token()).unwrap();
+        next.came(&Caller {
+            conn: 9,
+            app,
+            kind,
+            grants,
+        });
+        assert_eq!(early.join().unwrap(), answered(9));
+        next.stop();
+        // it won't run by itself
+        assert_eq!(ask(&next).unwrap_err().kind, ErrorKind::Unsupported);
+    });
+}
+
+#[test]
+fn a_call_to_one_that_failed_says_why() {
+    let s = Scene::new(FAST);
+    s.install(&app("a"), &s.folder(json!({ "command": ["./not-there"] })))
+        .unwrap();
+    let refused = ask(&s.x).unwrap_err();
+    assert_eq!(refused.kind, ErrorKind::Unsupported);
+    assert!(refused.message.contains("can't be started"), "{refused}");
 }
 
 /// Not only those that start by themselves. Its app may not be there to start it.

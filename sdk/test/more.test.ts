@@ -86,6 +86,12 @@ test("extensions and remote say what the protocol says", async () => {
   const event = new Promise((done) => daepilot.extensions.onEvent((...args) => done(args)));
   daemon.event("ide", "extension.event", { name: "phone", event: "rang", params: 5 });
   assert.deepEqual(await event, ["phone", "rang", 5]);
+  const changed = new Promise((done) => daepilot.extensions.onChanged(done));
+  daemon.event("ide", "extension.changed", { extension: { ...one, state: "failed" } });
+  assert.deepEqual(await changed, { ...one, state: "failed" });
+  // It was removed while it started.
+  daemon.canned.set("extension.list", { extensions: [] });
+  await assert.rejects(daepilot.extensions.install("."), { kind: "not_found" });
   await daepilot.close();
 });
 

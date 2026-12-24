@@ -212,10 +212,9 @@ test("a daemon the user stopped stays so until the app wants something new", asy
   await daepilot.close();
 });
 
-test("a call to an extension is something new, though its state is looked up first", async () => {
+test("a call to an extension is something new", async () => {
   const daepilot = await connect(quiz);
-  const phone = { name: "phone", version: "1", state: "running", grants: [], error: null };
-  daemon.canned.set("extension.list", { extensions: [phone] }).set("extension.call", 1);
+  daemon.canned.set("extension.call", 1);
   await daemon.end(4000);
   await assert.rejects(daepilot.agents(), { message: "daepilot was stopped" });
   assert.equal(await daepilot.extensions.call("phone", "m"), 1);

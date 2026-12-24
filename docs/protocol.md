@@ -241,7 +241,8 @@ A program of its own that the daemon keeps running, so it works while the app is
 - `autostart`: it starts with the daemon. When a newer daemon takes over, those that ran go on there and the others don't start, whatever `autostart` says.
 - One that ends by itself is started again after 1, 2, 4… up to 60 s. After 5 ends within 5 minutes it is `failed`.
 - One whose last connection is gone has 30 s to say `hello` again.
-- The daemon asks it `extension.invoke {app, method, params}`; it answers within 60 s. When it has no connection, `extension.call` is `unsupported`.
+- `extension.call`: the daemon asks the extension `extension.invoke {app, method, params}`, and it answers within 60 s. While it is `starting`, or replaced by another version, the call waits, up to 60 s, then it is `timeout`. When it is `stopped` or `failed` the call is `unsupported`, and the message says why it doesn't run. `interrupted`: it ended before it answered, and may have done some of it.
+- `extension.changed {extension}` goes to the owning app's connections that hold `extension`, when the state, the error or the version is another one. Nothing is sent when one is removed.
 - It sends `extension.emit {event, params}`; the owning app gets `extension.event {name, event, params}`. An extension that emits faster than the app reads waits for its answers.
 
 ## Devices: `remote`

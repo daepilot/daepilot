@@ -77,4 +77,20 @@ describe("extensions of the real daemon", { skip: unready }, () => {
     await daemon.stop();
     assert.match(await command("extensions", "log", "one"), /stopped by the user/);
   });
+
+  test("a call right after a crash, and after a restart of the daemon, is answered", async () => {
+    const { extensions } = daepilot;
+    const states: string[] = [];
+    extensions.onChanged(({ state, error }) => states.push(error ? `${state}: ${error}` : state));
+    await extensions.install(await make('(await extension()).onCall((method) => (method === "end" ? process.exit(1) : "ok"));'));
+    await assert.rejects(extensions.call("one", "end"), { kind: "interrupted" });
+    assert.equal(await extensions.call("one", "x"), "ok");
+    assert.deepEqual(states, ["stopped", "starting", "running", "starting", "starting: it ended (exit code: 1)", "running"]);
+    await daemon.stop();
+    const call = extensions.call("one", "x");
+    await daemon.start();
+    assert.equal(await call, "ok");
+    await extensions.stop("one");
+    await assert.rejects(extensions.call("one", "x"), { kind: "unsupported" });
+  });
 });

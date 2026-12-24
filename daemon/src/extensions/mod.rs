@@ -142,7 +142,18 @@ struct State {
     installing: HashSet<String>,
     /// what ran in the daemon this one took the place of: that goes on, whatever `autostart` says
     ran: Option<Vec<String>>,
+    /// those that start by themselves were started
+    begun: bool,
+    /// is stopped only to start again, in another version or with other grants
+    again: Option<String>,
     stopped: bool,
+}
+
+/// Extension `name`, if `who` may see it.
+fn find<'a>(st: &'a mut State, who: &Caller, name: &str) -> Result<&'a mut Ext, Failure> {
+    let ext = st.all.get_mut(name);
+    ext.filter(|e| who.kind == Kind::Cli || e.record.app == who.app)
+        .ok_or_else(not_found)
 }
 
 pub struct Extensions {
@@ -221,6 +232,7 @@ impl Extensions {
                 self.start(&name);
             }
         }
+        self.lock().begun = true;
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -237,12 +249,68 @@ impl Extensions {
 
     /// `f` on extension `name`, if `who` may see it.
     fn of<T>(&self, who: &Caller, name: &str, f: impl FnOnce(&mut Ext) -> T) -> Result<T, Failure> {
-        let mut st = self.lock();
-        let ext = st
-            .all
-            .get_mut(name)
-            .filter(|e| who.kind == Kind::Cli || e.record.app == who.app);
-        ext.map(f).ok_or_else(not_found)
+        find(&mut self.lock(), who, name).map(f)
+    }
+
+    /// What it is from now on. Its app hears of a change, in the order they come.
+    fn turn(&self, ext: &mut Ext, is: Is, error: Option<String>) {
+        if ext.is == is && ext.error == error {
+            return;
+        }
+        (ext.is, ext.error) = (is, error);
+        self.tell(ext);
+    }
+
+    fn tell(&self, ext: &Ext) {
+        self.ctx.out.to_app(
+            &ext.record.app,
+            Some(Grant::Extension),
+            "extension.changed",
+            json!({ "extension": ext.view() }),
+        );
+    }
+
+    /// `f` stops extension `name` and starts it again: a call waits for that.
+    fn again<T>(&self, name: &str, f: impl FnOnce() -> T) -> T {
+        self.lock().again = Some(name.into());
+        let done = f();
+        self.lock().again = None;
+        done
+    }
+
+    /// The connection of extension `name`. One that is about to run is waited for.
+    fn reach(&self, who: &Caller, name: &str) -> Result<u64, Failure> {
+        let until = Instant::now() + ANSWER;
+        loop {
+            {
+                let mut st = self.lock();
+                let soon = !st.begun || st.again.as_deref() == Some(name);
+                let ext = find(&mut st, who, name)?;
+                // one may be over without this part knowing yet
+                let open = |conn: &&u64| self.ctx.out.is_open(**conn);
+                if ext.keeper.is_some()
+                    && let Some(conn) = ext.conns.iter().rev().find(open)
+                {
+                    return Ok(*conn);
+                }
+                let why = ext
+                    .error
+                    .as_ref()
+                    .map_or(String::new(), |e| format!(": {e}"));
+                if !soon && !matches!(ext.is, Is::Starting | Is::Running) {
+                    let message = format!("the extension isn't running{why}");
+                    return Err(Failure::new(ErrorKind::Unsupported, message));
+                }
+                if Instant::now() > until {
+                    let message = format!("the extension hasn't started yet{why}");
+                    return Err(Failure::new(ErrorKind::Timeout, message));
+                }
+            }
+            if !self.ctx.out.is_open(who.conn) {
+                return Err(Failure::new(ErrorKind::Interrupted, "nobody waits"));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     fn record(&self, name: &str) -> PathBuf {
@@ -288,7 +356,7 @@ impl Extensions {
         };
         let (tx, rx) = channel();
         let (own, to) = (name.to_string(), tx.clone());
-        ext.is = Is::Starting;
+        self.turn(ext, Is::Starting, None);
         ext.keeper = Some((tx, std::thread::spawn(move || me.keep(&own, &to, &rx))));
     }
 
@@ -313,7 +381,7 @@ impl Extensions {
             return false;
         };
         let ran = matches!(ext.is, Is::Starting | Is::Running);
-        (ext.is, ext.error) = (Is::Stopped, None);
+        self.turn(ext, Is::Stopped, None);
         ran
     }
 }
@@ -470,10 +538,7 @@ impl Module for Extensions {
             }
             "extension.call" => {
                 let p: Call = serde_json::from_value(params).map_err(Failure::invalid)?;
-                let conn = self.of(who, &p.name, |e| e.conns.last().copied())?;
-                let conn = conn.ok_or_else(|| {
-                    Failure::new(ErrorKind::Unsupported, "the extension isn't running")
-                })?;
+                let conn = self.reach(who, &p.name)?;
                 self.ctx.out.request(
                     conn,
                     "extension.invoke",
@@ -505,7 +570,7 @@ impl Module for Extensions {
                 && ext.greeted == ext.run
             {
                 ext.conns.push(who.conn);
-                (ext.is, ext.error) = (Is::Running, None);
+                self.turn(ext, Is::Running, None);
                 ext.tell(Msg::Conns);
                 return;
             }
@@ -522,7 +587,7 @@ impl Module for Extensions {
         {
             ext.conns.retain(|c| *c != who.conn);
             if ext.conns.is_empty() {
-                ext.is = Is::Starting;
+                self.turn(ext, Is::Starting, None);
             }
             ext.tell(Msg::Conns);
         }
@@ -539,9 +604,11 @@ impl Module for Extensions {
             .collect();
         for name in names {
             // its connection still holds the old grants
-            if self.halt(&name, "starts again: what its app may do has changed") {
-                self.start(&name);
-            }
+            self.again(&name, || {
+                if self.halt(&name, "starts again: what its app may do has changed") {
+                    self.start(&name);
+                }
+            });
         }
     }
 

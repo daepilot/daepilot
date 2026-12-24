@@ -32,17 +32,17 @@ impl Extensions {
             }
             let pause = self.times.pause * pauses;
             if let Some(ext) = self.lock().all.get_mut(name) {
-                ext.is = if failed { Is::Failed } else { Is::Starting };
                 ext.last_error = Some(Trouble {
                     at: safe::now_ms(),
                     message: why.clone(),
                 });
-                ext.error = Some(why);
                 ext.log.say(&if failed {
                     format!("it ended {ENDS} times in a short time, and isn't started again")
                 } else {
                     format!("it starts again in {} s", pause.as_secs())
                 });
+                let is = if failed { Is::Failed } else { Is::Starting };
+                self.turn(ext, is, Some(why));
             }
             if failed {
                 return;
@@ -68,7 +68,6 @@ impl Extensions {
             let ext = st.all.get_mut(name)?;
             ext.token = Some(safe::hash(&token));
             ext.run += 1;
-            ext.is = Is::Starting;
             ext.log
                 .say(&format!("version {} starts", ext.record.version));
             (ext.record.clone(), url, ext.log.clone())
