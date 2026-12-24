@@ -502,6 +502,31 @@ fn a_file_answers_only_in_a_home_of_its_own() {
     );
 }
 
+/// The first time, when the user's own home isn't there to be compared.
+#[test]
+fn the_users_own_home_spelled_in_another_way_is_refused() {
+    let person = Home::new();
+    let own = person.0.join(".daepilot");
+    let name = person.0.file_name().unwrap();
+    let spelled = person.0.join("..").join(name).join(".daepilot");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_daepilot"))
+        .args(["daemon", "run", "--consent", "x"])
+        .env("DAEPILOT_HOME", spelled)
+        .env("USERPROFILE", &person.0)
+        .env("HOME", &person.0)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_for("it to end, or to run", || {
+        child.try_wait().unwrap().is_some() || files::read_info(&own).is_some()
+    });
+    let ran = child.try_wait().unwrap().is_none();
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(!ran);
+}
+
 #[test]
 fn a_client_that_never_reads_slows_nobody_down() {
     let d = run();
