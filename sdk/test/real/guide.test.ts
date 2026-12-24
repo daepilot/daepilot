@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { after, afterEach, beforeEach, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
-import { DaepilotError } from "../../src/index.ts";
+import { connect, DaepilotError } from "../../src/index.ts";
 import { startTestDaemon, type ScriptedAgent, type TestDaemon } from "../../src/testing.ts";
 import { blocks, code } from "../guide.ts";
 import { program, Relay, unready, until } from "./site.ts";
@@ -162,25 +162,46 @@ describe("the code in docs/guide.md, run", { skip: unready }, () => {
     assert.match(await run("terminal"), /exit/);
   });
 
-  test("an extension: bundled, installed once, asked", async () => {
-    answers(({ prompt }) => prompt.replace("Summarize this in one sentence:\n", "In short: "));
-    mkdirSync(join(folder, "extension"));
+  /** The folder `extension`, as the guide makes it, with the code of one of its blocks. */
+  async function bundle(name: string, text = code(name)): Promise<void> {
+    mkdirSync(join(folder, "extension"), { recursive: true });
     writeFileSync(join(folder, "extension/daepilot.json"), code("manifest"));
-    ran.add("extension").add("manifest");
+    ran.add(name).add("manifest");
     await build({
-      stdin: { contents: code("extension"), loader: "ts", resolveDir: folder },
+      stdin: { contents: text, loader: "ts", resolveDir: folder },
       alias: { "@daepilot/sdk": fileURLToPath(new URL("../../src/index.ts", import.meta.url)) },
       bundle: true,
       platform: "node",
       format: "esm",
       outfile: join(folder, "extension/main.mjs"),
     });
+  }
+
+  test("an extension: bundled, installed once, asked", async () => {
+    answers(({ prompt }) => prompt.replace("Summarize this in one sentence:\n", "In short: "));
+    await bundle("extension");
     for (let i = 0; i < 2; i++) {
       const out = await run("install");
       assert.match(out, /^my-app-digest digested \{ summary: 'In short: …' \}$/m);
       assert.match(out, /^In short: …$/m);
     }
     assert.equal(daemon.asked.filter((question) => /install the extension my-app-digest 1\.0\.0/.test(question)).length, 1);
+  });
+
+  test("an extension that keeps something, and one with a mistake", async () => {
+    await bundle("keep");
+    assert.match(await run("develop"), /^running \n(.*\n)*.* daepilot version 1\.0\.0 starts\n/);
+    const app = await connect({ app: "my-app", name: "My App" });
+    cleanup.push(() => app.close());
+    const { extensions } = app;
+    assert.deepEqual(await extensions.call("my-app-digest", "add", "one"), ["one"]);
+    await bundle("keep", `console.log("new code");\n${code("keep")}`);
+    assert.match(await run("develop"), / stdout new code\n/);
+    assert.deepEqual(await extensions.call("my-app-digest", "add", "two"), ["one", "two"]);
+    await bundle("keep", 'throw new Error("a mistake");');
+    const out = await run("develop");
+    assert.match(out, /^starting it ended \(exit/);
+    assert.match(out, / stderr Error: a mistake\n/);
   });
 
   test("invite, and the phone", async () => {
