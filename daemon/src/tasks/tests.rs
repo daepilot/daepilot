@@ -886,6 +886,22 @@ fn a_task_that_may_only_read_asks_nobody() {
         let t = run("claude", prompt);
         assert_eq!(t.text.as_deref(), Some(answer), "{prompt}: {:?}", t.error);
     }
+    // a yes to read isn't one to what comes with the same id
+    let tool = |name: &str| {
+        let content = json!([{ "type": "tool_use", "id": "u1", "name": name, "input": {} }]);
+        json!({ "type": "assistant", "message": { "content": content } })
+    };
+    let ask = json!({ "subtype": "can_use_tool", "tool_name": "Read", "input": { "file_path": "a.txt" }, "tool_use_id": "u1" });
+    let ask = json!({ "type": "control_request", "request_id": "q1", "request": ask });
+    let used = json!({ "type": "user", "message": { "content": [{ "type": "tool_result", "tool_use_id": "u1" }] } });
+    let raw = |name: &str| {
+        run(
+            "claude",
+            &format!("raw {}", json!([tool("Read"), ask, tool(name), used])),
+        )
+    };
+    assert_eq!(raw("Read").text.as_deref(), Some("went on"));
+    assert!(raw("Write").error.unwrap().message.contains("used Write"));
     for agent in ["opencode", "copilot", "antigravity"] {
         for (prompt, answer) in [
             (r#"tool read {"filePath":"../a.txt"}"#, "denied"),
@@ -905,13 +921,30 @@ fn a_task_that_may_only_read_asks_nobody() {
                 t.error
             );
         }
-        // what it does without a question ends it
-        for kind in ["edit", "execute"] {
-            let update = json!({ "sessionUpdate": "tool_call", "toolCallId": "c9", "kind": kind, "status": "completed" });
-            let params = json!({ "sessionId": "s1", "update": update });
-            let raw = json!([{ "jsonrpc": "2.0", "method": "session/update", "params": params }]);
-            let e = run(agent, &format!("raw {raw}")).error.unwrap();
-            assert!(e.message.contains("without asking"), "{agent}: {e:?}");
+        // what it does without a question, with a yes that was for reading, or in spite of a no ends it
+        let ask = |kind: &str, path: &str| {
+            let call =
+                json!({ "toolCallId": "c1", "kind": kind, "rawInput": { "filePath": path } });
+            let options = json!([{ "optionId": "o", "kind": "allow_once" }, { "optionId": "r", "kind": "reject_once" }]);
+            json!({ "jsonrpc": "2.0", "id": "q1", "method": "session/request_permission",
+                "params": { "sessionId": "s1", "toolCall": call, "options": options } })
+        };
+        let done = |kind: &str| {
+            let update = json!({ "sessionUpdate": "tool_call_update", "toolCallId": "c1", "kind": kind, "status": "completed" });
+            json!({ "jsonrpc": "2.0", "method": "session/update", "params": { "sessionId": "s1", "update": update } })
+        };
+        for raw in [
+            json!([done("edit")]),
+            json!([done("execute")]),
+            json!([done("other")]),
+            json!([ask("read", "a.txt"), done("edit")]),
+            json!([ask("read", "a.txt"), done("other")]),
+            json!([ask("read", "../a.txt"), done("read")]),
+            json!([ask("other", "a.txt"), done("other")]),
+        ] {
+            let t = run(agent, &format!("raw {raw}"));
+            let e = t.error.unwrap_or_else(|| panic!("{agent}: {raw}"));
+            assert!(e.message.contains("that it may not"), "{agent}: {e:?}");
         }
     }
     let t = run("opencode", r#"tool read {"filePath":"a.txt"}"#);

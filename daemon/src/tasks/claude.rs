@@ -290,7 +290,10 @@ impl Talk<'_> {
             }
             let id = c["tool_use_id"].as_str().unwrap_or("");
             let tool = self.tools.get(id).map_or("a tool", String::as_str);
-            if tool != ANSWER && !self.asks.agreed.lock().unwrap().contains(id) {
+            // (a yes for reading isn't one for whatever comes with the same id)
+            let agreed =
+                tools(self.job).0.contains(&tool) && self.asks.agreed.lock().unwrap().contains(id);
+            if tool != ANSWER && !agreed {
                 let words = format!("Claude Code used {tool} without asking and was ended");
                 return Err(Failure::new(ErrorKind::AgentFailed, words));
             }

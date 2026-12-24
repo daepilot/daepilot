@@ -12,8 +12,9 @@
 //!   (tried with names; that `.*` fits the ones it may get later is what its documentation says). But since 1.5.25 a
 //!   hook that fails or takes too long lets the tool through, and what it did is known only afterwards: not strict
 //!
-//! For a task that may only read, these three are given only what reads, and whatever else they ask for is refused. That
-//! was tried with stand-ins only, not with the programs.
+//! For a task that may only read, these three are given only what reads, and whatever else they ask for is refused. If
+//! they do it all the same, by what they say of it, the task ends. That was tried with stand-ins only, not with the
+//! programs.
 //!
 //! Droid 1.28.0 isn't logged in here and the others aren't installed. What they do is known only from their
 //! documentation and from Maestro, which drives them, so nothing is promised for them.
@@ -27,7 +28,7 @@ use daepilot_protocol::{ErrorKind, Failure};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -91,8 +92,8 @@ pub struct Setup {
 const ALL: &[&str] = &[
     "read", "search", "edit", "delete", "move", "execute", "fetch",
 ];
-/// Those that do more than read.
-const MORE: &[&str] = &["edit", "delete", "move", "execute", "fetch"];
+/// What it may do that may only read. (`think` does nothing at all.)
+const READS: &[&str] = &["read", "search", "think"];
 
 const UNKNOWN: Held = Held::Loose(
     "It keeps your own settings for it, with their instructions, hooks and MCP servers, and may read files anywhere and run commands without asking.",
@@ -861,12 +862,16 @@ impl Heard<'_> {
         let tool = self.tool(u);
         let held = self.agent.held(self.job.work());
         let kind = tool["kind"].as_str().unwrap_or("other");
+        let id = u["toolCallId"].as_str().unwrap_or("");
+        // a yes was only ever for reading there: this is something else, or was refused
+        if self.job.read_only && (!READS.contains(&kind) || rpc.refused(id)) {
+            let words = format!("used a tool ({}) that it may not", tool_name(&tool));
+            return self.end(words);
+        }
         // it was kept from it, or asks before it
         let asks = self.agent.asks;
-        let known = asks.contains(&kind)
-            || self.job.read_only && MORE.contains(&kind)
-            || self.job.folder.is_none() && !asks.is_empty();
-        if rpc.agreed(u["toolCallId"].as_str().unwrap_or("")) || held != Held::Strict && !known {
+        let known = asks.contains(&kind) || self.job.folder.is_none() && !asks.is_empty();
+        if rpc.agreed(id) || held != Held::Strict && !known {
             return Ok(());
         }
         self.end(format!("used a tool ({}) without asking", tool_name(&tool)))
@@ -984,16 +989,16 @@ impl Peer for Heard<'_> {
             yes: yes.unwrap_or_default(),
             no,
         };
+        let inside = |f: &PathBuf| self.agent.reads && reads_inside(&call, f, &self.job.home);
         match folder {
             None => rpc.answer(q, false),
+            Some(f) if self.job.read_only => rpc.answer(q, !part && inside(f)),
             Some(_) if part => {
                 let mut all = given(&first);
                 all["asks"] = given(ask);
                 rpc.put(q, tool_name(&first), all);
             }
-            Some(f) if self.agent.reads && reads_inside(&call, f, &self.job.home) => {
-                rpc.answer(q, true)
-            }
+            Some(f) if inside(f) => rpc.answer(q, true),
             Some(_) => rpc.put(q, tool_name(&call), given(&call)),
         }
         Ok(())

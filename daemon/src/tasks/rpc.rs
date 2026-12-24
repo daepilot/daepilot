@@ -5,7 +5,7 @@ use super::agent::{Run, Silence, TICK, failure};
 use super::child::{Child, Input, Next};
 use daepilot_protocol::{ErrorKind, Failure};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -30,8 +30,8 @@ struct Asks {
     open: AtomicUsize,
     /// how often something was not allowed
     noes: AtomicUsize,
-    /// what got a yes, by the agent's own id for it
-    agreed: Mutex<HashSet<String>>,
+    /// what got a yes or a no, by the agent's own id for it. The last one counts: it may ask twice about one thing
+    answered: Mutex<HashMap<String, bool>>,
     /// questions it took back
     withdrawn: Mutex<HashSet<String>>,
     over: AtomicBool,
@@ -61,15 +61,10 @@ pub struct Question {
 
 impl Question {
     fn answer(self, asks: &Asks, input: &Input, yes: bool) {
-        let mut agreed = asks.agreed.lock().unwrap();
-        if yes {
-            agreed.insert(self.item);
-        } else {
-            // (it may have asked twice about one thing)
-            agreed.remove(&self.item);
+        asks.answered.lock().unwrap().insert(self.item, yes);
+        if !yes {
             asks.noes.fetch_add(1, Ordering::SeqCst);
         }
-        drop(agreed);
         let result = if yes { self.yes } else { self.no };
         reply(input, self.id, result);
     }
@@ -202,12 +197,16 @@ impl Rpc {
     }
 
     pub fn agreed(&self, item: &str) -> bool {
-        self.asks.agreed.lock().unwrap().contains(item)
+        self.asks.answered.lock().unwrap().get(item) == Some(&true)
+    }
+
+    pub fn refused(&self, item: &str) -> bool {
+        self.asks.answered.lock().unwrap().get(item) == Some(&false)
     }
 
     /// The next thing with this id is another one.
     pub fn forget(&self, item: &str) {
-        self.asks.agreed.lock().unwrap().remove(item);
+        self.asks.answered.lock().unwrap().remove(item);
     }
 
     pub fn noes(&self) -> usize {
