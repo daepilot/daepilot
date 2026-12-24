@@ -210,6 +210,21 @@ fn what_an_app_lost_ends() {
     d.home.register("a", json!(["extension"]));
     let all = cli.call("extension.list", json!({})).unwrap();
     assert_eq!(all["extensions"][0]["state"], "starting");
+
+    // and all of it with the app
+    let mut a = d.home.app("a", json!(["process", "extension"]));
+    let p = json!({ "name": "p", "command": endless(), "keep": true });
+    a.call("process.start", p).unwrap();
+    let its = |end: &str| d.home.0.join("extensions").join(format!("x{end}"));
+    assert!(its("").exists() && its(".data").exists());
+    cli.call("app.remove", json!({ "app": "a" })).unwrap();
+    assert!(a.ended());
+    assert_eq!(busy(&mut cli), json!({}));
+    let all = cli.call("extension.list", json!({})).unwrap();
+    assert_eq!(all["extensions"], json!([]));
+    wait_for("its folders to go", || {
+        !its("").exists() && !its(".data").exists()
+    });
 }
 
 /// Whatever the folder it was told to live in lets others do.
