@@ -114,6 +114,8 @@ export interface ExtensionInfo {
   /** Why it ended last, or didn't start, since the daemon started. Stays when it runs again. */
   lastError?: { at: number; message: string } | null;
   grants: Grant[];
+  /** The folder it keeps things in, as `Extension.data`. */
+  data?: string;
 }
 
 /** A line of an extension's log. */

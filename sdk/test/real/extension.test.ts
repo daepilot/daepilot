@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -76,6 +76,45 @@ describe("extensions of the real daemon", { skip: unready }, () => {
     // It is wanted most when nothing runs.
     await daemon.stop();
     assert.match(await command("extensions", "log", "one"), /stopped by the user/);
+  });
+
+  test("what it keeps is there after an update, also what it had only in memory", async () => {
+    const { extensions } = daepilot;
+    const code = `
+      import { readFileSync, writeFileSync } from "node:fs";
+      import { join } from "node:path";
+      const self = await extension();
+      const file = join(self.data, "count");
+      let count = 0;
+      try { count = Number(readFileSync(file, "utf8")); } catch {}
+      self.onCall((method) => (method === "slow" ? (count = NaN) : ++count));
+      self.onStop(async () => {
+        await new Promise((done) => setTimeout(done, Number.isNaN(count) ? 60_000 : 200));
+        writeFileSync(file, String(count));
+      });`;
+    const { data } = await extensions.install(await make(code));
+    await extensions.call("one", "count");
+    assert.equal(await extensions.call("one", "count"), 2);
+    await extensions.install(await make(code, { version: "2" }));
+    assert.equal(await extensions.call("one", "count"), 3);
+    await daemon.stop();
+    await daemon.start();
+    assert.equal(await extensions.call("one", "count"), 4);
+    // One that takes too long is ended all the same.
+    await extensions.call("one", "slow");
+    const began = Date.now();
+    await extensions.stop("one");
+    assert.ok(Date.now() - began < 15_000);
+    assert.equal(readFileSync(join(data!, "count"), "utf8"), "3");
+    assert.ok((await extensions.log("one")).some((l) => l.text === "it is ended before it was done stopping"));
+    // The stop lasts.
+    await daemon.stop();
+    await daemon.start();
+    assert.equal((await one()).state, "stopped");
+    assert.equal((await extensions.install(await make(code, { version: "3" }))).state, "stopped");
+    assert.equal((await extensions.start("one")).state, "running");
+    await extensions.remove("one");
+    assert.throws(() => readFileSync(join(data!, "count")), { code: "ENOENT" });
   });
 
   test("a call right after a crash, and after a restart of the daemon, is answered", async () => {

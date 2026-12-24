@@ -52,7 +52,7 @@ impl Extensions {
             pauses = (pauses * 2).min(60);
             loop {
                 match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
-                    Ok(Msg::Stop) => return,
+                    Ok(Msg::Stop(_)) => return,
                     Ok(_) => {}
                     Err(_) => break,
                 }
@@ -107,7 +107,15 @@ impl Extensions {
                             why.get_or_insert(how);
                             break;
                         }
-                        Ok(Msg::Stop) | Err(RecvTimeoutError::Disconnected) => {
+                        Ok(Msg::Stop(how)) => {
+                            // the daemon that stops says it to all, and then to each
+                            if how == Stop::Warned && !stopped {
+                                self.warn(name, &log);
+                            }
+                            stopped = true;
+                            tree.kill();
+                        }
+                        Err(RecvTimeoutError::Disconnected) => {
                             stopped = true;
                             tree.kill();
                         }
@@ -145,6 +153,29 @@ impl Extensions {
             self.ctx.out.close(conn);
         }
         if stopped { None } else { why }
+    }
+
+    /// Tells it that it is about to be ended, and waits for it to be done, not for long. One that doesn't know the
+    /// request says so at once.
+    fn warn(&self, name: &str, log: &Log) {
+        let conn = {
+            let st = self.lock();
+            st.all.get(name).and_then(|e| e.conns.last().copied())
+        };
+        let Some(conn) = conn.filter(|c| self.ctx.out.unanswered(*c) < QUIET) else {
+            return;
+        };
+        let ms = json!({ "ms": FINISH.as_millis() as u64 });
+        let done = self.ctx.out.request(conn, "extension.stopping", ms, FINISH);
+        match done {
+            Err(e) if e.kind == ErrorKind::Timeout => {
+                log.say("it is ended before it was done stopping");
+            }
+            Err(e) if e.kind == ErrorKind::Internal => {
+                log.say(&format!("it failed as it stopped: {}", e.message));
+            }
+            _ => {}
+        }
     }
 
     /// Looks whether it still answers, and tells when that changes. False: it hangs.
@@ -191,6 +222,8 @@ impl Extensions {
         } else {
             program.into()
         };
+        let data = data(&self.dir, &r.name);
+        safe::create_dir(&data)?;
         let mut cmd = Command::new(program);
         cmd.args(&r.command[1..])
             .current_dir(&place)
@@ -201,6 +234,7 @@ impl Extensions {
             .envs(crate::env::user())
             .env("DAEPILOT_URL", url)
             .env("DAEPILOT_EXTENSION", &r.name)
+            .env("DAEPILOT_DATA", &data)
             .env("DAEPILOT_TOKEN", token);
         let (mut child, tree) = tree::spawn(&mut cmd)?;
         let tree = Arc::new(tree);

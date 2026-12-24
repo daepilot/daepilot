@@ -125,7 +125,15 @@ impl Extensions {
 
     /// Puts what is in `new` in place, and starts it if it is to run. With `ops` held.
     fn put(&self, who: &Caller, m: folder::Manifest, new: &Path) -> Result<(), Failure> {
-        let ran = self.halt(&m.name, "stopped for another version");
+        let off = {
+            let st = self.lock();
+            st.all.get(&m.name).map(|e| e.record.off)
+        };
+        if off.is_none() {
+            // of one that is gone, maybe of another app
+            self.clear(&m.name)?;
+        }
+        let ran = self.halt(&m.name, "stopped for another version", Stop::Warned);
         let place = self.dir.join(&m.name);
         let old = aside(&self.dir, &m.name);
         let had = place.exists();
@@ -142,6 +150,7 @@ impl Extensions {
             command: m.command,
             autostart: m.autostart,
             grants: m.grants,
+            off: off.unwrap_or(false),
         };
         if let Err(e) =
             rename(new, &place).and_then(|()| safe::write(&self.record(&m.name), &record))
@@ -154,7 +163,7 @@ impl Extensions {
             return Err(e);
         }
         let _ = std::fs::remove_dir_all(&old);
-        let start = record.autostart || ran;
+        let start = (record.autostart && !record.off) || ran;
         {
             let mut st = self.lock();
             let log = match st.all.get(&m.name) {
@@ -162,7 +171,7 @@ impl Extensions {
                 None => Arc::new(Log::new(&self.dir, &m.name)),
             };
             log.say(&format!("version {} is installed", record.version));
-            let ext = Ext::new(record, log);
+            let ext = Ext::new(record, log, &self.dir);
             self.tell(&ext);
             st.all.insert(m.name.clone(), ext);
         }

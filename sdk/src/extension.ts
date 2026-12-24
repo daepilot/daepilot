@@ -16,6 +16,7 @@ export interface ExtensionOptions {
 export class Extension extends Daepilot {
   #link: Link;
   #handler: ((method: string, params: any, app: string) => unknown) | undefined;
+  #finish: ((ms: number) => unknown) | undefined;
   #ready!: () => void;
   #isReady = new Promise<void>((ready) => (this.#ready = ready));
 
@@ -25,6 +26,10 @@ export class Extension extends Daepilot {
     this.#link = link;
     link.onRequest = async (method, params) => {
       await this.#isReady;
+      if (method === "extension.stopping" && this.#finish) {
+        await this.#finish(params.ms);
+        return {};
+      }
       if (method !== "extension.invoke" || !this.#handler) throw new DaepilotError("unknown_method", method);
       return this.#handler(params.method, params.params, params.app);
     };
@@ -36,6 +41,22 @@ export class Extension extends Daepilot {
     this.#ready();
   }
 
+  /**
+   * It is about to be ended: stopped, removed, or another version comes. The daemon ends it when `handler` is done, or
+   * after `ms` (3000). It isn't called after a crash, or when the computer loses its power.
+   */
+  onStop(handler: (ms: number) => unknown): void {
+    this.#finish = handler;
+  }
+
+  /** A folder for what it wants to find again. It stays over updates, and is deleted when the extension is removed. */
+  get data(): string {
+    const folder = process.env.DAEPILOT_DATA;
+    if (!folder) throw new DaepilotError("unsupported", "this daemon is too old to give an extension a folder");
+    return folder;
+  }
+
+  /** What the app hears with `extensions.onEvent`, while it is connected. */
   emit(event: string, params: unknown = {}): Promise<void> {
     return this.#link.request("extension.emit", { event, params }, () => {});
   }

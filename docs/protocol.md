@@ -43,6 +43,7 @@ All apps share one daemon, and it is as new as the newest of them. So a daemon s
 | `tasks/<app>/loose.json` | what the user agreed to for each agent that is only loosely held |
 | `extensions/<name>/`, `extensions/<name>.json` | installed extensions; what the user agreed to for each |
 | `extensions/<name>.log`, `extensions/<name>.log.1` | what it wrote, and what the daemon did with it: at most 1 MB, and the 1 MB before that |
+| `extensions/<name>.data/` | what an extension keeps |
 | `devices.json` | paired devices, SHA-256 of their tokens; whether `remote` is on, its port and other options |
 | `remote.key` | the private half of the daemon's key for sealed connections, readable by this user only |
 
@@ -234,11 +235,14 @@ A program of its own that the daemon keeps running, so it works while the app is
 - `command` is at most 500 characters. Its first part is looked for in `PATH`, or in the folder when it has a `/`.
 - An extension's grants are part of its app's, never `extension` or `remote`.
 - The folder is at most 256 MB and 50000 files, without links that lead out of it. Installing again replaces it.
-- An extension: `{name, version, app, state: "stopped" \| "starting" \| "running" \| "failed", error, lastError, grants}`. `error` is why it doesn't run now, or that it doesn't answer. `lastError`: `{at, message}`, why it ended last, or didn't start, or null; it stays when it runs again, until the daemon ends.
+- An extension: `{name, version, app, state: "stopped" \| "starting" \| "running" \| "failed", error, lastError, grants, data}`. `data` is its folder `DAEPILOT_DATA`. `error` is why it doesn't run now, or that it doesn't answer. `lastError`: `{at, message}`, why it ended last, or didn't start, or null; it stays when it runs again, until the daemon ends.
 - `extension.log`: the last 200 lines, or `lines` of them, at most 10000, the oldest first. `from` is `stdout`, `stderr` or `daepilot`, which says when it was started, stopped and ended, and why. The log goes on over updates and restarts, and goes with the extension. The extension's token is left out of it and of the errors. A line of more than 8 KB is cut in several.
 - `install` copies the folder and asks the person at the computer, naming the command and its grants. One at a time per app: a second one meanwhile is `exists`. It belongs to the app that installed it; only that app and the command line see it.
-- It is started in its folder with `DAEPILOT_URL`, `DAEPILOT_EXTENSION` and `DAEPILOT_TOKEN` (new at every start), and says `hello` with them within 30 s. It has its own tasks and processes, as an app named `ext:<name>`.
-- `autostart`: it starts with the daemon. When a newer daemon takes over, those that ran go on there and the others don't start, whatever `autostart` says.
+- It is started in its folder with `DAEPILOT_URL`, `DAEPILOT_EXTENSION`, `DAEPILOT_TOKEN` (new at every start) and `DAEPILOT_DATA`, and says `hello` with them within 30 s. It has its own tasks and processes, as an app named `ext:<name>`.
+- `DAEPILOT_DATA` is a folder of its own for what it wants to find again. It stays over updates and goes when the extension is removed. The folder the extension runs in doesn't: an update is a new one.
+- Before the daemon ends an extension it asks it `extension.stopping {ms}`: `stop`, `remove`, another version, the daemon itself stopping. The extension answers when it is done, and is ended then, or after `ms` (3000). An error is an answer too. It isn't asked when its app was removed or lost a grant that the extension has, or when it doesn't answer pings.
+- `autostart`: it starts with the daemon, and when it is installed. When a newer daemon takes over, those that ran go on there and the others don't start, whatever `autostart` says.
+- `extension.stop` lasts until `extension.start`: over a restart of the daemon, and another version doesn't start either.
 - One that ends by itself is started again after 1, 2, 4… up to 60 s. After 5 ends within 5 minutes it is `failed`.
 - One whose last connection is gone has 30 s to say `hello` again.
 - `extension.call`: the daemon asks the extension `extension.invoke {app, method, params}`, and it answers within 60 s. While it is `starting`, or replaced by another version, the call waits, up to 60 s, then it is `timeout`. When it is `stopped` or `failed` the call is `unsupported`, and the message says why it doesn't run. `interrupted`: it ended before it answered, and may have done some of it.

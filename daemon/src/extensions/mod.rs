@@ -22,13 +22,15 @@ use log::Log;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 const ANSWER: Duration = Duration::from_secs(60);
+/// What one that is about to be ended has to finish.
+const FINISH: Duration = Duration::from_secs(3);
 /// An extension that emits faster than its app reads is held up while this much is on its way to the app, but not for
 /// longer than that: an app that doesn't read at all is dropped by the server.
 const ON_ITS_WAY: usize = 4 * 1024 * 1024;
@@ -60,6 +62,9 @@ struct Record {
     command: Vec<String>,
     autostart: bool,
     grants: Vec<Grant>,
+    /// was stopped by its app or the user, until one of them starts it
+    #[serde(default)]
+    off: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Serialize)]
@@ -75,7 +80,14 @@ enum Msg {
     /// a connection came or went
     Conns,
     Ended(String),
-    Stop,
+    Stop(Stop),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Stop {
+    /// it is told, and has a moment to finish
+    Warned,
+    AtOnce,
 }
 
 /// Why it ended last, or didn't start. Kept while it runs again.
@@ -98,6 +110,7 @@ struct Ext {
     error: Option<String>,
     last_error: Option<Trouble>,
     log: Arc<Log>,
+    data: PathBuf,
     /// hash of this run's token; None: nothing may say hello
     token: Option<String>,
     /// counts its runs; `greeted` is the one that last said hello
@@ -110,8 +123,9 @@ struct Ext {
 }
 
 impl Ext {
-    fn new(record: Record, log: Arc<Log>) -> Ext {
+    fn new(record: Record, log: Arc<Log>, dir: &Path) -> Ext {
         Ext {
+            data: data(dir, &record.name),
             record,
             is: Is::Stopped,
             error: None,
@@ -139,7 +153,7 @@ impl Ext {
             grants,
             ..
         } = &self.record;
-        json!({ "name": name, "version": version, "app": app, "state": self.is, "error": self.error, "lastError": self.last_error, "grants": grants })
+        json!({ "name": name, "version": version, "app": app, "state": self.is, "error": self.error, "lastError": self.last_error, "grants": grants, "data": self.data })
     }
 }
 
@@ -156,6 +170,11 @@ struct State {
     /// is stopped only to start again, in another version or with other grants
     again: Option<String>,
     stopped: bool,
+}
+
+/// Where extension `name` keeps what it wants to find again. Its own folder is another one after an update.
+fn data(dir: &Path, name: &str) -> PathBuf {
+    dir.join(format!("{name}.data"))
 }
 
 /// Extension `name`, if `who` may see it.
@@ -209,7 +228,7 @@ impl Extensions {
                     .filter(|r| r.name == name && !r.command.is_empty())
             {
                 let log = Arc::new(Log::new(&dir, name));
-                state.all.insert(name.into(), Ext::new(r, log));
+                state.all.insert(name.into(), Ext::new(r, log, &dir));
             }
         }
         Arc::new_cyclic(|me| Extensions {
@@ -230,7 +249,7 @@ impl Extensions {
             let ran = st.ran.take();
             let goes = |r: &&Record| {
                 ran.as_ref()
-                    .map_or(r.autostart, |ran| ran.contains(&r.name))
+                    .map_or(r.autostart && !r.off, |ran| ran.contains(&r.name))
             };
             let own = st.all.values().map(|e| &e.record).filter(goes);
             own.map(|r| (r.name.clone(), r.app.clone())).collect()
@@ -327,13 +346,41 @@ impl Extensions {
         self.dir.join(format!("{name}.json"))
     }
 
-    /// Stops it and takes away what it had. With `ops` held.
+    /// Keeps whether it is to stay stopped, also after the daemon or the extension is another one.
+    fn switch(&self, name: &str, off: bool) -> Result<(), Failure> {
+        let mut st = self.lock();
+        match st.all.get_mut(name) {
+            Some(e) if e.record.off != off => {
+                e.record.off = off;
+                safe::write(&self.record(name), &e.record)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Takes away what extension `name` kept.
+    fn clear(&self, name: &str) -> Result<(), Failure> {
+        let (data, gone) = (
+            data(&self.dir, name),
+            self.dir.join(format!(".gone-{}", safe::id())),
+        );
+        if data.exists() {
+            rename(&data, &gone)?;
+            let _ = std::fs::remove_dir_all(&gone);
+        }
+        Ok(())
+    }
+
+    /// Takes away one that is stopped, with what it had. With `ops` held.
     fn remove(&self, name: &str) -> Result<(), Failure> {
-        self.halt(name, "removed");
         let place = self.dir.join(name);
         let old = self.dir.join(format!(".gone-{}", safe::id()));
         if place.exists() {
             rename(&place, &old)?;
+        }
+        if let Err(e) = self.clear(name) {
+            let _ = rename(&old, &place);
+            return Err(e);
         }
         let _ = std::fs::remove_file(self.record(name));
         if let Some(ext) = self.lock().all.get(name) {
@@ -356,7 +403,7 @@ impl Extensions {
             }
         }
         // a keeper that gave up
-        self.halt(name, "");
+        self.halt(name, "", Stop::AtOnce);
         let mut st = self.lock();
         let (Some(me), false) = (self.me.upgrade(), st.stopped) else {
             return;
@@ -372,7 +419,7 @@ impl Extensions {
 
     /// Stops it, and returns once nothing it started is left. With `ops` held. `why` is for its log. Whether it was
     /// running.
-    fn halt(&self, name: &str, why: &str) -> bool {
+    fn halt(&self, name: &str, why: &str, how: Stop) -> bool {
         let keeper = {
             let mut st = self.lock();
             st.all.get_mut(name).and_then(|e| {
@@ -383,7 +430,7 @@ impl Extensions {
             })
         };
         if let Some((tx, thread)) = keeper {
-            let _ = tx.send(Msg::Stop);
+            let _ = tx.send(Msg::Stop(how));
             let _ = thread.join();
         }
         let mut st = self.lock();
@@ -540,9 +587,18 @@ impl Module for Extensions {
                     _ => "stopped by the app",
                 };
                 match method {
-                    "extension.remove" => return self.remove(&name).map(|()| json!({})),
-                    "extension.start" => self.start(&name),
-                    _ => _ = self.halt(&name, by),
+                    "extension.remove" => {
+                        self.halt(&name, "removed", Stop::Warned);
+                        return self.remove(&name).map(|()| json!({}));
+                    }
+                    "extension.start" => {
+                        self.switch(&name, false)?;
+                        self.start(&name);
+                    }
+                    _ => {
+                        self.switch(&name, true)?;
+                        self.halt(&name, by, Stop::Warned);
+                    }
                 }
                 view(&name)
             }
@@ -612,10 +668,17 @@ impl Module for Extensions {
             .filter(|e| e.record.app == app)
             .map(|e| e.record.name.clone())
             .collect();
+        let most = self.most(app).unwrap_or_default();
         for name in names {
-            // its connection still holds the old grants
+            // its connection still holds the old grants: not a moment longer when one of them is lost
+            let lost = |e: &mut Ext| e.record.grants.iter().any(|g| !most.contains(g));
+            let how = match self.lock().all.get_mut(&name).is_some_and(lost) {
+                true => Stop::AtOnce,
+                false => Stop::Warned,
+            };
             self.again(&name, || {
-                if self.halt(&name, "starts again: what its app may do has changed") {
+                let why = "starts again: what its app may do has changed";
+                if self.halt(&name, why, how) {
                     self.start(&name);
                 }
             });
@@ -636,6 +699,7 @@ impl Module for Extensions {
             .map(|e| e.record.name.clone())
             .collect();
         for name in names {
+            self.halt(&name, "removed with its app", Stop::AtOnce);
             let _ = self.remove(&name);
         }
     }
@@ -646,11 +710,13 @@ impl Module for Extensions {
         let names: Vec<String> = {
             let st = self.lock();
             // all at once, then each is waited for
-            st.all.values().for_each(|e| e.tell(Msg::Stop));
+            st.all
+                .values()
+                .for_each(|e| e.tell(Msg::Stop(Stop::Warned)));
             st.all.keys().cloned().collect()
         };
         for name in names {
-            self.halt(&name, "the daemon stops");
+            self.halt(&name, "the daemon stops", Stop::Warned);
         }
     }
 }

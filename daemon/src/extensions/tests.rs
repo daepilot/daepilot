@@ -23,7 +23,7 @@ fn as_an_extension() {
     let grand = std::env::var("GRANDCHILD").is_ok();
     let mut to = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
     let env = |k| std::env::var(k).unwrap_or_default();
-    let me = json!({ "token": token, "url": env("DAEPILOT_URL"), "name": env("DAEPILOT_EXTENSION"), "grand": grand });
+    let me = json!({ "token": token, "url": env("DAEPILOT_URL"), "name": env("DAEPILOT_EXTENSION"), "data": env("DAEPILOT_DATA"), "grand": grand });
     writeln!(to, "{me}").unwrap();
     if !grand && Path::new("family").exists() {
         let mut again = Command::new(std::env::current_exe().unwrap());
@@ -724,6 +724,114 @@ fn what_was_stopped_stays_so_after_an_update() {
     next.started("ws://127.0.0.1:2/v1");
     let list = next.call(&cli(9), "extension.list", json!({})).unwrap();
     assert_eq!(list["extensions"][0]["state"], "stopped");
+}
+
+/// `autostart` starts nothing that somebody stopped, whatever comes: a new daemon, or another version.
+#[test]
+fn a_stop_lasts_until_it_is_started() {
+    let s = Scene::new(FAST);
+    let call = |x: &Extensions, method| {
+        let one = x.call(&app("a"), method, json!({ "name": "phone" }));
+        one.unwrap()["extension"]["state"].clone()
+    };
+    s.install(&app("a"), &s.folder(json!({}))).unwrap();
+    let _kid = s.kid();
+    assert_eq!(call(&s.x, "extension.stop"), "stopped");
+    let made = s.install(&app("a"), &s.folder(json!({ "version": "2" })));
+    assert_eq!(made.unwrap()["state"], "stopped");
+    s.x.stop();
+    let next = Extensions::with(s.w.ctx(), FAST);
+    next.started("ws://127.0.0.1:2/v1");
+    assert_eq!(call(&next, "extension.start"), "starting");
+    next.stop();
+    let last = Extensions::with(s.w.ctx(), FAST);
+    last.started("ws://127.0.0.1:2/v1");
+    let list = last.call(&cli(9), "extension.list", json!({})).unwrap();
+    assert_eq!(list["extensions"][0]["state"], "starting");
+    last.stop();
+}
+
+#[test]
+fn what_it_keeps_stays_over_an_update_and_goes_with_it() {
+    let s = Scene::new(FAST);
+    let made = s.install(&app("a"), &s.folder(json!({}))).unwrap();
+    let kid = s.kid();
+    let data = PathBuf::from(kid.is["data"].as_str().unwrap());
+    assert_eq!(made["data"], json!(data));
+    assert!(data.starts_with(&s.x.dir) && !data.starts_with(s.x.dir.join("phone")));
+    std::fs::write(data.join("mine"), "1").unwrap();
+    s.install(&app("a"), &s.folder(json!({ "version": "2" })))
+        .unwrap();
+    assert_eq!(s.kid().is["data"], json!(data));
+    assert!(data.join("mine").is_file());
+
+    // a file that can't go now: it stays installed, with all it had
+    #[cfg(windows)]
+    {
+        let read = std::fs::File::open(data.join("mine")).unwrap();
+        let name = json!({ "name": "phone" });
+        let gone = s.call(&app("a"), "extension.remove", name);
+        assert_eq!(gone, Err(ErrorKind::Internal));
+        drop(read);
+        assert!(data.join("mine").is_file() && s.x.dir.join("phone").is_dir());
+        assert_eq!(s.state().0, "stopped");
+    }
+    s.call(&app("a"), "extension.remove", json!({ "name": "phone" }))
+        .unwrap();
+    assert_eq!(std::fs::read_dir(&s.x.dir).unwrap().count(), 0);
+
+    // left by a daemon that ended in the middle: not for the next one of that name
+    std::fs::create_dir(&data).unwrap();
+    std::fs::write(data.join("mine"), "1").unwrap();
+    s.install(&app("b"), &s.folder(json!({}))).unwrap();
+    s.kid();
+    assert!(data.is_dir() && !data.join("mine").exists());
+}
+
+#[test]
+fn it_is_told_before_it_is_ended() {
+    let s = Scene::new(FAST);
+    let told = || {
+        let mut all = s.w.out.requests.lock().unwrap();
+        let ms = |(conn, method, params, max): (u64, String, Value, Duration)| {
+            assert_eq!(params, json!({ "ms": 3000 }));
+            assert!(method == "extension.stopping" && max == FINISH);
+            conn
+        };
+        all.drain(..).map(ms).collect::<Vec<_>>()
+    };
+    s.install(&app("a"), &s.folder(json!({ "grants": ["run"] })))
+        .unwrap();
+    let mut kid = s.kid();
+    s.hello(&kid, 7);
+    let made = s.folder(json!({ "grants": ["run"], "version": "2" }));
+    s.install(&app("a"), &made).unwrap();
+    assert!(kid.dead());
+    assert_eq!(told(), [7]);
+    // more for its app: it starts again, with a moment to finish
+    let kid = s.kid();
+    s.hello(&kid, 8);
+    s.x.changed("a");
+    assert_eq!(told(), [8]);
+    // less: not a moment longer
+    let kid = s.kid();
+    s.hello(&kid, 9);
+    s.w.out.grant("a", &[Grant::Extension]);
+    s.x.changed("a");
+    assert!(told().is_empty());
+    // one that hangs wouldn't hear it
+    let kid = s.kid();
+    s.hello(&kid, 10);
+    s.w.out.unanswered.lock().unwrap().insert(10, 3);
+    s.call(&app("a"), "extension.stop", json!({ "name": "phone" }))
+        .unwrap();
+    assert!(told().is_empty());
+    s.call(&app("a"), "extension.start", json!({ "name": "phone" }))
+        .unwrap();
+    let kid = s.kid();
+    s.hello(&kid, 11);
+    s.x.stop();
+    assert_eq!(told(), [11]);
 }
 
 /// The daemon ended after the old folder was put aside and before the new one was in its place.

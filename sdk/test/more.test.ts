@@ -110,6 +110,18 @@ test("an extension: hello from its environment, invoke, emit, and the end", asyn
   assert.equal((await invoke("add", { a: 1, b: 2 })).result, 3);
   assert.deepEqual((await invoke("refuse")).error, { code: -32000, message: "nothing for ide", data: { kind: "not_found" } });
   assert.equal((await invoke("x")).error.data.kind, "internal");
+  const stopping = () => daemon.request("ext:phone", "extension.stopping", { ms: 3000 });
+  assert.equal((await stopping()).error.data.kind, "unknown_method");
+  let told = 0;
+  self.onStop(async (ms) => {
+    await new Promise(setImmediate);
+    told = ms;
+  });
+  assert.deepEqual((await stopping()).result, {});
+  assert.equal(told, 3000);
+  assert.throws(() => self.data, { kind: "unsupported" });
+  process.env.DAEPILOT_DATA = "there";
+  assert.equal(self.data, "there");
   daemon.canned.set("extension.emit", {});
   await self.emit("rang", { by: "me" });
   assert.deepEqual(daemon.seen.at(-1), { method: "extension.emit", params: { event: "rang", params: { by: "me" } } });

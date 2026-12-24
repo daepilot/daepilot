@@ -169,11 +169,12 @@ fn is_session(name: &OsStr) -> bool {
         ALL_PROXY NO_PROXY http_proxy https_proxy ftp_proxy all_proxy no_proxy WSL_DISTRO_NAME WSL_INTEROP WSLENV \
         __CF_USER_TEXT_ENCODING";
     // an extension's own, and that of one start of an app
-    const NOT: [&str; 5] = [
+    const NOT: [&str; 6] = [
         "DAEPILOT_TREE",
         "DAEPILOT_TOKEN",
         "DAEPILOT_URL",
         "DAEPILOT_EXTENSION",
+        "DAEPILOT_DATA",
         "XDG_ACTIVATION_TOKEN",
     ];
     let Some(name) = name.to_str() else {
@@ -224,7 +225,12 @@ pub fn of_session() -> std::io::Result<Env> {
         }
         DestroyEnvironmentBlock(block);
     }
-    let of_one = ["DAEPILOT_TOKEN", "DAEPILOT_URL", "DAEPILOT_EXTENSION"];
+    let of_one = [
+        "DAEPILOT_TOKEN",
+        "DAEPILOT_URL",
+        "DAEPILOT_EXTENSION",
+        "DAEPILOT_DATA",
+    ];
     all.retain(|(k, _)| !is_ours(k));
     all.extend(
         own()
