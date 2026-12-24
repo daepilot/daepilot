@@ -268,7 +268,9 @@ describe("against the real daemon and relay", { skip: unready }, () => {
   });
 
   test("kill takes what a process that ended has left behind", async () => {
-    const leave = "require('child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' }).unref()";
+    // On Windows Node takes its children along when it ends, unless they are detached. Elsewhere such a one breaks away.
+    const own = "{ stdio: 'ignore', detached: process.platform === 'win32' }";
+    const leave = `require('child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], ${own}).unref()`;
     const daepilot = await app();
     const p = await daepilot.process.start({ name: "leaves", command: [process.execPath, "-e", leave] });
     assert.equal(await p.ended(), 0);
