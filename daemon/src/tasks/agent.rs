@@ -75,6 +75,8 @@ pub struct Job {
     pub schema: Option<Schema>,
     /// where it may work; None = it only answers
     pub folder: Option<PathBuf>,
+    /// the daemon's own, with nothing in it for an agent
+    pub home: PathBuf,
     /// an empty folder to answer in
     pub empty: PathBuf,
     /// the task's own files start with this

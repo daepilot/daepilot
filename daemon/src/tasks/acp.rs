@@ -951,7 +951,9 @@ impl Peer for Heard<'_> {
                 all["asks"] = given(ask);
                 rpc.put(q, tool_name(&first), all);
             }
-            Some(f) if self.agent.reads && reads_inside(&call, f) => rpc.answer(q, true),
+            Some(f) if self.agent.reads && reads_inside(&call, f, &self.job.home) => {
+                rpc.answer(q, true)
+            }
             Some(_) => rpc.put(q, tool_name(&call), given(&call)),
         }
         Ok(())
@@ -1006,8 +1008,8 @@ fn places(call: &Value) -> impl Iterator<Item = &str> {
     all.filter_map(|l| l["path"].as_str())
 }
 
-/// Whether this only reads, and only in `folder`, by every path in it.
-fn reads_inside(call: &Value, folder: &Path) -> bool {
+/// Whether this only reads, and only in `folder`, by every path in it, and nothing of `home`, the daemon's own.
+fn reads_inside(call: &Value, folder: &Path, home: &Path) -> bool {
     if call["kind"] != "read" && call["kind"] != "search" {
         return false;
     }
@@ -1029,7 +1031,12 @@ fn reads_inside(call: &Value, folder: &Path) -> bool {
         Some(rest) if cfg!(windows) && rest.as_bytes().get(1) == Some(&b':') => rest.to_string(),
         _ => p.to_string(),
     };
-    !paths.is_empty() && paths.iter().all(|p| claude::is_inside(folder, &own(p)))
+    let reads = call["kind"] == "read";
+    let ok = |p: &&str| {
+        let p = own(p);
+        claude::is_inside(folder, &p) && claude::keeps_out(home, folder, reads.then_some(&p))
+    };
+    !paths.is_empty() && paths.iter().all(ok)
 }
 
 #[cfg(test)]
@@ -1061,7 +1068,7 @@ mod tests {
         let ok = |kind: &str, input: Value, places: &[&str]| {
             let at: Vec<Value> = places.iter().map(|p| json!({ "path": p })).collect();
             let call = json!({ "kind": kind, "rawInput": input, "locations": at });
-            reads_inside(&call, &folder)
+            reads_inside(&call, &folder, Path::new("elsewhere"))
         };
         let file = |p: &str| json!({ "filePath": p });
         assert!(ok("read", file("a.txt"), &["a.txt"]) && ok("read", json!({}), &["a"]));

@@ -380,7 +380,8 @@ impl Tasks {
             }
             Some(f) => {
                 let f = real_folder(f)?;
-                // an agent reads there without asking: the daemon's token, other apps' tasks
+                // an agent reads there without asking: the daemon's token, other apps' tasks. (In one that this is in,
+                // it is asked about)
                 if self.store.holds(&f) {
                     return Err(Failure::invalid("folder: it is daepilot's own"));
                 }
@@ -441,6 +442,7 @@ impl Tasks {
             model: ask.model.or_else(|| talk.as_ref()?.model.clone()),
             schema,
             folder,
+            home: claude::plain(&self.store.home().map_err(Failure::internal)?),
             empty: self.store.empty(&who.app).map_err(Failure::internal)?,
             files: self.store.files(&who.app, &id).map_err(Failure::internal)?,
             resume: talk.map(|t| t.session),

@@ -913,6 +913,51 @@ fn codex_asks_in_a_folder() {
     assert!(asked().is_empty());
 }
 
+/// The user's home folder, say: what the daemon keeps there isn't for an agent that a file told to look.
+#[test]
+fn the_daemons_own_files_are_asked_about() {
+    let outer = temp();
+    let home = outer.path().join(".daepilot");
+    std::fs::create_dir(&home).unwrap();
+    for f in [home.join("daemon.token"), outer.path().join("a.txt")] {
+        std::fs::write(f, "x").unwrap();
+    }
+    let (events, person) = (Arc::new(Events::default()), Person::who(Some(Choice::Deny)));
+    let dialog = Arc::new(Dialog::default());
+    *dialog.yes.lock().unwrap() = Some(true);
+    let d = Daemon {
+        tasks: Tasks::with(ctx(&home, &events, &dialog), person.clone(), like(&[])),
+        events,
+        person,
+        dialog,
+        home: outer,
+    };
+    let said = |agent: &str, prompt: &str| {
+        let folder = d.home.path();
+        d.said(json!({ "prompt": prompt, "folder": folder, "agent": agent, "loose": true }))
+    };
+    for (agent, prompt, answer) in [
+        ("claude", r#"tool Read {"file_path":"a.txt"}"#, "allowed"),
+        (
+            "claude",
+            r#"tool Read {"file_path":".daepilot/daemon.token"}"#,
+            "denied",
+        ),
+        ("claude", r#"tool Read {"file_path":".daepilot"}"#, "denied"),
+        ("claude", r#"tool Grep {"pattern":"."}"#, "denied"),
+        ("claude", r#"tool Glob {"pattern":"**/*.token"}"#, "denied"),
+        ("opencode", r#"tool read {"filePath":"a.txt"}"#, "allowed"),
+        (
+            "opencode",
+            r#"tool read {"filePath":".daepilot/daemon.token"}"#,
+            "denied",
+        ),
+        ("opencode", r#"tool search {"pattern":"**/*"}"#, "denied"),
+    ] {
+        assert_eq!(said(agent, prompt), answer, "{agent}: {prompt}");
+    }
+}
+
 #[test]
 fn the_others_ask_in_a_folder() {
     let d = daemon();
