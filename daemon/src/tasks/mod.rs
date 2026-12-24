@@ -17,6 +17,7 @@ mod scripted;
 mod store;
 #[cfg(test)]
 mod tests;
+mod usage;
 
 use crate::module::{Approver, Caller, Ctx, Method, Module, Outbox};
 use crate::safe::now_ms as now;
@@ -32,6 +33,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 use store::{Record, Store, Talk};
+use usage::Usage;
 
 /// Tasks that run at a time, over all apps.
 const RUNNING_MAX: usize = 4;
@@ -46,6 +48,8 @@ const SYSTEM_MAX: usize = 256 * 1024;
 const KEPT_MAX: usize = 200;
 const KEPT_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 const WAIT_MAX_MS: u64 = 60_000;
+/// Ended tasks in `task.all`.
+const ALL_MAX: usize = 100;
 
 const METHODS: &[Method] = &[
     ("agent.list", Some(Grant::Run)),
@@ -53,6 +57,10 @@ const METHODS: &[Method] = &[
     ("task.get", Some(Grant::Run)),
     ("task.list", Some(Grant::Run)),
     ("task.cancel", Some(Grant::Run)),
+    // for the user, over all apps
+    ("task.all", None),
+    ("task.stop", None),
+    ("task.usage", None),
 ];
 
 pub struct Tasks {
@@ -65,6 +73,7 @@ pub struct Tasks {
     looked: Mutex<Option<(Instant, bool, Vec<AgentInfo>)>>,
     loose: Loose,
     store: Store,
+    usage: Usage,
     state: Mutex<State>,
     /// a task ended, went away, or the daemon stops
     changed: Condvar,
@@ -174,6 +183,7 @@ impl Tasks {
 
     fn with(ctx: Ctx, approver: Arc<dyn Approver>, agents: Vec<Box<dyn Agent>>) -> Arc<Tasks> {
         let store = Store::new(&ctx.home);
+        let usage = Usage::new(&ctx.home);
         let mut state = State::default();
         let mut apps = HashSet::new();
         for mut record in store.load() {
@@ -209,6 +219,7 @@ impl Tasks {
             looked: Mutex::default(),
             loose: Loose::new(ctx),
             store,
+            usage,
             state: Mutex::new(state),
             changed: Condvar::new(),
         });
@@ -425,6 +436,7 @@ impl Tasks {
             record: Record {
                 app: who.app.clone(),
                 task,
+                began: None,
                 talk: None,
             },
             order: st.count,
@@ -464,8 +476,16 @@ impl Tasks {
         Ok((r.task.agent.clone(), talk.clone()))
     }
 
-    /// Saves a task as it is now and tells its app.
+    /// Saves a task as it is now and tells its app. Once for each state it comes to.
     fn tell(&self, e: &Entry) {
+        let (r, t) = (&e.record, &e.record.task);
+        match (r.began, t.ended_at) {
+            (Some(at), None) => self.usage.began(&r.app, &t.agent, at),
+            (Some(at), Some(end)) => {
+                self.usage.ran(&r.app, &t.agent, at, end.saturating_sub(at));
+            }
+            (None, _) => {}
+        }
         self.store.save(&e.record);
         self.out.to_app(
             &e.record.app,
@@ -485,6 +505,7 @@ impl Tasks {
             let Some(job) = e.job.take() else { continue };
             let app = e.record.app.clone();
             e.record.task.state = TaskState::Running;
+            e.record.began = Some(now());
             self.tell(e);
             let (me, agent, run) = (self.me.clone(), e.record.task.agent.clone(), e.run.clone());
             st.turn += 1;
@@ -614,6 +635,57 @@ impl Tasks {
         own.into_iter().map(Entry::task).collect()
     }
 
+    /// Every app's, newest first: all that haven't ended, and the last that have. Not what was asked or answered: any
+    /// program of the user can be the command line.
+    fn all(&self) -> Vec<Value> {
+        let st = self.lock();
+        let mut all: Vec<&Entry> = st.entries.values().collect();
+        all.sort_by_key(|e| std::cmp::Reverse((e.record.task.created_at, e.order)));
+        let mut ended = 0;
+        all.retain(|e| {
+            ended += usize::from(e.ended());
+            !e.ended() || ended <= ALL_MAX
+        });
+        let view = |e: &Entry| {
+            let (r, t) = (&e.record, &e.record.task);
+            json!({
+                "id": t.id, "app": r.app, "name": self.name(&r.app), "agent": self.agent_name(&t.agent),
+                "state": t.state, "createdAt": t.created_at, "startedAt": r.began, "endedAt": t.ended_at,
+                "error": t.error.as_ref().map(|e| e.kind),
+            })
+        };
+        all.into_iter().map(view).collect()
+    }
+
+    fn stop_any(&self, id: &str) -> Result<Value, Failure> {
+        let app = self.lock().entries.get(id).map(|e| e.record.app.clone());
+        self.cancel(&app.ok_or_else(not_found)?, id)?;
+        Ok(json!({}))
+    }
+
+    fn used(&self) -> Vec<Value> {
+        let view = |r: usage::Row| {
+            json!({
+                "at": r.at, "app": r.app, "name": self.name(&r.app), "agent": self.agent_name(&r.agent),
+                "tasks": r.tasks, "ms": r.ms,
+            })
+        };
+        self.usage.list(now()).into_iter().map(view).collect()
+    }
+
+    /// An app as the user knows it.
+    fn name(&self, app: &str) -> String {
+        match self.out.app(app) {
+            Some((name, _)) => name,
+            None => app.strip_prefix("ext:").unwrap_or(app).into(),
+        }
+    }
+
+    fn agent_name(&self, id: &str) -> String {
+        let agent = self.agents.iter().find(|a| a.id() == id);
+        agent.map_or(id, |a| a.name()).into()
+    }
+
     /// Drops an app's ended tasks that are too many or too old, but none that one that hasn't ended goes on with.
     fn prune(&self, st: &mut State, app: &str) {
         let open = st.entries.values().filter(|e| !e.ended());
@@ -693,7 +765,13 @@ impl Module for Tasks {
 
     fn call(&self, who: &Caller, method: &str, params: Value) -> Result<Value, Failure> {
         let task = |t: Task| json!({ "task": t });
+        if matches!(method, "task.all" | "task.stop" | "task.usage") {
+            who.is_cli(method)?;
+        }
         match method {
+            "task.all" => Ok(json!({ "tasks": self.all() })),
+            "task.stop" => self.stop_any(&read::<Get>(params)?.id),
+            "task.usage" => Ok(json!({ "usage": self.used() })),
             "agent.list" => Ok(json!({ "agents": self.agents() })),
             "task.run" => self.start(who, read(params)?).map(task),
             "task.get" => {
@@ -710,6 +788,7 @@ impl Module for Tasks {
     fn removed(&self, app: &str) {
         self.loose.removed(app);
         let mut st = self.lock();
+        self.usage.removed(app);
         st.turns.remove(app);
         let own = st.entries.iter().filter(|(_, e)| e.record.app == app);
         let ids: HashSet<String> = own.map(|(id, _)| id.clone()).collect();

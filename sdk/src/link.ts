@@ -34,6 +34,7 @@ const NEW = new Set([
   "extension.call",
   "remote.enable",
   "remote.invite",
+  "dashboard.open",
 ]);
 /** A daemon that makes room for a newer one has done all of these it was asked for, or never will. */
 const NOT_DONE = new Set(["task.run", "process.start", "approval.ask", "extension.start"]);

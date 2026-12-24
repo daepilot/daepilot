@@ -16,7 +16,7 @@ All apps share one daemon, and it is as new as the newest of them. So a daemon s
 - A handshake with an `Origin` header is refused: web pages can't talk to the daemon.
 - A close frame is answered with one, then the socket is closed.
 - A daemon that ends closes with 4000 when the user stopped it, with 1012 when a newer one takes its place, else with 1001. After a crash there is no close frame.
-- After 4000, or when it finds `daemon.stopped` before it would start the daemon, a client doesn't start it by itself. It takes up one that runs, and starts one only when its app asks for something new: `task.run`, `process.start`, `approval.ask`, `extension.install`, `extension.start`, `extension.call`, `remote.enable`, `remote.invite`, or is started again itself.
+- After 4000, or when it finds `daemon.stopped` before it would start the daemon, a client doesn't start it by itself. It takes up one that runs, and starts one only when its app asks for something new: `task.run`, `process.start`, `approval.ask`, `extension.install`, `extension.start`, `extension.call`, `remote.enable`, `remote.invite`, `dashboard.open`, or is started again itself.
 - To a device it says why inside the sealed connection (see there). More codes for devices: 4001, remote access was turned off, and the device stays paired; 4002, the device isn't paired any more: it, its app or, with `daepilot remote reset`, the key is gone. A device takes only 4002 as the end of its pairing, and 1000 as a reason to come back.
 - The daemon pings every 30 s. A client that hears nothing for 90 s reconnects. A client that doesn't read is dropped.
 - A frame is at most 16 MB, and 64 KB before `hello`. At most 256 connections from this computer, 32 from Tailscale, 32 from private networks and 32 through a relay may be waiting for their `hello`; the next one is hung up on.
@@ -37,6 +37,7 @@ All apps share one daemon, and it is as new as the newest of them. So a daemon s
 | `apps.json` | registered apps: id, name, executable, grants, SHA-256 of the token. One that can't be read is kept as `apps.json.bad`, and the apps ask again |
 | `clients/<app>.token` | where the SDKs keep an app's token, readable by this user only |
 | `tasks/<app>/<id>.json` | tasks and their answers |
+| `usage.json` | how many tasks each app gave each agent and how long they ran, by the hour, for 30 days |
 | `tasks/<app>/empty/` | the folder of tasks that only answer |
 | `tasks/<app>/<id>.agent/`, `tasks/<app>/<id>.pi.jsonl` | what an agent needs to go on from a task, prompts included, when it can keep it apart from its own. Claude Code can't: it keeps it in `~/.claude/projects`, where it stays when the app is removed |
 | `tasks/<app>/loose.json` | what the user agreed to for each agent that is only loosely held |
@@ -100,10 +101,27 @@ What the token protects against: other users of the computer, web pages, and an 
 | `daemon.stop` (command line) | `{whenIdle, restart}` | `{}` |
 | `app.list` (command line) | `{}` | `{apps: [{app, name, exe, grants, connected}]}` |
 | `app.remove` (command line) | `{app}` | `{}` |
+| `process.count` (command line) | `{}` | `{running: {<app>: n}}` |
+| `task.all` (command line) | `{}` | `{tasks: [{id, app, name, agent, state, createdAt, startedAt, endedAt, error}]}` |
+| `task.stop` (command line) | `{id}` | `{}` |
+| `task.usage` (command line) | `{}` | `{usage: [{at, app, name, agent, tasks, ms}]}` |
+| `dashboard.open` (apps) | `{}` | `{}` |
+| `dashboard.open` (command line) | `{}` | `{url}` |
 
 - `whenIdle`: stops once nothing is running. Until then new work gets `draining`: `task.run`, `process.start`, `extension.start`, and `app.register`. So does what comes in the moment before a newer daemon takes over. Nothing of it was done, so a client may ask again a few times, over the next connection too.
 - `restart`: the same, but new work is taken until then, and the installed program starts in its place. It waits for a question to the person and an `extension.call` at work too. A stop without it wins.
 - The command line says `hello` with the protocol number in `daemon.json`: `daemon.prove`, its `hello`, `daemon.status` and `daemon.stop` stay the same in every version, so a newer program can replace any older daemon.
+
+- What looks over all apps says who, when and how long, never what was asked or answered, nor the names of processes: any program of the user can be the command line. `name` and `agent` are as the user knows them. `task.all` has every task that hasn't ended and the last 100 that have, newest first; `error` is a kind. An app sees a task the user stopped as `cancelled`.
+- `usage`: tasks whose agent was started, in the hour that began at `at`; `ms` is how long they ran, added when they end. 30 days, without those of an app that was removed. What an app has its own processes do isn't in it: the daemon doesn't know what they are.
+
+### The dashboard
+
+A page in the user's browser with the same, on a port of its own on 127.0.0.1. It can stop a task, remove an app or a device, turn remote access off and stop the daemon. It can't allow anything: that is asked in a system dialog only.
+
+- `dashboard.open` makes its address, `http://127.0.0.1:<port>/#<key>`. For an app the daemon opens it in the browser and doesn't tell it, since who has it can do what the user can; when no browser can be opened it is `unsupported`. Devices and extensions can't ask for it.
+- The key works once, within 60 s, and on Linux and macOS only for the same user. The page changes it for a token it keeps in its tab. The port closes when no page asked for 10 minutes; a page of before a restart is of no use after it.
+- A request with another `Host` than this computer's, or with another `Origin` than the page's own, is refused.
 
 ## Processes: `process`
 
@@ -233,7 +251,7 @@ Off until an app turns it on.
 | `remote.disable` | `{}` | `{remote}` |
 | `remote.status` | `{}` | `{remote}` |
 | `remote.invite` | `{grants}` | `{code, expiresAt, urls, key, link}` |
-| `device.list` | `{}` | `{devices: [{id, name, grants, pairedAt, seenAt, connected}]}` |
+| `device.list` | `{}` | `{devices: [{id, app, name, grants, pairedAt, seenAt, connected}]}` |
 | `device.remove` | `{id}` | `{}` |
 
 - `remote`: `{enabled, urls, key, lan, relay}`. `key`: the daemon's public key, base64url. `relay`: `{url, connected}` or null. The relay's token is never told.

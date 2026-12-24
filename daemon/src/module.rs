@@ -40,6 +40,15 @@ impl Caller {
     pub fn can(&self, g: Grant) -> bool {
         self.grants.contains(&g)
     }
+
+    /// For methods that look over all apps.
+    pub fn is_cli(&self, method: &str) -> Result<(), Failure> {
+        if self.kind == Kind::Cli {
+            return Ok(());
+        }
+        let why = format!("{method} is for the daepilot command");
+        Err(Failure::new(daepilot_protocol::ErrorKind::Forbidden, why))
+    }
 }
 
 /// Sends to connections. Never blocks: a connection that doesn't read is dropped by the server.
@@ -144,6 +153,10 @@ pub trait Consent: Send + Sync {
     /// Why nobody can be asked, so that every answer is no.
     fn cannot(&self) -> Option<&'static str> {
         None
+    }
+    /// Opens a page of the daemon's in the person's browser. Err: why it can't.
+    fn browse(&self, _url: &str) -> Result<(), String> {
+        Err("there is no browser".into())
     }
     /// What to tell who asked, after a no.
     fn denied(&self) -> Failure {

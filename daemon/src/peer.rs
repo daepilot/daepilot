@@ -21,6 +21,33 @@ pub fn of(s: &TcpStream) -> Option<(u32, String)> {
     Some((pid, exe(pid)?.to_string_lossy().into_owned()))
 }
 
+/// Whether this user is at the other end of `s`, a connection accepted on 127.0.0.1. When the OS can't tell: no.
+/// On Windows always yes: it's asked about what others could have seen on a command line, which they can't there.
+pub fn same_user(s: &TcpStream) -> bool {
+    #[cfg(windows)]
+    {
+        let _ = s;
+        true
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let (Ok(me), Ok(them)) = (s.local_addr(), s.peer_addr()) else {
+            return false;
+        };
+        let uid = ["/proc/net/tcp", "/proc/net/tcp6"].iter().find_map(|t| {
+            let table = std::fs::read_to_string(t).ok()?;
+            tcp_uid(&table, them, me)
+        });
+        // root sees all there is anyway, and is who passes on what a browser outside of WSL asks
+        uid.is_some_and(|uid| uid == 0 || uid == unsafe { libc::getuid() })
+    }
+    // (only this user's processes are told there)
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        of(s).is_some()
+    }
+}
+
 /// Whether two executables' paths are the same file's (Windows paths ignore case).
 pub fn same_exe(a: &str, b: &str) -> bool {
     if cfg!(windows) {
@@ -122,6 +149,16 @@ fn tcp_row(line: &str) -> Option<(SocketAddr, SocketAddr, u64)> {
         Some(SocketAddr::from((ip, u16::from_str_radix(p, 16).ok()?)))
     };
     Some((addr(f.get(1)?)?, addr(f.get(2)?)?, f.get(9)?.parse().ok()?))
+}
+
+/// The user whose socket the connection `local` → `remote` in `/proc/net/tcp`'s text is.
+#[cfg(any(target_os = "linux", test))]
+fn tcp_uid(table: &str, local: SocketAddr, remote: SocketAddr) -> Option<u32> {
+    let line = table
+        .lines()
+        .skip(1)
+        .find(|l| tcp_row(l).is_some_and(|(l, r, _)| l == local && r == remote))?;
+    line.split_whitespace().nth(7)?.parse().ok()
 }
 
 /// The socket inode of the connection `local` → `remote` in `/proc/net/tcp`'s text. One still waiting in a
@@ -345,6 +382,8 @@ mod linux_table_tests {
         assert_eq!(tcp_inode(table, server, client), Some(111));
         // the server asking who the client is: the client's own socket
         assert_eq!(tcp_inode(table, client, server), Some(333));
+        assert_eq!(tcp_uid(table, client, server), Some(1000));
+        assert_eq!(tcp_uid(table, client, client), None);
         // no such connection: none (not the listener's)
         assert_eq!(
             tcp_inode(table, server, SocketAddr::from(([127, 0, 0, 1], 1))),

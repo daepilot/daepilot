@@ -555,6 +555,9 @@ fn an_extension_and_a_device() {
     assert_eq!(h["grants"], json!(["process"]));
     // and it hears where the daemon is
     assert_eq!(h["urls"], json!(["ws://there"]));
+    // neither has the user's browser
+    assert_eq!(c.call("dashboard.open", json!({})), kind("forbidden"));
+    assert_eq!(x.call("dashboard.open", json!({})), kind("forbidden"));
     assert!(c.call("fake.echo", json!("x".repeat(100_000))).is_ok());
 }
 

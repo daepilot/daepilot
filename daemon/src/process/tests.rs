@@ -839,6 +839,15 @@ fn another_apps_process_is_the_same_as_none() {
         if ["process.start", "process.list"].contains(method) {
             continue;
         }
+        if *method == "process.count" {
+            // for the command line only
+            let no = d.ask(&who(1, "app"), method, json!({})).unwrap_err();
+            assert_eq!(no.kind, ErrorKind::Forbidden);
+            let cli = crate::safe::fakes::cli(9);
+            let all = d.ask(&cli, method, json!({})).unwrap();
+            assert_eq!(all, json!({ "running": { "app": 1 } }));
+            continue;
+        }
         let mut params = json!({ "name": "a", "b64": "", "cols": 1, "rows": 1 });
         let theirs = d.ask(&other, method, params.clone()).unwrap_err();
         assert_eq!(theirs.kind, ErrorKind::NotFound, "{method}");

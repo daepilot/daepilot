@@ -13,6 +13,9 @@ use std::path::{Path, PathBuf};
 pub struct Record {
     pub app: String,
     pub task: Task,
+    /// when its agent was started
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub began: Option<u64>,
     /// once it is done
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub talk: Option<Talk>,
@@ -269,6 +272,7 @@ mod tests {
         Record {
             app: app.into(),
             task,
+            began: None,
             talk: None,
         }
     }

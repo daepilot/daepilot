@@ -346,6 +346,13 @@ impl Client {
         self.call::<Value>("approval.withdraw", json!({ "id": id }), WAIT)
             .map(drop)
     }
+
+    /// Opens a page in the user's browser with all apps that use daepilot, what they run and how much, and the paired
+    /// devices. The user can stop and remove them there.
+    pub fn open_dashboard(&self) -> Result<(), Error> {
+        self.call::<Value>("dashboard.open", json!({}), WAIT)
+            .map(drop)
+    }
 }
 
 #[derive(serde::Deserialize)]

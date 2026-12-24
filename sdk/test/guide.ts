@@ -34,6 +34,7 @@ const AROUND: Record<string, [before: string, after: string]> = {
   process: [CONNECTED, CLOSE],
   terminal: [`${CONNECTED}const screen = process.stdout;\n`, CLOSE],
   install: [CONNECTED, CLOSE],
+  dashboard: [CONNECTED, CLOSE],
   invite: [`${CONNECTED}${SHOW}const showQrCode = show;\n`, CLOSE],
   phone: [
     `const link = process.env.LINK!;

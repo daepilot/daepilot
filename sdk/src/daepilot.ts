@@ -144,6 +144,14 @@ export class Daepilot {
     return this.#link.request("daemon.status");
   }
 
+  /**
+   * Opens a page in the user's browser with all apps that use daepilot, what they run and how much, and the paired
+   * devices. The user can stop and remove them there. `unsupported` when no browser can be opened.
+   */
+  openDashboard(): Promise<void> {
+    return this.#link.request("dashboard.open", {}, () => {});
+  }
+
   /** Ends the connection. Tasks and kept processes go on. */
   close(): Promise<void> {
     return this.#link.close();

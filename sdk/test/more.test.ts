@@ -56,6 +56,7 @@ test("extensions and remote say what the protocol says", async () => {
     "remote.invite": invite,
     "device.list": { devices: [] },
     "device.remove": {},
+    "dashboard.open": {},
   };
   for (const [method, answer] of Object.entries(answers)) daemon.canned.set(method, answer);
 
@@ -71,6 +72,8 @@ test("extensions and remote say what the protocol says", async () => {
   assert.deepEqual(await daepilot.remote.enable(options), remote);
   assert.deepEqual(daemon.seen.at(-1), { method: "remote.enable", params: options });
   assert.deepEqual(await daepilot.remote.status(), remote);
+  assert.equal(await daepilot.openDashboard(), undefined);
+  assert.deepEqual(daemon.seen.at(-1), { method: "dashboard.open", params: {} });
   assert.deepEqual(await daepilot.remote.disable(), remote);
   assert.deepEqual(await daepilot.remote.invite(["run"]), invite);
   assert.deepEqual(await daepilot.remote.devices(), []);

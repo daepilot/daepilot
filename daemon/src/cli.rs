@@ -2,6 +2,7 @@
 
 pub(crate) mod install;
 mod link;
+mod show;
 mod start;
 mod uninstall;
 
@@ -13,7 +14,8 @@ use crate::remote;
 use crate::safe;
 use crate::server::{self, Limits, Options, Refused, VERSION, files};
 use link::Link;
-use serde_json::{Value, json};
+use serde_json::json;
+use show::What;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -23,6 +25,20 @@ const HELP: &str = "daepilot: apps run on the agent their user already has
 
 Usage: daepilot <command>
 
+  status                    what runs, for which app
+  open                      the same as a page in your browser: the dashboard
+  tasks                     what apps gave your agents to do
+  tasks stop <id>           stop one of them
+  usage                     how much each app had your agents work
+  apps                      the apps you allowed
+  apps remove <id>          take back what you allowed an app
+  devices                   the phones and computers that may connect
+  devices remove <id>       one of them may not any more
+  remote off                no device may, until an app turns it on again
+  remote reset              a phone is lost, or a key: turn remote access off,
+                            remove all devices and make a new key. The daemon
+                            restarts, which ends what it runs
+
   daemon start              start the daemon, unless it runs
   daemon stop [--when-idle] stop it, now or once nothing is running
   daemon status             whether it runs
@@ -30,14 +46,12 @@ Usage: daepilot <command>
   install                   put this program in the daemon's folder, unless a newer one
                             is there
   autostart on|off|status   whether the daemon starts when you log in
-  apps                      the apps you allowed
-  apps remove <id>          take back what you allowed an app
-  remote reset              a phone is lost, or a key: turn remote access off,
-                            remove all devices and make a new key. The daemon
-                            restarts, which ends what it runs
   uninstall [--yes]         remove all of it: the start at login, the daemon and its
                             folder with all that is in it
   --version, --help
+
+With --json, status, tasks, usage, apps and devices are for a program to read.
+With --watch, status goes on until Ctrl+C. open --url only prints the address.
 
 Its files are in ~/.daepilot, or in the folder DAEPILOT_HOME names.";
 
@@ -55,8 +69,13 @@ enum Command {
     Status,
     Install,
     Autostart(Option<bool>),
-    Apps,
+    Show { what: What, json: bool },
+    Watch { json: bool },
+    Open { url: bool },
+    StopTask(String),
     Remove(String),
+    RemoveDevice(String),
+    RemoteOff,
     Reset,
     Uninstall { yes: bool },
 }
@@ -81,7 +100,28 @@ fn parse(args: &[String]) -> Result<Command, String> {
         ["autostart", "on"] => Command::Autostart(Some(true)),
         ["autostart", "off"] => Command::Autostart(Some(false)),
         ["autostart", "status"] => Command::Autostart(None),
-        ["apps"] => Command::Apps,
+        ["open"] => Command::Open { url: false },
+        ["open", "--url"] => Command::Open { url: true },
+        ["status", "--watch"] => Command::Watch { json: false },
+        ["status", "--watch", "--json"] | ["status", "--json", "--watch"] => {
+            Command::Watch { json: true }
+        }
+        [
+            what @ ("status" | "apps" | "tasks" | "usage" | "devices"),
+            json @ ..,
+        ] if matches!(json, [] | ["--json"]) => Command::Show {
+            what: match *what {
+                "status" => What::Status,
+                "apps" => What::Apps,
+                "tasks" => What::Tasks,
+                "usage" => What::Usage,
+                _ => What::Devices,
+            },
+            json: !json.is_empty(),
+        },
+        ["tasks", "stop", id] => Command::StopTask(id.to_string()),
+        ["devices", "remove", id] => Command::RemoveDevice(id.to_string()),
+        ["remote", "off"] => Command::RemoteOff,
         ["apps", "remove", id] => Command::Remove(id.to_string()),
         ["remote", "reset"] => Command::Reset,
         ["uninstall"] => Command::Uninstall { yes: false },
@@ -184,7 +224,23 @@ fn on_home(c: Command, home: &Path, named: bool) -> Result<String, String> {
             let what = if on { "starts" } else { "doesn't start" };
             Ok(format!("the daemon {what} when you log in"))
         }
-        Command::Apps => Ok(apps(&Link::open(home)?.call("app.list", json!({}))?)),
+        Command::Show { what, json } => show::show(home, what, json),
+        Command::Watch { json } => show::watch(home, json),
+        Command::Open { url } => show::open(home, url),
+        Command::StopTask(id) => {
+            let id = show::task_id(home, &id)?;
+            Link::open(home)?.call("task.stop", json!({ "id": id }))?;
+            Ok(format!("{id} is stopped"))
+        }
+        Command::RemoveDevice(id) => {
+            let id = show::device_id(home, &id)?;
+            Link::open(home)?.call("device.remove", json!({ "id": id }))?;
+            Ok("it is removed".into())
+        }
+        Command::RemoteOff => {
+            Link::open(home)?.call("remote.disable", json!({}))?;
+            Ok("remote access is off".into())
+        }
         Command::Remove(id) => {
             Link::open(home)?.call("app.remove", json!({ "app": id }))?;
             Ok(format!("{id} is removed"))
@@ -192,41 +248,6 @@ fn on_home(c: Command, home: &Path, named: bool) -> Result<String, String> {
         Command::Reset => reset(home),
         Command::Uninstall { yes } => uninstall::uninstall(home, yes),
         Command::Help | Command::Version | Command::Env => Ok(String::new()),
-    }
-}
-
-fn apps(list: &Value) -> String {
-    let line = |a: &Value| {
-        let grants: Vec<&str> = a["grants"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .collect();
-        let text = |k: &str| a[k].as_str().unwrap_or("").to_string();
-        let connected = if a["connected"] == true {
-            ", connected"
-        } else {
-            ""
-        };
-        format!(
-            "{}  {} ({}{connected})\n    {}",
-            text("app"),
-            text("name"),
-            grants.join(", "),
-            safe::visible(&text("exe"))
-        )
-    };
-    let lines: Vec<String> = list["apps"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(line)
-        .collect();
-    if lines.is_empty() {
-        "no apps".into()
-    } else {
-        lines.join("\n")
     }
 }
 
@@ -437,6 +458,16 @@ mod tests {
         assert_eq!(p("autostart status"), Ok(Command::Autostart(None)));
         assert_eq!(p("uninstall"), Ok(Command::Uninstall { yes: false }));
         assert_eq!(p("uninstall --yes"), Ok(Command::Uninstall { yes: true }));
+        let show = |what, json| Ok(Command::Show { what, json });
+        assert_eq!(p("status"), show(What::Status, false));
+        assert_eq!(p("usage --json"), show(What::Usage, true));
+        assert_eq!(
+            p("status --json --watch"),
+            Ok(Command::Watch { json: true })
+        );
+        assert_eq!(p("open --url"), Ok(Command::Open { url: true }));
+        assert_eq!(p("tasks stop t1"), Ok(Command::StopTask("t1".into())));
+        assert_eq!(p("remote off"), Ok(Command::RemoteOff));
         assert_eq!(p("apps remove a.b"), Ok(Command::Remove("a.b".into())));
         for bad in [
             "fly",
@@ -446,6 +477,8 @@ mod tests {
             "daemon start --consent f",
             "install here",
             "autostart",
+            "tasks --watch",
+            "tasks stop",
         ] {
             assert!(
                 p(bad)
@@ -455,12 +488,6 @@ mod tests {
             );
         }
         assert!(!HELP.contains("--consent"));
-    }
-
-    #[test]
-    fn a_path_is_listed_as_it_is() {
-        let list = json!({ "apps": [{ "app": "a", "name": "A", "exe": "/x\u{1b}[2J\u{202e}y", "grants": [] }] });
-        assert!(apps(&list).ends_with(r"/x\u{1b}[2J\u{202e}y"));
     }
 
     #[test]

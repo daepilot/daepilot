@@ -34,7 +34,7 @@ const LOOK: Duration = Duration::from_secs(2);
 /// How often a client tries at once when it comes upon a daemon that makes room for a newer one.
 const ROOM_TRIES: u32 = 5;
 /// What starts a daemon that the user stopped.
-const NEW: [&str; 8] = [
+const NEW: [&str; 9] = [
     "task.run",
     "process.start",
     "approval.ask",
@@ -43,6 +43,7 @@ const NEW: [&str; 8] = [
     "extension.call",
     "remote.enable",
     "remote.invite",
+    "dashboard.open",
 ];
 
 /// A callback that panicked must not take the connection with it.

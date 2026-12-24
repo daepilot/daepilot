@@ -25,7 +25,7 @@ fn accept_key(key: &str) -> String {
 }
 
 /// Reads for so long at most, however slowly it comes.
-struct Until<'a>(&'a TcpStream, Instant);
+pub(super) struct Until<'a>(pub &'a TcpStream, pub Instant);
 
 impl Read for Until<'_> {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
@@ -39,7 +39,7 @@ impl Read for Until<'_> {
 }
 
 /// Reads up to the empty line. Returns the head and what came after it.
-fn read_head(mut s: impl Read) -> Result<(String, Vec<u8>)> {
+pub(super) fn read_head(mut s: impl Read) -> Result<(String, Vec<u8>)> {
     let mut got = vec![];
     let mut buf = [0u8; 2048];
     loop {
@@ -57,7 +57,7 @@ fn read_head(mut s: impl Read) -> Result<(String, Vec<u8>)> {
     }
 }
 
-fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+pub(super) fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
     let mut lines = head.lines().skip(1).filter_map(|l| l.split_once(':'));
     lines
         .find(|(k, _)| k.trim().eq_ignore_ascii_case(name))

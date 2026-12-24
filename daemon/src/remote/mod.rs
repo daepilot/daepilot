@@ -1000,7 +1000,7 @@ impl Module for Remote {
                     .filter(|d| who.kind == Kind::Cli || d.app == who.app);
                 let view = |d: &Device| {
                     let connected = st.conns.values().any(|id| *id == d.id);
-                    json!({ "id": d.id, "name": d.name, "grants": d.grants, "pairedAt": d.paired_at, "seenAt": d.seen_at, "connected": connected })
+                    json!({ "id": d.id, "app": d.app, "name": d.name, "grants": d.grants, "pairedAt": d.paired_at, "seenAt": d.seen_at, "connected": connected })
                 };
                 Ok(json!({ "devices": mine.map(view).collect::<Vec<_>>() }))
             }

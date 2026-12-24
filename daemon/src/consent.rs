@@ -79,6 +79,10 @@ impl Consent for Dialogs {
     fn cannot(&self) -> Option<&'static str> {
         cannot()
     }
+
+    fn browse(&self, url: &str) -> Result<(), String> {
+        crate::browser::open(url)
+    }
 }
 
 /// For automated runs: the answer is in a file, `allow` or anything else. Only `daemon run --consent` makes one.
@@ -98,6 +102,11 @@ impl Consent for FromFile {
         eprintln!("{line}");
         files::log(&self.home, &line);
         yes
+    }
+
+    /// Into a file: in an automated run nobody looks.
+    fn browse(&self, url: &str) -> Result<(), String> {
+        safe::write_bytes(&self.home.join("browsed"), url.as_bytes()).map_err(|e| e.to_string())
     }
 }
 

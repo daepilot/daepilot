@@ -152,6 +152,17 @@ impl Processes {
         Ok(proc.info())
     }
 
+    /// How many run, by app. Not their names: any program of the user can be the command line.
+    fn count(&self) -> BTreeMap<String, usize> {
+        let mut n = BTreeMap::new();
+        for p in self.table.lock().unwrap().all.values() {
+            if p.running() {
+                *n.entry(p.app.clone()).or_default() += 1;
+            }
+        }
+        n
+    }
+
     /// Forgets an app's oldest ended processes while they hold too much.
     fn trim(&self, app: &str) {
         let all = self.of(app);
@@ -193,6 +204,8 @@ impl Module for Processes {
             ("process.closeInput", GRANT),
             ("process.kill", GRANT),
             ("process.forget", GRANT),
+            // for the user, over all apps
+            ("process.count", None),
         ]
     }
 
@@ -202,6 +215,10 @@ impl Module for Processes {
     }
 
     fn call(&self, who: &Caller, method: &str, params: Value) -> Result<Value, Failure> {
+        if method == "process.count" {
+            who.is_cli(method)?;
+            return Ok(json!({ "running": self.count() }));
+        }
         let named = |params| read::<Name>(params).and_then(|n| self.find(who, &n.name));
         match method {
             "process.start" => return Ok(json!({ "process": self.start(who, read(params)?)? })),

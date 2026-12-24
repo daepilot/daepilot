@@ -147,6 +147,7 @@ export interface Invite {
 
 export interface DeviceInfo {
   id: string;
+  app: string;
   name: string;
   grants: Grant[];
   pairedAt: number;

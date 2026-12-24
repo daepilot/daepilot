@@ -389,6 +389,29 @@ task.onText((text) => show(text));
 
 [examples/phone](../examples/phone) is all of this in one page.
 
+## What the user sees of it
+
+All apps share the user's agents, and what these cost. The dashboard is a page in the user's browser with every app that uses daepilot, what runs, how much each had the agents work, and the paired devices. The user can stop and remove them there. Put a button for it in your settings:
+
+```ts dashboard part
+await daepilot.openDashboard();
+```
+
+It shows no prompts and no answers, and the time only of `run`, not of what your app does with `process`.
+
+The same is in the terminal, with the program in `~/.daepilot/bin`:
+
+```sh
+daepilot status            # what runs, for which app; --watch keeps it up to date
+daepilot tasks             # tasks stop <id>
+daepilot usage             # by app and agent: 24 hours, 7 days, 30 days
+daepilot apps              # apps remove <id>
+daepilot devices           # devices remove <id>, remote off
+daepilot open              # the dashboard
+```
+
+`status`, `tasks`, `usage`, `apps` and `devices` take `--json`. On a computer you reach over SSH, `daepilot open --url` prints the address: forward its port (`ssh -L <port>:127.0.0.1:<port> …`) and open it within a minute.
+
 ## Tests for your app
 
 `@daepilot/sdk/testing` starts the real daemon in a temporary folder, with an agent that you write and without anybody who is asked. No login, no plan and nothing of your own daemon is touched:

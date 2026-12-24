@@ -4,6 +4,7 @@
 //! No lock is held while something is sent, asked of the user or handed to a module.
 
 pub mod apps;
+mod dashboard;
 pub mod files;
 pub mod hub;
 pub mod line;
@@ -106,6 +107,7 @@ pub(crate) struct Server {
     extensions: Option<Arc<dyn ExtensionGate>>,
     devices: Option<Arc<dyn DeviceGate>>,
     limits: Limits,
+    dashboard: dashboard::Dashboard,
     /// no new work
     draining: AtomicBool,
     /// new work being handed over right now
@@ -379,6 +381,7 @@ pub fn serve(home: &Path, options: Options) -> Result<Daemon, Refused> {
             extensions: modules.extensions,
             devices: modules.devices,
             limits: options.limits,
+            dashboard: Default::default(),
             draining: AtomicBool::new(false),
             starting: AtomicUsize::new(0),
             once: AtomicUsize::new(0),

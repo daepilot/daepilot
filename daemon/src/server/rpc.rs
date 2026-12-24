@@ -3,7 +3,7 @@
 use super::apps::{NAME_MAX, valid_id, valid_name};
 use super::hub::Conn;
 use super::ws::{self, End, Message};
-use super::{Counted, Server, VERSION, files, lock, spawn};
+use super::{Counted, Server, VERSION, dashboard, files, lock, spawn};
 use crate::module::{Caller, Kind, Opens, Outbox, Question, Way, Who};
 use crate::{peer, safe};
 use daepilot_protocol::{CLOSE_REMOVED, ErrorKind, Failure, Grant, PROTOCOL};
@@ -17,7 +17,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 /// The server's own methods after `hello`.
-pub const OWN: [&str; 4] = ["daemon.status", "daemon.stop", "app.list", "app.remove"];
+pub const OWN: [&str; 5] = [
+    "daemon.status",
+    "daemon.stop",
+    "app.list",
+    "app.remove",
+    "dashboard.open",
+];
 const BEFORE_HELLO: [&str; 4] = ["daemon.prove", "hello", "app.register", "device.pair"];
 /// Refused while draining, as `app.register` is.
 const NEW_WORK: [&str; 3] = ["process.start", "task.run", "extension.start"];
@@ -253,7 +259,8 @@ fn route(server: &Server, conn: &Conn, method: &str) -> Result<(Option<usize>, b
     let unknown = || Failure::new(ErrorKind::UnknownMethod, format!("no method {method}"));
     let (needs, module) = server.routes.get(method).ok_or_else(unknown)?;
     let forbidden = |why: String| Err(Failure::new(ErrorKind::Forbidden, why));
-    if module.is_none() && method != "daemon.status" && who.kind != Kind::Cli {
+    let open = method == "daemon.status" || (method == "dashboard.open" && who.kind == Kind::App);
+    if module.is_none() && !open && who.kind != Kind::Cli {
         return forbidden(format!("{method} is for the daepilot command"));
     }
     if let Some(g) = needs.filter(|g| !who.can(*g)) {
@@ -264,8 +271,8 @@ fn route(server: &Server, conn: &Conn, method: &str) -> Result<(Option<usize>, b
     }
     let slow = match module {
         Some(i) => server.modules[*i].slow(method),
-        // it waits for the modules to clean up
-        None => method == "app.remove",
+        // one waits for the modules to clean up, one for a browser
+        None => matches!(method, "app.remove" | "dashboard.open"),
     };
     Ok((*module, slow))
 }
@@ -292,6 +299,12 @@ fn run(
             "hello" => hello(server, conn, params),
             "app.register" => register(server, conn, params),
             "device.pair" => pair(server, conn, params),
+            // only the command line is told the address
+            "dashboard.open" if conn.caller().is_some_and(|w| w.kind == Kind::Cli) => {
+                let url = dashboard::open(server).map_err(Failure::internal)?;
+                Ok(json!({ "url": url }))
+            }
+            "dashboard.open" => dashboard::show(server).map(|()| json!({})),
             _ => own(server, method, params),
         },
     };
@@ -301,6 +314,24 @@ fn run(
             "{method} failed inside the daemon"
         )))
     })
+}
+
+/// Does what the command line may, for the dashboard. `daemon.stop` only says so: the caller stops it.
+pub fn act(server: &Arc<Server>, method: &str, params: Value) -> Answer {
+    let who = Caller {
+        conn: 0,
+        app: String::new(),
+        kind: Kind::Cli,
+        grants: vec![Grant::Extension, Grant::Remote],
+    };
+    match server.routes.get(method) {
+        Some((_, Some(i))) => server.modules[*i].call(&who, method, params),
+        Some(_) => own(server, method, params),
+        None => Err(Failure::new(
+            ErrorKind::UnknownMethod,
+            format!("no method {method}"),
+        )),
+    }
 }
 
 fn read<T: DeserializeOwned>(params: Value) -> Result<T, Failure> {

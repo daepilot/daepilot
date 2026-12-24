@@ -1409,6 +1409,7 @@ fn apps_take_turns() {
                 data: None,
                 error: None,
             },
+            began: None,
             talk: None,
         },
         order: 0,
@@ -1505,6 +1506,56 @@ fn an_app_sees_only_its_own() {
 }
 
 #[test]
+fn the_user_sees_whose_tasks_run_and_can_stop_them() {
+    let mut d = daemon();
+    let cli = crate::safe::fakes::cli(9);
+    let ask = |d: &Daemon, method: &str, params: Value| d.tasks.call(&cli, method, params);
+    d.run(json!({ "prompt": "say secret" }));
+    let (id, _) = hang(&d, "h", json!({}));
+    let all = ask(&d, "task.all", json!({})).unwrap();
+    let of = |i: usize| all["tasks"][i].clone();
+    assert_eq!(of(0)["id"], *id);
+    assert_eq!(
+        (&of(0)["state"], &of(1)["state"]),
+        (&json!("running"), &json!("done"))
+    );
+    assert_eq!(
+        (&of(0)["app"], &of(0)["agent"]),
+        (&json!("app"), &json!("Claude Code"))
+    );
+    assert!(of(0)["startedAt"].is_u64() && of(0)["endedAt"].is_null());
+    // nothing of what was asked or answered
+    assert!(!all.to_string().contains("secret"), "{all}");
+
+    ask(&d, "task.stop", json!({ "id": id })).unwrap();
+    assert_eq!(d.task(&id).state, TaskState::Cancelled);
+    let none = ask(&d, "task.stop", json!({ "id": "t0" }));
+    assert_eq!(none.unwrap_err().kind, ErrorKind::NotFound);
+    for method in ["task.all", "task.stop", "task.usage"] {
+        let refused = d.call(method, json!({ "id": id })).unwrap_err().kind;
+        assert_eq!(refused, ErrorKind::Forbidden);
+    }
+
+    // both count, the stopped one too, also after a restart; a removed app takes its own along
+    let used = |d: &Daemon| {
+        let all = ask(d, "task.usage", json!({})).unwrap();
+        let rows = all["usage"].as_array().unwrap().clone();
+        let sum = |k: &str| rows.iter().map(|r| r[k].as_u64().unwrap()).sum::<u64>();
+        (sum("tasks"), sum("ms"))
+    };
+    let (tasks, ms) = used(&d);
+    assert!(tasks == 2 && ms > 0, "{tasks} {ms}");
+    d.tasks = Tasks::with(
+        ctx(d.home.path(), &d.events, &d.dialog),
+        d.person.clone(),
+        like(&[]),
+    );
+    assert_eq!(used(&d), (tasks, ms));
+    d.tasks.removed("app");
+    assert_eq!(used(&d), (0, 0));
+}
+
+#[test]
 fn a_restart_keeps_answers_and_interrupts_the_rest() {
     let mut d = daemon();
     let done = d.run(json!({ "prompt": "say kept", "agent": "pi" })).id;
@@ -1582,6 +1633,7 @@ fn old_and_many_tasks_go() {
         store.save(&Record {
             app: "app".into(),
             task,
+            began: None,
             talk: None,
         });
     };
