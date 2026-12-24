@@ -61,6 +61,7 @@ Below that is the path of the program that asks. With `node main.ts` that is Nod
 - Copies of your app that connect at the same time, in one process or in several, are one question. One connection is enough for a process: make it once and use it everywhere.
 - `connect` waits for the answer, which may take minutes, and the dialog may be behind other windows. `onAsking` is called when the user is asked: say in your app that there is a question. To give up, abort the `signal` you gave to `connect`; the question goes away.
 - After a no, `connect` fails with `consent_denied`. Don't try again by yourself: offer a button.
+- The dialog is in Korean on a computer that is set to Korean, else in English.
 - `app` is your app's id. Its tasks belong to that id, so keep it.
 - An open connection keeps a Node program running. `close()` ends it; tasks go on without it.
 
@@ -74,7 +75,7 @@ const answer = await task.result();
 
 `text` is always all of it so far, so showing it is all there is to do. An agent that uses a tool writes something before and starts its answer over after; then `text` is the new one. In a terminal, where nothing can be taken back, print the second argument: what was added since the last time.
 
-Some agents can't stream. Their text comes at once, at the end.
+Some agents can't stream. Their text comes at once, at the end. With a `schema`, `text` is JSON that isn't complete yet, and most agents give it only at the end: show that they work, not what they write.
 
 ## Data instead of text
 
@@ -91,6 +92,9 @@ for (const { name, population } of cities) console.log(`${name}: ${population}`)
 
 A plain JSON Schema works too; give the type yourself, as in `run<Cities>(…)`. When the answer doesn't match, the agent is asked once more, then the task fails with `bad_answer`. The schema is about form: whether the numbers are right it can't tell.
 
+- The agent gets the keys in your order, and usually writes them so. Let it think first: `reason` before `verdict`.
+- What only zod knows, such as `refine`, isn't in the schema that the agent gets. An answer that fails there is `bad_answer` at once, without a second try. Say what you can in the schema itself: `enum`, `regex`, `max`.
+
 ## A conversation
 
 `continue` goes on from an earlier task. The agent knows what was said:
@@ -103,6 +107,9 @@ console.log(await second.result());
 ```
 
 The earlier task must be done. You can go on from the same one twice, for two different ways. Without `continue`, a task knows nothing of the others.
+
+- A conversation stays with its agent and its folder: `continue` with another `agent` is `invalid`. If the user changes the agent, begin a new one.
+- It can go on for as long as the earlier task is kept: 30 days, and only while it is among the last 200 of your app that ended. After that `continue` is `not_found`. A batch of 200 tasks in one evening is enough for that. If your app shows old conversations, keep the questions and answers yourself, and begin a new one with them in the prompt.
 
 `system` sets what holds for the whole conversation, such as the tone.
 
@@ -124,6 +131,7 @@ if (chosen) {
 - `answers` is for tasks without a folder, `folder` for those with one. An agent may do the one and not the other.
 - `hold` says how far the agent can be held to what this guide promises. `strict`: to all of it. `loose`: not to all, and `why` says what it may do. `no`: it can't do such a task.
 - A `loose` agent runs only with `loose: true`, and after the user agreed in a dialog of the system. They are asked once for your app and that agent, at the computer, also when a phone gives the task: `run` waits for the answer. Your app isn't told that the question is up, so on a phone, say that it may be, if `run` takes more than a moment. For a `strict` one `loose: true` changes nothing.
+- `why` is an English sentence. In an app in another language say it in your own words, by `hold`.
 - `loggedIn` is `null` when that can't be told without running the agent.
 - `model` is passed on as it is. Its names are the agent's own.
 
@@ -218,11 +226,15 @@ What is left is for you, not for the user:
 
 | `kind` | Usually |
 |---|---|
-| `invalid` | a parameter is wrong; the message says which |
+| `invalid` | a parameter is wrong, or too much waits already; the message says which |
 | `forbidden` | a grant is missing in `connect` |
-| `not_found`, `exists` | no task or process of that name, or one that still runs |
+| `not_found`, `exists` | no task or process of that name, or not any more; one that still runs |
 | `unsupported` | this agent, or this computer, can't do that |
 | `unknown_method`, `internal` | a bug, or a daemon older than the SDK |
+
+`agent_missing` can mean three things, and the message says which: no agent is installed, the one you named isn't, or there are only `loose` ones and you named none. `agents()` shows what the user can choose instead.
+
+After a no to a `loose` agent or to remote access the user isn't asked again for five minutes. Until then the same call fails at once, with the same `consent_denied`: say so beside the button.
 
 After `agent_limit`, wait or let the user choose: the same task again at once fails again.
 
@@ -251,9 +263,9 @@ try {
 - Stop it with Ctrl+C while it waits, start it again, and it waits for the same task.
 - A task with a schema needs it here too: `daepilot.task(id, { schema })`.
 - `daepilot.tasks()` lists your app's tasks, newest first, with their text or error. Answers are kept for 30 days, at most 200 of them.
-- A few tasks run at a time, over all apps. The rest wait as `queued`.
+- Four tasks run at a time, over all apps. The rest wait as `queued`, and apps take turns.
 - `task.cancel()` ends one. So does aborting the `signal` you gave to `run`, also while `run` is still waiting: then the task never begins, or is cancelled at once.
-- A task doesn't outlive the computer, or the daemon: it is then `failed`, with `interrupted`.
+- A task doesn't outlive the computer, or the daemon: it is then `failed`, with `interrupted`. Before you give it again by yourself, wait until `daepilot.state` is `connected`: if the user has just stopped daepilot, a new task would start it against their will.
 
 With many tasks, such as the parts of a book:
 
@@ -329,6 +341,62 @@ await shell.ended();
 ```
 
 Call `shell.resize(cols, rows)` when the window changes.
+
+## A page on this computer
+
+An app may be a small server whose page the user opens in their browser. The page can't talk to the daemon, so the server does. The daemon refuses web pages because any site could use the user's agent; your server must do the same, or it is the way around that:
+
+```ts web
+import { createServer } from "node:http";
+import { connect, type Daepilot } from "@daepilot/sdk";
+
+const host = "127.0.0.1:4321";
+const page = `<!doctype html><form><input name="question"><button>Ask</button></form><p></p>
+<script>
+  document.forms[0].onsubmit = async (event) => {
+    event.preventDefault();
+    const answer = await fetch("/ask", { method: "POST", body: event.target.question.value });
+    document.querySelector("p").textContent = await answer.text();
+  };
+</script>`;
+
+// One connection for all tabs, made when the first one asks.
+let connection: Promise<Daepilot> | undefined;
+async function connected(): Promise<Daepilot> {
+  try {
+    const daepilot = await (connection ??= connect({ app: "my-app", name: "My App" }));
+    if (daepilot.state === "ended") connection = undefined;
+    return daepilot;
+  } catch (error) {
+    connection = undefined;
+    throw error;
+  }
+}
+
+const server = createServer(async (request, response) => {
+  const { method, url, headers } = request;
+  // Host: a site whose name leads to this computer. Origin: a site that posts to this address.
+  if (headers.host !== host || (method !== "GET" && headers.origin !== `http://${host}`)) {
+    return response.writeHead(403).end();
+  }
+  if (method === "GET" && url === "/") return response.setHeader("content-type", "text/html").end(page);
+  if (method !== "POST" || url !== "/ask") return response.writeHead(404).end();
+  try {
+    let question = "";
+    for await (const piece of request.setEncoding("utf8")) question += piece;
+    const task = await (await connected()).run(question);
+    response.end(await task.result());
+  } catch (error) {
+    response.writeHead(500).end(String(error));
+  }
+});
+server.listen(4321, "127.0.0.1");
+```
+
+- Listen on `127.0.0.1`, not on all addresses, which is what `listen(4321)` does.
+- Whatever makes something happen is a `POST`. A browser sends `Origin` with it, and with a WebSocket too: check it there as well. Don't send `Access-Control-Allow-Origin`.
+- Open the page at the same address that you check: `localhost` is another one.
+- A page that imports `@daepilot/sdk` itself gets an error that says so.
 
 ## An extension: your code while the app is closed
 
@@ -419,6 +487,10 @@ task.onText((text) => show(text));
 - Call `device.resume()` when the app comes back to the foreground.
 - React Native: import `react-native-get-random-values` before the SDK. We ran the SDK in React Native's JavaScript engine, not yet in an app on a phone.
 - A page from `https://` can only use a relay: browsers don't let it open `ws://` addresses.
+- **A page over `http://` undoes the sealing.** The connection is sealed, but the page that seals it came in the clear: whoever can change it on the way, as anybody in the same network may, gets the pairing and all that it may do. So Tailscale, where the network itself is sealed, or a relay for web pages, and `lan: true` for apps that are installed on the phone.
+- In a browser the pairing belongs to the address of the page. When the computer has another address, the page there is a new one, without a pairing.
+- `folder` is every folder of the user, and `process` any program. A list of folders in your page is a help for the user, not a limit for the phone: give these only to one that the user would leave their computer to.
+- Nothing tells your app at the computer that a phone was paired or that remote access was turned off. Ask `remote.devices()` and `remote.status()` while it shows them. A phone that forgets its pairing stays in that list until the user removes it there.
 
 [examples/phone](../examples/phone) is all of this in one page.
 
@@ -538,8 +610,10 @@ ipcMain.handle("ask", async (_event, prompt: string) => {
 });
 ```
 
+- In Electron, turn the fuse `RunAsNode` off. The user's yes is for the path of your program, and with that fuse, which is on by default, any script can run as your app (`ELECTRON_RUN_AS_NODE=1`).
+- npm brings the program for the computer that builds. For another architecture install that package too (`npm install --os=… --cpu=…`), else the app is built without it, and nothing says so.
 - Connect when the user first uses the feature, not when the app starts: the question then comes when it makes sense.
-- The daemon knows your app by its program. When an update puts that in another folder, the user is asked again.
+- The daemon knows your app by its program. When an update puts that in another folder, the user is asked again: so an installer that keeps the path (NSIS does) is better than a portable build or a folder for each version.
 - The user can see and remove your app with `daepilot apps`.
 
 The messages below the SDK are in [protocol.md](protocol.md).

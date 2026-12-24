@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { request } from "node:http";
+import { createServer, type AddressInfo } from "node:net";
 import { join } from "node:path";
 import { after, afterEach, beforeEach, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -13,6 +15,14 @@ import { program, Relay, unready, until } from "./site.ts";
 
 const useSrc = new URL("../use-src.mjs", import.meta.url).href;
 const write = { file_path: "README.md", content: "# Hello" };
+
+async function freePort(): Promise<number> {
+  const server = createServer().listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const { port } = server.address() as AddressInfo;
+  await new Promise((done) => server.close(done));
+  return port;
+}
 
 describe("the code in docs/guide.md, run", { skip: unready }, () => {
   let daemon: TestDaemon;
@@ -158,6 +168,30 @@ describe("the code in docs/guide.md, run", { skip: unready }, () => {
     assert.equal(order[4], "What is a lighthouse?");
     assert.match(app.out, /^\["part 0","queued"\]$/m);
     assert.match(app.out, /^\["question","done"\]$/m);
+  });
+
+  test("web: only its own page may ask", async () => {
+    let asked = 0;
+    answers(({ prompt }) => `${++asked}. ${prompt}`);
+    const port = await freePort();
+    const app = start("web", {}, code("web").replaceAll("4321", `${port}`));
+    const own = `127.0.0.1:${port}`;
+    const ask = (method: string, path: string, headers: object) =>
+      new Promise<[number?, string?]>((done) => {
+        const call = request({ port, host: "127.0.0.1", method, path, headers: { host: own, ...headers } }, async (answer) => {
+          done([answer.statusCode, Buffer.concat(await answer.toArray()).toString()]);
+        });
+        call.on("error", () => done([]));
+        call.end(method === "POST" ? "안녕" : undefined);
+      });
+    await until(async () => (await ask("GET", "/", {}))[0] === 200 || app.child.exitCode !== null);
+    assert.match((await ask("GET", "/", {}))[1]!, /<form>/);
+    for (const headers of [{}, { origin: "https://evil.example" }, { origin: "null" }, { origin: `http://${own}`, host: `evil.example:${port}` }]) {
+      assert.deepEqual(await ask("POST", "/ask", headers), [403, ""]);
+    }
+    assert.deepEqual(await ask("GET", "/", { host: "evil.example" }), [403, ""]);
+    assert.equal(daemon.asked.length, 0);
+    assert.deepEqual(await ask("POST", "/ask", { origin: `http://${own}` }), [200, "1. 안녕"]);
   });
 
   test("process: a second copy of the app finds the server", async () => {
