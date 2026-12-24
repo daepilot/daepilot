@@ -561,7 +561,11 @@ mod tests {
     #[test]
     fn files_are_for_this_user_only() {
         let w = fakes::World::new(None);
-        let me = private::user().unwrap();
+        let mut me = private::user().unwrap();
+        if me.starts_with("S-1-5-21-") && me.ends_with("-500") {
+            // how Windows writes the built-in administrator, whom GitHub's machines run this as
+            me = "LA".into();
+        }
         let check = |p: &Path, flags: &str, whole: bool| {
             let is = private::access(p);
             let aces: Vec<&str> = is

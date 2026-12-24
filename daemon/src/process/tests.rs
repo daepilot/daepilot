@@ -287,10 +287,15 @@ impl Daemon {
             let log = self.sent.log.lock().unwrap();
             let attaches =
                 |p: &Value| p["result"]["process"].is_object() && p["method"] != "process.get";
-            let last = log.iter().rfind(|(c, event, p)| {
-                *c == conn && (event == "process.exit" || event == "answer" && attaches(p))
-            })?;
-            (last.1 == "process.exit").then(|| last.2["code"].clone())
+            let answer = log
+                .iter()
+                .rposition(|(c, event, p)| *c == conn && event == "answer" && attaches(p))?;
+            let id = &log[answer].2["result"]["process"]["id"];
+            // (one of the name's earlier process may still come)
+            let exit = log[answer..]
+                .iter()
+                .find(|(c, event, p)| *c == conn && event == "process.exit" && p["id"] == *id)?;
+            Some(exit.2["code"].clone())
         })
     }
 
@@ -306,18 +311,18 @@ impl Daemon {
 type Run = ([(Option<u64>, Vec<u8>); 2], Option<Value>);
 
 fn runs(log: &[(u64, String, Value)], conn: u64) -> Vec<Run> {
-    let mut runs: Vec<Run> = vec![];
-    let mut id = Value::Null;
+    let mut runs: Vec<(Value, Run)> = vec![];
     for (_, event, p) in log.iter().filter(|(c, ..)| *c == conn) {
         if event == "answer" {
             if ["process.open", "process.start"].contains(&p["method"].as_str().unwrap()) {
-                id = p["result"]["process"]["id"].clone();
-                runs.push(Run::default());
+                let id = p["result"]["process"]["id"].clone();
+                runs.push((id, Run::default()));
             }
             continue;
         }
-        let (streams, exit) = runs.last_mut().expect("an event before the answer");
-        assert_eq!(p["id"], id);
+        // what is left of the name's earlier process may come after the answer for the next one
+        let of = runs.iter_mut().rfind(|(id, _)| p["id"] == *id);
+        let (_, (streams, exit)) = of.expect("an event before the answer");
         assert!(exit.is_none(), "{event} after the exit");
         if event == "process.exit" {
             *exit = Some(p["code"].clone());
@@ -334,7 +339,7 @@ fn runs(log: &[(u64, String, Value)], conn: u64) -> Vec<Run> {
         assert!(!data.is_empty() && data.len() <= proc::PIECE);
         have.extend(data);
     }
-    runs
+    runs.into_iter().map(|(_, run)| run).collect()
 }
 
 /// What "count" prints after the test harness's own lines.
@@ -620,7 +625,15 @@ fn an_ended_process_is_replayed_then_forgotten() {
 
 #[test]
 fn a_name_can_be_used_again_once_its_process_has_ended() {
-    let d = Daemon::new(LONG);
+    // so slow that the first one's exit is told after the second has started
+    let slow = Duration::from_millis(100);
+    let d = Daemon::with(
+        LONG,
+        Sent {
+            slow,
+            ..Sent::default()
+        },
+    );
     let first = d.start(1, "a", "echo", json!({}));
     let again =
         || json!({ "name": "a", "command": [std::env::current_exe().unwrap(), "--version"] });

@@ -154,7 +154,7 @@ An app's processes are its own. Another app's answer `not_found`, the same as on
 Events, to attached connections:
 
 - `process.output {name, id, stream, at, b64}`: `at` is the offset of the first byte. Sent at most every 16 ms, 64 KB at a time.
-- `process.exit {name, id, code}`: after the last output.
+- `process.exit {name, id, code}`: after the last output. When a name is used again, the last events of the process before may come after the answer to `start`: tell them apart by `id`.
 
 ## Tasks: `run`
 
