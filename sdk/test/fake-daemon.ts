@@ -72,7 +72,7 @@ const sha = (text: string) => createHash("sha256").update(text).digest("hex");
 
 export class FakeDaemon {
   readonly home: string;
-  consent: "yes" | "no" = "yes";
+  consent: "yes" | "no" | "never" = "yes";
   /** Every consent asked for: the app and what it wants. */
   asked: { app: string; grants: Grant[] }[] = [];
   /** Every request, by method. */
@@ -476,6 +476,7 @@ export class FakeDaemon {
     if (daemonToken !== "daemon-token") throw new Refusal("unauthorized");
     this.asked.push({ app, grants });
     if (this.consent === "no") throw new Refusal("consent_denied", "the user said no");
+    if (this.consent === "never") return new Promise(() => {});
     const token = randomBytes(16).toString("hex");
     this.apps.set(app, { sha: sha(token), grants });
     for (const conn of this.#conns) if (conn.app === app && conn !== asker) conn.ws.terminate();

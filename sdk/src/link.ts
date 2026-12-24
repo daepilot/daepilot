@@ -1,5 +1,5 @@
 import { DaepilotError, hasKind, type Reason } from "./error.ts";
-import { sleep } from "./sleep.ts";
+import { cancelled, sleep } from "./sleep.ts";
 import { makeCall, type Call, type Handlers, type Socket } from "./socket.ts";
 
 const FIRST_RETRY_MS = 50;
@@ -153,22 +153,29 @@ export class Link {
     this.#wake();
   }
 
-  request<R = any>(method: string, params: object = {}, take: (result: any) => R = (r) => r as R): Promise<R> {
+  request<R = any>(
+    method: string,
+    params: object = {},
+    take: (result: any) => R = (r) => r as R,
+    signal?: AbortSignal,
+  ): Promise<R> {
     return new Promise((resolve, reject) => {
       if (this.#ended) throw this.#ended;
       let tries = 1;
-      const call = makeCall(method, params, take, resolve, (error) => {
+      const failed = (error: unknown) => {
         // Nothing was done, and the daemon hangs up in a moment, unless it waits for what still runs there.
         if (!call.sent || !hasKind(error, "draining") || tries === ROOM_TRIES) return reject(error);
         call.sent = false;
         setTimeout(() => this.#ask(call), FIRST_RETRY_MS * 2 ** (tries++ - 1));
-      });
+      };
+      const call = makeCall(method, params, take, resolve, failed, signal);
       this.#ask(call);
       if (NEW.has(method)) this.restart();
     });
   }
 
   #ask(call: Call): void {
+    if (call.signal?.aborted) return call.fail(cancelled());
     if (this.#ended) call.fail(this.#ended);
     else if (this.#socket) this.#socket.send(call);
     else this.#waiting.push(call);
@@ -202,7 +209,7 @@ export class Link {
     socket.use((unanswered) => this.#dropped(unanswered));
     if (this.#socket !== socket) return;
     this.onBack();
-    for (const call of this.#waiting.splice(0)) socket.send(call);
+    for (const call of this.#waiting.splice(0)) this.#ask(call);
     this.onState("connected");
   }
 
@@ -212,7 +219,8 @@ export class Link {
     const again: Call[] = [];
     const repeatable = (method: string) => REPEATABLE.has(method) || (this.#code === RESTARTS && NOT_DONE.has(method));
     for (const call of unanswered) {
-      if (this.#ended) call.fail(this.#ended);
+      if (call.signal?.aborted) call.fail(cancelled());
+      else if (this.#ended) call.fail(this.#ended);
       else if (!call.sent || repeatable(call.method)) again.push(call);
       else call.fail(new DaepilotError("disconnected", `${call.method}: the connection was lost before the answer`));
     }

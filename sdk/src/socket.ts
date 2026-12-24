@@ -13,6 +13,8 @@ export interface Call {
   method: string;
   frame: string;
   sent: boolean;
+  /** Aborted: nobody waits for it. It isn't sent any more, and an answer that still comes only goes to `take`. */
+  signal: AbortSignal | undefined;
   done(result: unknown): void;
   fail(error: unknown): void;
 }
@@ -26,6 +28,7 @@ export function makeCall<R>(
   take: (result: any) => R,
   resolve: (value: R) => void,
   reject: (error: unknown) => void,
+  signal?: AbortSignal,
 ): Call {
   const id = ++lastId;
   const frame = JSON.stringify({ jsonrpc: "2.0", id, method, params });
@@ -37,6 +40,7 @@ export function makeCall<R>(
     method,
     frame,
     sent: false,
+    signal,
     done(result) {
       try {
         resolve(take(result));

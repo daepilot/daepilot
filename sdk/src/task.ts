@@ -2,6 +2,7 @@ import { DaepilotError } from "./error.ts";
 import type { Link } from "./link.ts";
 import { callback, quiet } from "./listeners.ts";
 import { fromWire } from "./socket.ts";
+import { cancellable } from "./sleep.ts";
 import type { TaskInfo } from "./wire.ts";
 
 const WAIT_MS = 60_000;
@@ -50,6 +51,8 @@ export interface RunOptions {
    * `run` waits for that; a no is `consent_denied`.
    */
   loose?: boolean;
+  /** Cancels the task when it is aborted. `run`, if it is still waiting, or else `result` fails with `cancelled`. */
+  signal?: AbortSignal;
 }
 
 export type JsonSchema = { readonly [key: string]: unknown };
@@ -163,6 +166,14 @@ export class Task<T = string> {
   }
 
   /** @internal */
+  _endsWith(signal: AbortSignal): void {
+    const cancel = () => void this.cancel();
+    signal.addEventListener("abort", cancel);
+    void this.#finished.then(() => signal.removeEventListener("abort", cancel));
+    if (signal.aborted) cancel();
+  }
+
+  /** @internal */
   _follow(): void {
     const { live } = this.#shared;
     const same = live.get(this.id);
@@ -247,18 +258,19 @@ export class Tasks {
     this.#shared = { link, live: new Map(), asks: new Turns(), waits: new Turns() };
   }
 
-  async run(prompt: string, { schema, ...options }: RunOptions & { schema?: AnySchema }): Promise<Task<any>> {
+  async run(prompt: string, { schema, signal, ...options }: RunOptions & { schema?: AnySchema }): Promise<Task<any>> {
     const { link, asks } = this.#shared;
     const folder = options.folder === undefined ? undefined : link.folder(options.folder);
     const params = { ...options, prompt, folder, schema: schema && jsonSchema(schema) };
-    return asks.take(() =>
-      link.request("task.run", params, ({ task }) => {
-        const mine = this.get(task.id, schema);
-        mine._follow();
-        mine._changed(task);
-        return mine;
-      }),
-    );
+    const take = ({ task }: { task: TaskInfo }) => {
+      const mine = this.get(task.id, schema);
+      mine._follow();
+      mine._changed(task);
+      // It may begin a moment after nobody waits for it any more.
+      if (signal) mine._endsWith(signal);
+      return mine;
+    };
+    return cancellable(signal, () => asks.take(() => link.request("task.run", params, take, signal)));
   }
 
   get(id: string, schema?: AnySchema): Task<any> {

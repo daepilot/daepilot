@@ -19,13 +19,16 @@ beforeEach(async () => void (daemon = await FakeDaemon.create()));
 afterEach(() => daemon.remove());
 
 test("the first connect starts the daemon and asks the user, the second does neither", async () => {
-  const first = await connect(quiz);
+  let told = 0;
+  const onAsking = () => void told++;
+  const first = await connect({ ...quiz, onAsking });
   assert.equal(daemon.starts, 1);
   assert.deepEqual(daemon.asked, [{ app: "word-quiz", grants: ["run"] }]);
   assert.equal((await first.agents())[0]?.id, "claude");
   await first.close();
 
-  const second = await connect(quiz);
+  const second = await connect({ ...quiz, onAsking });
+  assert.equal(told, 1);
   assert.equal(daemon.starts, 1);
   assert.equal(daemon.asked.length, 1);
   await second.close();
@@ -387,6 +390,62 @@ test("a removed app comes back with the yes that another copy of it got", async 
   await (await connect(quiz)).close();
   await waitFor(() => daepilot.state === "connected");
   assert.equal(daemon.asked.length, 2);
+  await daepilot.close();
+});
+
+test("connect is given up", async () => {
+  const stop = new AbortController();
+  daemon.onRequest = (method) => {
+    if (method === "app.register") stop.abort();
+  };
+  daemon.consent = "never";
+  await assert.rejects(connect({ ...quiz, signal: stop.signal }), { kind: "cancelled" });
+  // the question goes with its connection
+  await waitFor(() => daemon.connections === 0);
+  await assert.rejects(connect({ ...quiz, signal: AbortSignal.abort() }), { kind: "cancelled" });
+  assert.equal(daemon.asked.length, 1);
+  // afterwards it changes nothing
+  daemon.consent = "yes";
+  const after = new AbortController();
+  const daepilot = await connect({ ...quiz, signal: after.signal });
+  after.abort();
+  assert.equal((await daepilot.agents()).length, 1);
+  await daepilot.close();
+});
+
+test("a task is given up: before it is given, while it is, and while it runs", async () => {
+  const daepilot = await connect(quiz);
+  const runs = () => daemon.seen.filter((s) => s.method === "task.run").length;
+  await assert.rejects(daepilot.run("hi", { signal: AbortSignal.abort() }), { kind: "cancelled" });
+  assert.equal(runs(), 0);
+
+  const during = new AbortController();
+  daemon.onRequest = (method) => {
+    if (method === "task.run") during.abort();
+  };
+  await assert.rejects(daepilot.run("hi", { signal: during.signal }), { kind: "cancelled" });
+  const state = () => [...daemon.tasks.values()].map((t) => t.info.state);
+  await waitFor(() => state().join() === "cancelled");
+  daemon.onRequest = () => {};
+
+  const later = new AbortController();
+  const task = await daepilot.run("hi", { signal: later.signal });
+  later.abort();
+  await assert.rejects(task.result(), { kind: "cancelled" });
+  assert.deepEqual(state(), ["cancelled", "cancelled"]);
+
+  // while there is no connection it is never sent, nor does it start a daemon that was stopped
+  await daemon.end(4000);
+  await assert.rejects(daepilot.agents(), { reason: "stopped" });
+  const away = new AbortController();
+  daemon.startFails = "not now";
+  const gone = assert.rejects(daepilot.run("hi", { signal: away.signal }), { kind: "cancelled" });
+  away.abort();
+  await gone;
+  daemon.startFails = undefined;
+  await daemon.start();
+  await daepilot.agents();
+  assert.equal(runs(), 2);
   await daepilot.close();
 });
 

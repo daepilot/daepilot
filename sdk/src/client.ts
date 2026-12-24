@@ -4,6 +4,8 @@ import { daemonToken, daepilotHome, reach, readToken, saveToken } from "./daemon
 import { Daepilot, sayHello } from "./daepilot.ts";
 import { DaepilotError, hasKind } from "./error.ts";
 import { Link, REASONS, type Dial } from "./link.ts";
+import { callback } from "./listeners.ts";
+import { cancellable } from "./sleep.ts";
 import type { Grant } from "./wire.ts";
 
 /** A daemon that restarts gets this long to come back by itself before it is started from here. */
@@ -25,23 +27,27 @@ export interface ConnectOptions {
    * `asarUnpack` or `extraResources`, and give its path there.
    */
   program?: string;
+  /** Gives up when it is aborted, with `cancelled`. A question to the user that is up goes away. */
+  signal?: AbortSignal;
+  /** Called when the user is asked, now or after they removed the app: there is a question on the screen. */
+  onAsking?: () => void;
 }
 
 /**
  * Connects to the daemon, installing and starting it when it isn't there. The first time, the user is asked to agree.
  */
-export async function connect({ app, name, grants = ["run"], program }: ConnectOptions): Promise<Daepilot> {
+export async function connect({ app, name, grants = ["run"], program, signal, onAsking }: ConnectOptions): Promise<Daepilot> {
   // Checked here because the id becomes a file name.
   if (!/^[a-z0-9._-]{1,64}$/.test(app) || /^\.+$/.test(app)) {
     throw new DaepilotError("invalid", `not an app id: "${app}" (use 1 to 64 of a-z 0-9 . _ -)`);
   }
-  const link = new Link(dialAsApp(app, name, grants, program), resolve, true);
+  const link = new Link(dialAsApp(app, name, grants, program, onAsking), resolve, true);
   const daepilot = new Daepilot(link);
-  await link.start();
+  await cancellable(signal, () => link.start(), () => void link.close());
   return daepilot;
 }
 
-function dialAsApp(app: string, name: string, grants: Grant[], program: string | undefined): Dial {
+function dialAsApp(app: string, name: string, grants: Grant[], program?: string, onAsking = () => {}): Dial {
   const home = daepilotHome();
   /** The token there was when the daemon didn't know the app any more. */
   let refused: { token: string | undefined } | undefined;
@@ -86,7 +92,9 @@ function dialAsApp(app: string, name: string, grants: Grant[], program: string |
           continue;
         }
         const params = { daemonToken: await daemonToken(), app, name, grants: wanted };
-        const { token } = await socket.request("app.register", params);
+        const asked = socket.request("app.register", params);
+        callback(onAsking);
+        const { token } = await asked;
         registered = true;
         await saveToken(app, (tried = token));
         // On the same connection: while it is there, a copy that asks the same gets the same answer.

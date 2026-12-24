@@ -59,6 +59,7 @@ Below that is the path of the program that asks. With `node main.ts` that is Nod
 
 - After a yes your app isn't asked for again, until it wants more or its program is another file.
 - Copies of your app that connect at the same time, in one process or in several, are one question. One connection is enough for a process: make it once and use it everywhere.
+- `connect` waits for the answer, which may take minutes, and the dialog may be behind other windows. `onAsking` is called when the user is asked: say in your app that there is a question. To give up, abort the `signal` you gave to `connect`; the question goes away.
 - After a no, `connect` fails with `consent_denied`. Don't try again by yourself: offer a button.
 - `app` is your app's id. Its tasks belong to that id, so keep it.
 - An open connection keeps a Node program running. `close()` ends it; tasks go on without it.
@@ -136,18 +137,20 @@ import { connect } from "@daepilot/sdk";
 
 const daepilot = await connect({ app: "my-app", name: "My App", grants: ["run", "folder", "process"] });
 const terminal = createInterface({ input: process.stdin, output: process.stdout });
+const running = daepilot.run("Write a short README.md for this project.", { folder: "." });
 
 // An agent may ask several things at once. A terminal can only show one.
 let last = Promise.resolve();
-daepilot.approvals.onRequested(({ id, tool, input }) => {
+daepilot.approvals.onRequested(({ id, task, tool, input }) => {
   last = last.then(async () => {
+    // Every running copy of the app hears of the prompts of all.
+    if (task !== (await running).id) return;
     const said = await terminal.question(`${tool} ${JSON.stringify(input, null, 2)}\nAllow it? (y/n) `);
     daepilot.approvals.answer(id, said === "y" ? "allow" : "deny");
   });
 });
 
-const task = await daepilot.run("Write a short README.md for this project.", { folder: "." });
-console.log(await task.result());
+console.log(await (await running).result());
 terminal.close();
 await daepilot.close();
 ```
@@ -157,7 +160,7 @@ Who answers depends on the grants:
 - With `run` and `folder` only, the daemon asks the user in its own dialog. You write nothing for it.
 - With `process` too, your app asks, in its own window, and answers for the user. `process` lets an app run any program, and the user is told so. Ask for it only if you need it.
 
-In a window, show all that wait. This is right at the start, after each change, and after a lost connection:
+In a window, show all that wait, or those whose `task` this window gave. This is right at the start, after each change, and after a lost connection:
 
 ```ts waiting part
 daepilot.approvals.onWaiting((waiting) => {
@@ -249,7 +252,7 @@ try {
 - A task with a schema needs it here too: `daepilot.task(id, { schema })`.
 - `daepilot.tasks()` lists your app's tasks, newest first, with their text or error. Answers are kept for 30 days, at most 200 of them.
 - A few tasks run at a time, over all apps. The rest wait as `queued`.
-- `task.cancel()` ends one.
+- `task.cancel()` ends one. So does aborting the `signal` you gave to `run`, also while `run` is still waiting: then the task never begins, or is cancelled at once.
 - A task doesn't outlive the computer, or the daemon: it is then `failed`, with `interrupted`.
 
 When the daemon restarts or was updated, the connection comes back by itself. What you ask meanwhile waits, up to a minute. `daepilot.onState` tells you, if you want to show it. After the state `ended` it doesn't come back: call `connect` again when the user wants something.
