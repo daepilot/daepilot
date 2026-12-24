@@ -202,9 +202,23 @@ impl Client {
         client
     }
 
-    /// Waits for the first try to connect, the user's answer included, for at most `max`.
+    /// Waits until it is connected, the user's answer included, for at most `max`: at the start, and after the
+    /// connection was lost. It fails at once when waiting doesn't help: the user said no, no daemon runs and none can
+    /// be started, the user stopped it.
     pub fn wait(&self, max: Duration) -> Result<(), Error> {
-        self.inner.wait_first(max)
+        self.inner.wait(max)
+    }
+
+    /// Why it isn't connected. None: it is, or the first try isn't over.
+    pub fn error(&self) -> Option<Error> {
+        self.inner.error()
+    }
+
+    /// Tries again now, whatever ended the last try, for a button of the app: after a no the user is asked once more,
+    /// and a daemon that the user stopped is started. Never by itself, or the user is asked without end. `wait` and
+    /// `on_link` say how it goes.
+    pub fn retry(&self) {
+        self.inner.retry()
     }
 
     pub fn connected(&self) -> bool {

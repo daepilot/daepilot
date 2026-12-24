@@ -276,10 +276,26 @@ impl Track {
 struct State {
     closed: bool,
     away: bool,
-    /// how the latest try went; None before the first is over
+    /// how the latest try went, or that the connection it made ended; None before the first is over
     tried: Option<Result<(), Error>>,
-    /// the user was asked and this came of it: not asked again by this client
+    /// how many tries have begun, and whether the last is over
+    begun: u64,
+    over: bool,
+    /// the app wants the next try now
+    now: bool,
+    /// the first try that counts since the app asked for another
+    counts: u64,
+    /// the user was asked and this came of it: not asked again before the app wants it
     asked: Option<Error>,
+}
+
+/// Whether trying again changes nothing: somebody has to do something first.
+fn lasts(e: &Error) -> bool {
+    match e {
+        Error::Refused(f) => f.kind != ErrorKind::Draining,
+        Error::NoDaemon(_) | Error::Untrusted(_) => true,
+        Error::Offline(_) | Error::Lost | Error::Timeout => false,
+    }
 }
 
 type OnEvent = Arc<dyn Fn(&str, &Value) + Send + Sync>;
@@ -331,8 +347,18 @@ impl Inner {
     }
 
     pub fn live(&self) -> Result<Arc<Conn>, Error> {
-        self.conn()
-            .ok_or_else(|| Error::Offline("not connected to daepilot".into()))
+        self.conn().ok_or_else(|| {
+            let why = self.error().map(|e| format!(": {e}")).unwrap_or_default();
+            Error::Offline(format!("not connected to daepilot{why}"))
+        })
+    }
+
+    /// Why there is no connection. None: there is one, or the first try isn't over.
+    pub fn error(&self) -> Option<Error> {
+        if self.conn().is_some() {
+            return None;
+        }
+        lock(&self.state).tried.clone()?.err()
     }
 
     /// `live`, for a request that starts a stopped daemon if it's a new one. Not waited for.
@@ -351,14 +377,54 @@ impl Inner {
         lock(&self.on_event).push(f);
     }
 
-    pub fn wait_first(&self, max: Duration) -> Result<(), Error> {
-        let waiting = |s: &mut State| s.tried.is_none() && !s.closed;
-        let state = lock(&self.state);
-        let (state, _) = self
-            .changed
-            .wait_timeout_while(state, max, waiting)
-            .unwrap_or_else(|e| e.into_inner());
-        state.tried.clone().unwrap_or(Err(Error::Timeout))
+    pub fn wait(&self, max: Duration) -> Result<(), Error> {
+        if self.conn().is_some() {
+            return Ok(());
+        }
+        let until = Instant::now() + max;
+        let mut state = lock(&self.state);
+        // what an earlier try came upon may be over: another one now, unless one is on its way
+        let fresh = if state.over && !max.is_zero() {
+            state.now = true;
+            self.changed.notify_all();
+            state.begun + 1
+        } else {
+            state.begun
+        };
+        loop {
+            match &state.tried {
+                Some(Ok(())) if self.conn().is_some() => return Ok(()),
+                Some(Err(e))
+                    if lasts(e) && state.over && state.begun >= fresh.max(state.counts) =>
+                {
+                    return Err(e.clone());
+                }
+                _ => {}
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() || state.closed {
+                return match &state.tried {
+                    Some(Err(e)) => Err(e.clone()),
+                    _ => Err(Error::Timeout),
+                };
+            }
+            let waited = self.changed.wait_timeout(state, left);
+            state = waited.unwrap_or_else(|e| e.into_inner()).0;
+        }
+    }
+
+    /// Tries again now, as if nobody had said no or stopped the daemon.
+    pub fn retry(&self) {
+        if self.conn().is_some() {
+            return;
+        }
+        let mut state = lock(&self.state);
+        state.asked = None;
+        state.counts = state.begun + 1;
+        state.now = true;
+        self.stopped.store(false, Ordering::SeqCst);
+        self.wanted.store(true, Ordering::SeqCst);
+        self.changed.notify_all();
     }
 
     pub fn close(&self) {
@@ -394,7 +460,12 @@ impl Inner {
         let mut down_since = Instant::now();
         loop {
             let (closed, away) = {
-                let s = lock(&self.state);
+                let mut s = lock(&self.state);
+                s.now = false;
+                if !s.away {
+                    s.begun += 1;
+                    s.over = false;
+                }
                 (s.closed, s.away)
             };
             if closed {
@@ -438,7 +509,8 @@ impl Inner {
             let state = lock(&self.state);
             let stopped = self.stopped.load(Ordering::SeqCst);
             let same = |s: &mut State| {
-                !s.closed && s.away == away && self.stopped.load(Ordering::SeqCst) == stopped
+                let as_before = self.stopped.load(Ordering::SeqCst) == stopped;
+                !s.closed && !s.now && s.away == away && as_before
             };
             drop(self.changed.wait_timeout_while(state, nap, same));
         }
@@ -448,6 +520,7 @@ impl Inner {
         let closed = {
             let mut s = lock(&self.state);
             s.tried = Some(Err(e.clone()));
+            s.over = true;
             s.closed
         };
         self.changed.notify_all();
@@ -713,7 +786,10 @@ impl Inner {
             self.go_on(&conn, &t);
         }
         if conn.alive() {
-            lock(&self.state).tried = Some(Ok(()));
+            let mut state = lock(&self.state);
+            state.tried = Some(Ok(()));
+            state.over = true;
+            drop(state);
             self.changed.notify_all();
             up();
         }

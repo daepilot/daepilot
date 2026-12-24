@@ -141,7 +141,58 @@ fn a_no_is_not_asked_about_again() {
         ));
     }
     assert_eq!(d.asked(), 1);
-    assert!(matches!(c.processes(), Err(Error::Offline(_))));
+    // why a request fails can be shown to the user
+    let e = c.processes().unwrap_err();
+    assert!(
+        matches!(&e, Error::Offline(why) if why.contains("said no")),
+        "{e}"
+    );
+    let e = c.start(&echo("p"), Box::new(|_| {}), Box::new(|_| {}));
+    assert!(matches!(e, Err(Error::Offline(_))));
+    assert_eq!(c.error().unwrap().kind(), Some(ErrorKind::ConsentDenied));
+    c.close();
+}
+
+#[test]
+fn a_button_asks_again_after_a_no() {
+    let d = TestDaemon::start("again");
+    d.consent(false);
+    let c = Client::new(d.options("app"), |_, _| {});
+    let no = Some(ErrorKind::ConsentDenied);
+    assert_eq!(c.wait(SOON).unwrap_err().kind(), no);
+    // waiting again isn't asking again
+    assert_eq!(c.wait(SOON).unwrap_err().kind(), no);
+    assert_eq!(d.asked(), 1);
+    c.retry();
+    assert_eq!(c.wait(SOON).unwrap_err().kind(), no);
+    assert_eq!(d.asked(), 2);
+    d.consent(true);
+    c.retry();
+    c.wait(SOON).unwrap();
+    assert_eq!((d.asked(), c.error()), (3, None));
+    // nothing to try
+    c.retry();
+    c.processes().unwrap();
+    assert_eq!(d.asked(), 3);
+    c.close();
+}
+
+#[test]
+fn waiting_after_a_drop_is_for_the_next_connection() {
+    let mut d = TestDaemon::start("wait");
+    let c = d.client("app");
+    d.stop();
+    assert!(matches!(c.wait(SOON), Err(Error::NoDaemon(_))));
+    assert!(matches!(c.error(), Some(Error::NoDaemon(_))));
+    d.start_again();
+    // not what the last try came to, before there was a daemon
+    c.wait(SOON).unwrap();
+    c.processes().unwrap();
+    c.offline(true);
+    assert!(wait(|| !c.connected()));
+    assert_eq!(c.wait(Duration::from_millis(50)), Err(Error::Lost));
+    c.offline(false);
+    c.wait(SOON).unwrap();
     c.close();
 }
 

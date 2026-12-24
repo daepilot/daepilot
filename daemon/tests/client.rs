@@ -144,7 +144,13 @@ fn a_stop_by_the_user_holds_and_a_crash_does_not() {
     p.run(&mine(), &["daemon", "start"]);
     wait_for("the client", || c.connected());
 
-    // and something new starts it
+    // and something new starts it, or a button
+    p.run(&mine(), &["daemon", "stop"]);
+    wait_for("the end", || !c.connected());
+    let e = c.wait(START);
+    assert!(matches!(e, Err(Error::NoDaemon(_))), "{e:?}");
+    c.retry();
+    c.wait(START).unwrap();
     p.run(&mine(), &["daemon", "stop"]);
     wait_for("the end", || !c.connected());
     let e = c.start(&endless("a"), Box::new(|_| {}), Box::new(|_| {}));

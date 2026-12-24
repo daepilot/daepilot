@@ -304,7 +304,8 @@ impl Shared {
                     .open(home.join("daemon.log"));
                 let _ = writeln!(log.map_err(Failure::internal)?, "NOBODY WAS ASKED");
                 if std::fs::read_to_string(home.join("consent")).is_ok_and(|t| t != "allow") {
-                    return Err(no(ErrorKind::ConsentDenied));
+                    let why = "the user said no";
+                    return Err(Failure::new(ErrorKind::ConsentDenied, why));
                 }
                 let token = format!("{:016x}{:016x}", ws::random(), ws::random());
                 let grants: Vec<Grant> =
