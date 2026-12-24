@@ -21,6 +21,7 @@ export type {
   ExtensionInfo,
   Grant,
   Invite,
+  LogLine,
   ProcessInfo,
   RemoteInfo,
   RemoteOptions,

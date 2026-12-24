@@ -36,7 +36,8 @@ fn as_an_extension() {
     }
     let mut line = String::new();
     let _ = BufReader::new(to).read_line(&mut line);
-    let _ = writeln!(std::io::stderr(), "bye {}", line.trim());
+    // the token too, as somebody does who prints the environment
+    let _ = writeln!(std::io::stderr(), "bye {} {token}", line.trim());
     std::process::exit(line.trim().parse().unwrap_or(0));
 }
 
@@ -163,6 +164,15 @@ impl Scene {
             e["error"].as_str().unwrap_or("").into(),
         )
     }
+}
+
+/// The log of the extension as `from: text`.
+fn log(s: &Scene) -> Vec<String> {
+    let log = s.call(&app("a"), "extension.log", json!({ "name": "phone" }));
+    let text = |v: &Value| v.as_str().unwrap().to_string();
+    let lines = log.unwrap()["lines"].as_array().unwrap().clone();
+    let line = |l: &Value| format!("{}: {}", text(&l["from"]), text(&l["text"]));
+    lines.iter().map(line).collect()
 }
 
 fn app(name: &str) -> Caller {
@@ -397,6 +407,7 @@ fn another_app_sees_nothing_of_it() {
         "extension.start",
         "extension.stop",
         "extension.call",
+        "extension.log",
     ] {
         assert_eq!(
             s.call(&app("b"), method, json!({ "name": "phone", "method": "m" })),
@@ -448,6 +459,51 @@ fn one_that_keeps_ending_is_given_up() {
     let kid = s.kid();
     s.hello(&kid, 51);
     assert_eq!(s.state(), ("running".into(), String::new()));
+}
+
+#[test]
+fn why_it_ended_is_still_known_when_it_runs_again() {
+    let s = Scene::new(FAST);
+    s.install(&app("a"), &s.folder(json!({}))).unwrap();
+    s.kid().exit(3);
+    let kid = s.kid();
+    s.hello(&kid, 7);
+    assert_eq!(s.state(), ("running".into(), String::new()));
+    let list = s.call(&cli(9), "extension.list", json!({})).unwrap();
+    let last = &list["extensions"][0]["lastError"];
+    let message = last["message"].as_str().unwrap();
+    assert!(message.contains("bye 3 ***"), "{message}");
+    assert!(safe::now_ms() - last["at"].as_u64().unwrap() < 60_000);
+
+    s.call(&app("a"), "extension.stop", json!({ "name": "phone" }))
+        .unwrap();
+    let log = log(&s);
+    let mut lines = log.iter();
+    for part in [
+        "daepilot: version 1.0.0 is installed",
+        "daepilot: version 1.0.0 starts",
+        "stdout: running 1 test",
+        "stderr: bye 3 ***",
+        "daepilot: it ended (exit ",
+        "daepilot: it starts again in ",
+        "daepilot: version 1.0.0 starts",
+        "daepilot: stopped by the app",
+        "daepilot: it ended (",
+    ] {
+        assert!(lines.any(|l| l.starts_with(part)), "{part} in {log:?}");
+    }
+    // its token is nowhere
+    let file = std::fs::read_to_string(s.x.dir.join("phone.log")).unwrap();
+    assert!(!file.contains(kid.token()));
+    // it goes on over an update
+    s.install(
+        &app("a"),
+        &s.folder(json!({ "version": "2", "autostart": false })),
+    )
+    .unwrap();
+    let more = super::log::last(&s.x.dir, "phone", 1);
+    assert_eq!(more[0].text, "version 2 is installed");
+    assert!(self::log(&s).len() > log.len());
 }
 
 #[test]

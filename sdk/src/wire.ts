@@ -111,7 +111,17 @@ export interface ExtensionInfo {
   app: string;
   state: "stopped" | "starting" | "running" | "failed";
   error: string | null;
+  /** Why it ended last, or didn't start, since the daemon started. Stays when it runs again. */
+  lastError?: { at: number; message: string } | null;
   grants: Grant[];
+}
+
+/** A line of an extension's log. */
+export interface LogLine {
+  at: number;
+  /** `daepilot`: what the daemon did with it, and why. */
+  from: "stdout" | "stderr" | "daepilot";
+  text: string;
 }
 
 /** The ways in for devices. The computer's Tailscale addresses always are one. What is left out stays as it is. */

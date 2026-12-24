@@ -10,6 +10,7 @@
 
 mod folder;
 mod install;
+pub mod log;
 mod run;
 mod tree;
 
@@ -17,6 +18,7 @@ use crate::module::*;
 use crate::safe;
 use daepilot_protocol::{ErrorKind, Failure, Grant};
 use install::{put_back, rename};
+use log::Log;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
@@ -31,6 +33,9 @@ const ANSWER: Duration = Duration::from_secs(60);
 /// longer than that: an app that doesn't read at all is dropped by the server.
 const ON_ITS_WAY: usize = 4 * 1024 * 1024;
 const HELD_UP: Duration = Duration::from_secs(10);
+/// Lines of a log, unless its app asks for more or less, and at most.
+const LINES: usize = 200;
+const LINES_MAX: usize = 10_000;
 /// What ran in a daemon that made room for a newer one: a list of names, in `extensions/` until that one starts.
 const RAN: &str = ".ran.json";
 
@@ -71,10 +76,19 @@ enum Msg {
     Stop,
 }
 
+/// Why it ended last, or didn't start. Kept while it runs again.
+#[derive(Clone, Serialize)]
+struct Trouble {
+    at: u64,
+    message: String,
+}
+
 struct Ext {
     record: Record,
     is: Is,
     error: Option<String>,
+    last_error: Option<Trouble>,
+    log: Arc<Log>,
     /// hash of this run's token; None: nothing may say hello
     token: Option<String>,
     /// counts its runs; `greeted` is the one that last said hello
@@ -87,11 +101,13 @@ struct Ext {
 }
 
 impl Ext {
-    fn new(record: Record) -> Ext {
+    fn new(record: Record, log: Arc<Log>) -> Ext {
         Ext {
             record,
             is: Is::Stopped,
             error: None,
+            last_error: None,
+            log,
             token: None,
             run: 0,
             greeted: 0,
@@ -114,7 +130,7 @@ impl Ext {
             grants,
             ..
         } = &self.record;
-        json!({ "name": name, "version": version, "app": app, "state": self.is, "error": self.error, "grants": grants })
+        json!({ "name": name, "version": version, "app": app, "state": self.is, "error": self.error, "lastError": self.last_error, "grants": grants })
     }
 }
 
@@ -171,7 +187,8 @@ impl Extensions {
                 && let Some(r) = safe::read::<Record>(&entry.path())
                     .filter(|r| r.name == name && !r.command.is_empty())
             {
-                state.all.insert(name.into(), Ext::new(r));
+                let log = Arc::new(Log::new(&dir, name));
+                state.all.insert(name.into(), Ext::new(r, log));
             }
         }
         Arc::new_cyclic(|me| Extensions {
@@ -234,13 +251,16 @@ impl Extensions {
 
     /// Stops it and takes away what it had. With `ops` held.
     fn remove(&self, name: &str) -> Result<(), Failure> {
-        self.halt(name);
+        self.halt(name, "removed");
         let place = self.dir.join(name);
         let old = self.dir.join(format!(".gone-{}", safe::id()));
         if place.exists() {
             rename(&place, &old)?;
         }
         let _ = std::fs::remove_file(self.record(name));
+        if let Some(ext) = self.lock().all.get(name) {
+            ext.log.remove();
+        }
         // what can't be deleted now goes when the daemon starts next
         let _ = std::fs::remove_dir_all(&old);
         self.lock().all.remove(name);
@@ -258,7 +278,7 @@ impl Extensions {
             }
         }
         // a keeper that gave up
-        self.halt(name);
+        self.halt(name, "");
         let mut st = self.lock();
         let (Some(me), false) = (self.me.upgrade(), st.stopped) else {
             return;
@@ -272,11 +292,17 @@ impl Extensions {
         ext.keeper = Some((tx, std::thread::spawn(move || me.keep(&own, &to, &rx))));
     }
 
-    /// Stops it, and returns once nothing it started is left. With `ops` held. Whether it was running.
-    fn halt(&self, name: &str) -> bool {
+    /// Stops it, and returns once nothing it started is left. With `ops` held. `why` is for its log. Whether it was
+    /// running.
+    fn halt(&self, name: &str, why: &str) -> bool {
         let keeper = {
             let mut st = self.lock();
-            st.all.get_mut(name).and_then(|e| e.keeper.take())
+            st.all.get_mut(name).and_then(|e| {
+                if matches!(e.is, Is::Starting | Is::Running) {
+                    e.log.say(why);
+                }
+                e.keeper.take()
+            })
         };
         if let Some((tx, thread)) = keeper {
             let _ = tx.send(Msg::Stop);
@@ -329,6 +355,12 @@ struct Install {
 }
 
 #[derive(Deserialize)]
+struct Logged {
+    name: String,
+    lines: Option<usize>,
+}
+
+#[derive(Deserialize)]
 struct Call {
     name: String,
     method: String,
@@ -350,6 +382,7 @@ impl Module for Extensions {
             ("extension.install", E),
             ("extension.remove", E),
             ("extension.list", E),
+            ("extension.log", E),
             ("extension.start", E),
             ("extension.stop", E),
             ("extension.call", E),
@@ -414,14 +447,24 @@ impl Module for Extensions {
                     .filter(|e| who.kind == Kind::Cli || e.record.app == who.app);
                 Ok(json!({ "extensions": mine.map(Ext::view).collect::<Vec<_>>() }))
             }
+            "extension.log" => {
+                let p: Logged = serde_json::from_value(params).map_err(Failure::invalid)?;
+                view(&p.name)?;
+                let max = p.lines.unwrap_or(LINES).min(LINES_MAX);
+                Ok(json!({ "lines": log::last(&self.dir, &p.name, max) }))
+            }
             "extension.remove" | "extension.start" | "extension.stop" => {
                 let name = name(params)?;
                 let _op = self.ops.lock().unwrap();
                 view(&name)?;
+                let by = match who.kind {
+                    Kind::Cli => "stopped by the user",
+                    _ => "stopped by the app",
+                };
                 match method {
                     "extension.remove" => return self.remove(&name).map(|()| json!({})),
                     "extension.start" => self.start(&name),
-                    _ => _ = self.halt(&name),
+                    _ => _ = self.halt(&name, by),
                 }
                 view(&name)
             }
@@ -496,7 +539,7 @@ impl Module for Extensions {
             .collect();
         for name in names {
             // its connection still holds the old grants
-            if self.halt(&name) {
+            if self.halt(&name, "starts again: what its app may do has changed") {
                 self.start(&name);
             }
         }
@@ -530,7 +573,7 @@ impl Module for Extensions {
             st.all.keys().cloned().collect()
         };
         for name in names {
-            self.halt(&name);
+            self.halt(&name, "the daemon stops");
         }
     }
 }

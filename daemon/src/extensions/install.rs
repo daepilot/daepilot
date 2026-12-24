@@ -118,7 +118,7 @@ impl Extensions {
         if m.grants.iter().any(|g| !most.contains(g)) {
             return Err(Failure::new(ErrorKind::Forbidden, "the app lost a grant"));
         }
-        let ran = self.halt(&m.name);
+        let ran = self.halt(&m.name, "stopped for another version");
         let place = self.dir.join(&m.name);
         let old = aside(&self.dir, &m.name);
         let had = place.exists();
@@ -148,7 +148,15 @@ impl Extensions {
         }
         let _ = std::fs::remove_dir_all(&old);
         let start = record.autostart || ran;
-        self.lock().all.insert(m.name.clone(), Ext::new(record));
+        {
+            let mut st = self.lock();
+            let log = match st.all.get(&m.name) {
+                Some(e) => e.log.clone(),
+                None => Arc::new(Log::new(&self.dir, &m.name)),
+            };
+            log.say(&format!("version {} is installed", record.version));
+            st.all.insert(m.name.clone(), Ext::new(record, log));
+        }
         if start {
             self.start(&m.name);
         }

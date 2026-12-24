@@ -30,6 +30,10 @@ Usage: daepilot <command>
   tasks                     what apps gave your agents to do
   tasks stop <id>           stop one of them
   usage                     how much each app had your agents work
+  extensions                what apps have daepilot keep running
+  extensions log <name>     what one of them wrote, and when it started and ended
+  extensions stop <name>    stop one, until it is started again
+  extensions start <name>
   apps                      the apps you allowed
   apps remove <id>          take back what you allowed an app
   devices                   the phones and computers that may connect
@@ -50,7 +54,8 @@ Usage: daepilot <command>
                             folder with all that is in it
   --version, --help
 
-With --json, status, tasks, usage, apps and devices are for a program to read.
+With --json, status, tasks, usage, extensions, their log, apps and devices are for
+a program to read.
 With --watch, status goes on until Ctrl+C. open --url only prints the address.
 
 Its files are in ~/.daepilot, or in the folder DAEPILOT_HOME names.";
@@ -62,22 +67,44 @@ const ALREADY_RUNNING: u8 = 3;
 enum Command {
     Help,
     Version,
-    Run { consent: Option<PathBuf> },
+    Run {
+        consent: Option<PathBuf>,
+    },
     Start,
     Env,
-    Stop { when_idle: bool },
+    Stop {
+        when_idle: bool,
+    },
     Status,
     Install,
     Autostart(Option<bool>),
-    Show { what: What, json: bool },
-    Watch { json: bool },
-    Open { url: bool },
+    Show {
+        what: What,
+        json: bool,
+    },
+    Watch {
+        json: bool,
+    },
+    Open {
+        url: bool,
+    },
     StopTask(String),
+    Log {
+        name: String,
+        json: bool,
+    },
+    /// starts or stops an extension
+    Extension {
+        name: String,
+        start: bool,
+    },
     Remove(String),
     RemoveDevice(String),
     RemoteOff,
     Reset,
-    Uninstall { yes: bool },
+    Uninstall {
+        yes: bool,
+    },
 }
 
 fn parse(args: &[String]) -> Result<Command, String> {
@@ -107,7 +134,7 @@ fn parse(args: &[String]) -> Result<Command, String> {
             Command::Watch { json: true }
         }
         [
-            what @ ("status" | "apps" | "tasks" | "usage" | "devices"),
+            what @ ("status" | "apps" | "tasks" | "usage" | "devices" | "extensions"),
             json @ ..,
         ] if matches!(json, [] | ["--json"]) => Command::Show {
             what: match *what {
@@ -115,9 +142,18 @@ fn parse(args: &[String]) -> Result<Command, String> {
                 "apps" => What::Apps,
                 "tasks" => What::Tasks,
                 "usage" => What::Usage,
+                "extensions" => What::Extensions,
                 _ => What::Devices,
             },
             json: !json.is_empty(),
+        },
+        ["extensions", "log", name, json @ ..] if matches!(json, [] | ["--json"]) => Command::Log {
+            name: name.to_string(),
+            json: !json.is_empty(),
+        },
+        ["extensions", what @ ("start" | "stop"), name] => Command::Extension {
+            name: name.to_string(),
+            start: *what == "start",
         },
         ["tasks", "stop", id] => Command::StopTask(id.to_string()),
         ["devices", "remove", id] => Command::RemoveDevice(id.to_string()),
@@ -227,6 +263,16 @@ fn on_home(c: Command, home: &Path, named: bool) -> Result<String, String> {
         Command::Show { what, json } => show::show(home, what, json),
         Command::Watch { json } => show::watch(home, json),
         Command::Open { url } => show::open(home, url),
+        Command::Log { name, json } => show::log(home, &name, json),
+        Command::Extension { name, start } => {
+            let (method, is) = if start {
+                ("extension.start", "started")
+            } else {
+                ("extension.stop", "stopped")
+            };
+            Link::open(home)?.call(method, json!({ "name": name }))?;
+            Ok(format!("{name} is {is}"))
+        }
         Command::StopTask(id) => {
             let id = show::task_id(home, &id)?;
             Link::open(home)?.call("task.stop", json!({ "id": id }))?;
@@ -467,6 +513,22 @@ mod tests {
         );
         assert_eq!(p("open --url"), Ok(Command::Open { url: true }));
         assert_eq!(p("tasks stop t1"), Ok(Command::StopTask("t1".into())));
+        let name = || "x".to_string();
+        assert_eq!(p("extensions"), show(What::Extensions, false));
+        assert_eq!(
+            p("extensions log x --json"),
+            Ok(Command::Log {
+                name: name(),
+                json: true
+            })
+        );
+        assert_eq!(
+            p("extensions stop x"),
+            Ok(Command::Extension {
+                name: name(),
+                start: false
+            })
+        );
         assert_eq!(p("remote off"), Ok(Command::RemoteOff));
         assert_eq!(p("apps remove a.b"), Ok(Command::Remove("a.b".into())));
         for bad in [
@@ -479,6 +541,7 @@ mod tests {
             "autostart",
             "tasks --watch",
             "tasks stop",
+            "extensions log",
         ] {
             assert!(
                 p(bad)

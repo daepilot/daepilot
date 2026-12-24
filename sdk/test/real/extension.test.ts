@@ -1,0 +1,80 @@
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { build } from "esbuild";
+import { connect, type Daepilot } from "../../src/index.ts";
+import { startTestDaemon, type TestDaemon } from "../../src/testing.ts";
+import { program, unready, until } from "./site.ts";
+
+const src = fileURLToPath(new URL("../../src/index.ts", import.meta.url));
+
+describe("extensions of the real daemon", { skip: unready }, () => {
+  let daemon: TestDaemon;
+  let daepilot: Daepilot;
+  beforeEach(async () => {
+    daemon = await startTestDaemon({ program: program("daepilot") });
+    daepilot = await connect({ app: "ext-test", name: "Ext Test", grants: ["run", "extension"] });
+  });
+  afterEach(async () => {
+    await daepilot.close();
+    await daemon.close();
+  });
+
+  /** The folder of an extension "one" that runs `code`. */
+  async function make(code: string, manifest = {}): Promise<string> {
+    const folder = join(daemon.folder, "one");
+    mkdirSync(folder, { recursive: true });
+    await build({
+      stdin: { contents: `import { extension } from "@daepilot/sdk";\n${code}`, loader: "ts", resolveDir: folder },
+      alias: { "@daepilot/sdk": src },
+      bundle: true,
+      platform: "node",
+      format: "esm",
+      outfile: join(folder, "main.mjs"),
+    });
+    const all = { name: "one", version: "1", command: ["node", "main.mjs"], autostart: true, grants: ["run"], ...manifest };
+    writeFileSync(join(folder, "daepilot.json"), JSON.stringify(all));
+    return folder;
+  }
+
+  const one = async () => (await daepilot.extensions.list())[0]!;
+
+  /** `daepilot …`, as the user types it. */
+  async function command(...args: string[]): Promise<string> {
+    const env = { ...process.env, DAEPILOT_CONSENT: join(daemon.home, "..", "consent"), USERPROFILE: daemon.home, HOME: daemon.home };
+    return (await promisify(execFile)(program("daepilot"), args, { env, windowsHide: true })).stdout.trim();
+  }
+
+  test("what it wrote and why it ended, for the app and in the terminal", async () => {
+    const { extensions } = daepilot;
+    const folder = await make(`
+      console.log("OUT", process.env.DAEPILOT_TOKEN);
+      const self = await extension();
+      self.onCall(() => void setTimeout(() => { throw new Error("CRASH"); }));`);
+    await extensions.install(folder);
+    await extensions.call("one", "crash");
+    await until(async () => (await one()).lastError && (await one()).state === "running");
+    const { error, lastError } = await one();
+    assert.equal(error, null);
+    assert.match(lastError!.message, /^it ended \(exit .*Error: CRASH/s);
+    const log = (await extensions.log("one")).map(({ from, text }) => `${from}: ${text}`);
+    assert.equal(log.filter((line) => line === "stdout: OUT ***").length, 2);
+    assert.ok(log.some((line) => /^stderr: Error: CRASH/.test(line)), log.join("\n"));
+    assert.ok(log.includes("daepilot: it starts again in 1 s"));
+    assert.equal((await extensions.log("one", { lines: 1 })).length, 1);
+
+    assert.match(await command("extensions"), /^one {2}1 {2}running {2}Ext Test {2}.* ago: it ended/);
+    assert.match(await command("extensions", "log", "one"), / ago {2}stderr {4}Error: CRASH/);
+    assert.equal(await command("extensions", "stop", "one"), "one is stopped");
+    assert.equal((await one()).state, "stopped");
+    assert.equal(await command("extensions", "start", "one"), "one is started");
+    await assert.rejects(command("extensions", "log", "../one"), /no extension/);
+    // It is wanted most when nothing runs.
+    await daemon.stop();
+    assert.match(await command("extensions", "log", "one"), /stopped by the user/);
+  });
+});

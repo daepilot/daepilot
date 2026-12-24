@@ -55,6 +55,7 @@ const REPEATABLE = new Set([
   "approval.wait",
   "approval.list",
   "extension.list",
+  "extension.log",
   "remote.status",
   "device.list",
 ]);

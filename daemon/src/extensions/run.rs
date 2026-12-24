@@ -1,5 +1,6 @@
 //! Running one: started again when it ends, until it is stopped or ends too often.
 
+use super::log::Lines;
 use super::*;
 use std::collections::VecDeque;
 use std::io::Read;
@@ -26,17 +27,27 @@ impl Extensions {
             ends.push_back(Instant::now());
             ends.retain(|at: &Instant| at.elapsed() < self.times.window);
             let failed = ends.len() >= ENDS;
+            if began.elapsed() >= self.times.window {
+                pauses = 1;
+            }
+            let pause = self.times.pause * pauses;
             if let Some(ext) = self.lock().all.get_mut(name) {
                 ext.is = if failed { Is::Failed } else { Is::Starting };
+                ext.last_error = Some(Trouble {
+                    at: safe::now_ms(),
+                    message: why.clone(),
+                });
                 ext.error = Some(why);
+                ext.log.say(&if failed {
+                    format!("it ended {ENDS} times in a short time, and isn't started again")
+                } else {
+                    format!("it starts again in {} s", pause.as_secs())
+                });
             }
             if failed {
                 return;
             }
-            if began.elapsed() >= self.times.window {
-                pauses = 1;
-            }
-            let until = Instant::now() + self.times.pause * pauses;
+            let until = Instant::now() + pause;
             pauses = (pauses * 2).min(60);
             loop {
                 match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
@@ -51,20 +62,26 @@ impl Extensions {
     /// One run of it, from start to end. Why it ended; None: it was stopped.
     fn once(&self, name: &str, to: &Sender<Msg>, rx: &Receiver<Msg>) -> Option<String> {
         let token = safe::token();
-        let (record, url) = {
+        let (record, url, log) = {
             let mut st = self.lock();
             let url = st.url.clone();
             let ext = st.all.get_mut(name)?;
             ext.token = Some(safe::hash(&token));
             ext.run += 1;
             ext.is = Is::Starting;
-            (ext.record.clone(), url)
+            ext.log
+                .say(&format!("version {} starts", ext.record.version));
+            (ext.record.clone(), url, ext.log.clone())
         };
-        let started = self.spawn(&record, &url, &token, to);
+        let started = self.spawn(&record, &url, &token, to, &log);
         let mut why = None;
         let mut stopped = false;
         match started {
-            Err(e) => why = Some(format!("it can't be started: {e}")),
+            Err(e) => {
+                let e = format!("it can't be started: {e}");
+                log.say(&e);
+                why = Some(e);
+            }
             Ok(tree) => {
                 let mut until = Instant::now() + self.times.hello;
                 let mut connected = false;
@@ -96,7 +113,9 @@ impl Extensions {
                             tree.kill();
                         }
                         Err(RecvTimeoutError::Timeout) => {
-                            why.get_or_insert("it didn't say hello in time".into());
+                            let late = "it didn't say hello in time";
+                            log.say(late);
+                            why.get_or_insert(late.into());
                             tree.kill();
                             // `Ended` is next; if not, once more
                             until = Instant::now() + Duration::from_secs(1);
@@ -129,6 +148,7 @@ impl Extensions {
         url: &str,
         token: &str,
         to: &Sender<Msg>,
+        log: &Arc<Log>,
     ) -> std::io::Result<Arc<tree::Tree>> {
         let place = self.dir.join(&r.name);
         // "node" is looked for in PATH; "bin/tool" is in its folder
@@ -142,7 +162,7 @@ impl Extensions {
         cmd.args(&r.command[1..])
             .current_dir(&place)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         cmd.env_clear()
             .envs(crate::env::user())
@@ -152,35 +172,54 @@ impl Extensions {
         let (mut child, tree) = tree::spawn(&mut cmd)?;
         let tree = Arc::new(tree);
         let (read, done) = channel::<()>();
-        let tail: Arc<Mutex<Vec<u8>>> = Arc::default();
-        let (mut stderr, last) = (child.stderr.take(), tail.clone());
-        std::thread::spawn(move || {
-            let mut buf = [0; 4096];
-            while let Some(n) = stderr
-                .as_mut()
-                .and_then(|s| s.read(&mut buf).ok())
-                .filter(|n| *n > 0)
-            {
-                let mut last = last.lock().unwrap();
-                last.extend_from_slice(&buf[..n]);
-                let over = last.len().saturating_sub(TAIL);
-                last.drain(..over);
-            }
-            drop(read);
-        });
-        let (own, to) = (tree.clone(), to.clone());
+        let tail: Arc<Mutex<String>> = Arc::default();
+        let pipes: [(_, Option<Box<dyn Read + Send>>); 2] = [
+            (log::OUT, child.stdout.take().map(|p| Box::new(p) as _)),
+            (log::ERR, child.stderr.take().map(|p| Box::new(p) as _)),
+        ];
+        for (from, pipe) in pipes {
+            let (log, tail, read) = (log.clone(), tail.clone(), read.clone());
+            let mut lines = Lines::new(token);
+            std::thread::spawn(move || {
+                let Some(mut pipe) = pipe else { return };
+                let keep = |lines: Vec<String>| {
+                    log.add(from, &lines);
+                    if from == log::ERR {
+                        add_to_tail(&mut tail.lock().unwrap(), &lines);
+                    }
+                };
+                let mut buf = [0; 16 * 1024];
+                while let Some(n) = pipe.read(&mut buf).ok().filter(|n| *n > 0) {
+                    keep(lines.take(&buf[..n]));
+                }
+                keep(lines.end());
+                drop(read);
+            });
+        }
+        drop(read);
+        let (own, to, log) = (tree.clone(), to.clone(), log.clone());
         std::thread::spawn(move || {
             let how = own
                 .wait(&mut child)
                 .map_or_else(|e| e.to_string(), |s| s.to_string());
             // everything it wrote; not forever: something that got away may hold the pipe
             let _ = done.recv_timeout(Duration::from_secs(1));
-            let said = String::from_utf8_lossy(&tail.lock().unwrap())
-                .trim()
-                .to_string();
+            let how = format!("it ended ({how})");
+            log.say(&how);
+            let said = tail.lock().unwrap().trim().to_string();
             let colon = if said.is_empty() { "" } else { ": " };
-            let _ = to.send(Msg::Ended(format!("it ended ({how}){colon}{said}")));
+            let _ = to.send(Msg::Ended(format!("{how}{colon}{said}")));
         });
         Ok(tree)
     }
+}
+
+fn add_to_tail(tail: &mut String, lines: &[String]) {
+    for line in lines {
+        tail.push_str(line);
+        tail.push('\n');
+    }
+    let over = tail.len().saturating_sub(TAIL);
+    let over = (over..).find(|i| tail.is_char_boundary(*i)).unwrap_or(0);
+    tail.drain(..over);
 }

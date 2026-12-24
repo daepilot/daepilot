@@ -42,6 +42,7 @@ All apps share one daemon, and it is as new as the newest of them. So a daemon s
 | `tasks/<app>/<id>.agent/`, `tasks/<app>/<id>.pi.jsonl` | what an agent needs to go on from a task, prompts included, when it can keep it apart from its own. Claude Code can't: it keeps it in `~/.claude/projects`, where it stays when the app is removed |
 | `tasks/<app>/loose.json` | what the user agreed to for each agent that is only loosely held |
 | `extensions/<name>/`, `extensions/<name>.json` | installed extensions; what the user agreed to for each |
+| `extensions/<name>.log`, `extensions/<name>.log.1` | what it wrote, and what the daemon did with it: at most 1 MB, and the 1 MB before that |
 | `devices.json` | paired devices, SHA-256 of their tokens; whether `remote` is on, its port and other options |
 | `remote.key` | the private half of the daemon's key for sealed connections, readable by this user only |
 
@@ -224,6 +225,7 @@ A program of its own that the daemon keeps running, so it works while the app is
 | `extension.install` | `{path}` | `{extension}` |
 | `extension.remove` | `{name}` | `{}` |
 | `extension.list` | `{}` | `{extensions}` |
+| `extension.log` | `{name, lines?}` | `{lines: [{at, from, text}]}` |
 | `extension.start`, `extension.stop` | `{name}` | `{extension}` |
 | `extension.call` | `{name, method, params}` | what the extension answers |
 
@@ -232,7 +234,8 @@ A program of its own that the daemon keeps running, so it works while the app is
 - `command` is at most 500 characters. Its first part is looked for in `PATH`, or in the folder when it has a `/`.
 - An extension's grants are part of its app's, never `extension` or `remote`.
 - The folder is at most 256 MB and 50000 files, without links that lead out of it. Installing again replaces it.
-- An extension: `{name, version, app, state: "stopped" \| "starting" \| "running" \| "failed", error, grants}`.
+- An extension: `{name, version, app, state: "stopped" \| "starting" \| "running" \| "failed", error, lastError, grants}`. `error` is why it doesn't run now. `lastError`: `{at, message}`, why it ended last, or didn't start, or null; it stays when it runs again, until the daemon ends.
+- `extension.log`: the last 200 lines, or `lines` of them, at most 10000, the oldest first. `from` is `stdout`, `stderr` or `daepilot`, which says when it was started, stopped and ended, and why. The log goes on over updates and restarts, and goes with the extension. The extension's token is left out of it and of the errors. A line of more than 8 KB is cut in several.
 - `install` copies the folder and asks the person at the computer, naming the command and its grants. One at a time per app: a second one meanwhile is `exists`. It belongs to the app that installed it; only that app and the command line see it.
 - It is started in its folder with `DAEPILOT_URL`, `DAEPILOT_EXTENSION` and `DAEPILOT_TOKEN` (new at every start), and says `hello` with them within 30 s. It has its own tasks and processes, as an app named `ext:<name>`.
 - `autostart`: it starts with the daemon. When a newer daemon takes over, those that ran go on there and the others don't start, whatever `autostart` says.

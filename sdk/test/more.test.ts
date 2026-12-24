@@ -49,6 +49,7 @@ test("extensions and remote say what the protocol says", async () => {
     "extension.stop": { extension: one },
     "extension.list": { extensions: [one] },
     "extension.remove": {},
+    "extension.log": { lines: [{ at: 1, from: "stderr", text: "oops" }] },
     "extension.call": [1, 2],
     "remote.enable": { remote },
     "remote.disable": { remote },
@@ -67,6 +68,8 @@ test("extensions and remote say what the protocol says", async () => {
   assert.deepEqual(await daepilot.extensions.stop("phone"), one);
   assert.deepEqual(await daepilot.extensions.list(), [one]);
   assert.deepEqual(await daepilot.extensions.call<number[]>("phone", "m", { a: 1 }), [1, 2]);
+  assert.deepEqual(await daepilot.extensions.log("phone", { lines: 5 }), [{ at: 1, from: "stderr", text: "oops" }]);
+  assert.deepEqual(daemon.seen.at(-1), { method: "extension.log", params: { name: "phone", lines: 5 } });
   await daepilot.extensions.remove("phone");
   const options = { port: 1, lan: true, relay, relayToken: "t" };
   assert.deepEqual(await daepilot.remote.enable(options), remote);

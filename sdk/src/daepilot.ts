@@ -18,6 +18,7 @@ import {
   type Grant,
   type Hello,
   type Invite,
+  type LogLine,
   type RemoteInfo,
   type RemoteOptions,
   type TaskInfo,
@@ -276,6 +277,11 @@ export class Extensions {
 
   list(): Promise<ExtensionInfo[]> {
     return this.#link.request("extension.list", {}, ({ extensions }) => extensions);
+  }
+
+  /** The last lines of what it wrote, and when and why it started and ended. Also from before an update. */
+  log(name: string, { lines = 200 }: { lines?: number } = {}): Promise<LogLine[]> {
+    return this.#link.request("extension.log", { name, lines }, (log) => log.lines);
   }
 
   /** Done when it runs, or has an `error`. */
