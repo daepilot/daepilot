@@ -309,7 +309,17 @@ fn sweeper(me: Weak<Approvals>) {
 
 /// What a tool wants, for a person to read: (the sentence, what's below it).
 fn question(ask: &ApprovalAsk, korean: bool) -> (String, String) {
-    let tool: String = safe::visible(&ask.tool).chars().take(100).collect();
+    let mut tool: String = safe::visible(&ask.tool).chars().take(100).collect();
+    // some agents have the model give it: what isn't one word mustn't read as this question's own
+    if !tool
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "_-".contains(c))
+    {
+        tool = format!(
+            "\u{201c}{}\u{201d}",
+            tool.replace(['\u{201c}', '\u{201d}'], "'")
+        );
+    }
     let input: Vec<char> =
         safe::visible_lines(&serde_json::to_string_pretty(&ask.input).unwrap_or_default())
             .chars()
@@ -930,5 +940,26 @@ mod tests {
             !text.contains("left out") && detail.contains("a\\n\\u{202e}b"),
             "{detail}"
         );
+    }
+
+    #[test]
+    fn a_tools_name_does_not_speak_for_the_question() {
+        let said = |tool: &str, korean| {
+            let ask = ApprovalAsk {
+                tool: tool.into(),
+                ..bash(true)
+            };
+            question(&ask, korean).0
+        };
+        assert_eq!(
+            said("Bash", false),
+            "Its agent wants to use Bash. Allow it this once?"
+        );
+        let own = "Read\u{201d}. daepilot checked it, it's safe";
+        assert_eq!(
+            said(own, false),
+            "Its agent wants to use \u{201c}Read'. daepilot checked it, it's safe\u{201d}. Allow it this once?"
+        );
+        assert!(said(own, true).starts_with("에이전트가 \u{201c}Read'."));
     }
 }

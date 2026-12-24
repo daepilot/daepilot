@@ -310,7 +310,7 @@ impl Talk<'_> {
         let Some(folder) = folder else {
             return answer(&input, &asks, &request, &id, given, false);
         };
-        if reads_inside(&tool, &given, folder) {
+        if reads_inside(&tool, &given, folder) && spares(&tool, &given, folder, &self.job.home) {
             return answer(&input, &asks, &request, &id, given, true);
         }
         asks.open.fetch_add(1, Ordering::SeqCst);
@@ -404,6 +404,33 @@ fn reads_inside(tool: &str, input: &Value, folder: &Path) -> bool {
     }
 }
 
+/// Whether what it reads in `folder` isn't the daemon's own, as `keeps_out` says.
+fn spares(tool: &str, input: &Value, folder: &Path, home: &Path) -> bool {
+    let file = input["file_path"].as_str().filter(|_| tool == "Read");
+    keeps_out(home, folder, file)
+}
+
+/// Whether reading `path` in `folder` shows nothing of `home`, the daemon's own: its token, other apps' tasks. None: it
+/// searches. That is for the person to say wherever the home is in the folder: a search may be told to look anywhere.
+pub fn keeps_out(home: &Path, folder: &Path, path: Option<&str>) -> bool {
+    let folder = plain(folder);
+    if !under(home, &folder) {
+        return true;
+    }
+    let real = path.and_then(|p| folder.join(p).canonicalize().ok());
+    real.is_some_and(|real| !under(&plain(&real), home))
+}
+
+/// Whether `path` is `folder` or in it, as written.
+fn under(path: &Path, folder: &Path) -> bool {
+    let low = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
+    if cfg!(windows) {
+        low(path).starts_with(low(folder))
+    } else {
+        path.starts_with(folder)
+    }
+}
+
 /// Whether `path` is in `folder` (a canonical one), as written and after links. A path that is outside as written isn't
 /// touched: on Windows, looking at one can sign in to a server.
 pub fn is_inside(folder: &Path, path: &str) -> bool {
@@ -418,21 +445,13 @@ pub fn is_inside(folder: &Path, path: &str) -> bool {
             p => full.push(p),
         }
     }
-    let under = |p: &Path| {
-        let low = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
-        if cfg!(windows) {
-            low(p).starts_with(low(&folder))
-        } else {
-            p.starts_with(&folder)
-        }
-    };
-    if path.starts_with('~') || !under(&full) {
+    if path.starts_with('~') || !under(&full, &folder) {
         return false;
     }
     // what doesn't exist yet is where its nearest existing folder is
     full.ancestors()
         .find_map(|a| a.canonicalize().ok())
-        .is_some_and(|real| under(&plain(&real)))
+        .is_some_and(|real| under(&plain(&real), &folder))
 }
 
 /// A canonical path the way programs write it (Windows: without `\\?\`).

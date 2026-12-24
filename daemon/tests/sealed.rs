@@ -366,6 +366,17 @@ fn strangers_nearby_do_not_keep_out_the_tailnet() {
     assert!(p.connect().is_some());
 }
 
+/// The user allowed the app again, and this time not that devices connect.
+#[test]
+fn a_device_of_an_app_that_may_have_none_stays_outside() {
+    let (s, p) = paired(Limits::default());
+    let mut c = p.connect().unwrap();
+    s.home.register("one", json!(["process"]));
+    assert!(c.ended() && p.connect().is_none());
+    s.home.register("one", json!(["process", "remote"]));
+    assert!(p.connect().is_some());
+}
+
 /// A connection that hasn't said hello when its way in is taken away.
 #[test]
 fn a_way_taken_away_is_gone_for_who_is_halfway_too() {

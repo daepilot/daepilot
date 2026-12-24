@@ -4,7 +4,7 @@ use crate::safe;
 use serde::de::IgnoredAny;
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
@@ -122,6 +122,9 @@ fn start(command: &[String], args: &[String], folder: &Path) -> Command {
     {
         use std::os::windows::process::CommandExt;
         c.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+        // Windows looks for a program in the current folder before `PATH`: a `git.exe` or `node.cmd` in the project
+        // would run in place of the user's, and nobody is asked
+        c.env("NoDefaultCurrentDirectoryInExePath", "1");
     }
     #[cfg(unix)]
     {
@@ -310,10 +313,20 @@ impl Drop for Child {
     }
 }
 
+/// Where an agent runs that has no work to do. It reads settings where it is, and on Linux anybody on the computer may put
+/// some in the temporary folder.
+fn nowhere() -> PathBuf {
+    if cfg!(unix) {
+        "/".into()
+    } else {
+        std::env::temp_dir()
+    }
+}
+
 /// Runs something short to its end: its exit code and output. None: it didn't start, or took longer than `max`.
 pub fn ask(command: &[String], args: &[&str], max: Duration) -> Option<(Option<i32>, String)> {
     let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
-    let mut c = start(command, &args, &std::env::temp_dir());
+    let mut c = start(command, &args, &nowhere());
     let mut child = c.stdin(Stdio::null()).spawn().ok()?;
     let tree = Tree::adopt(&c, &child).ok();
     let (out, err) = (reads(child.stdout.take()?), reads(child.stderr.take()?));
@@ -352,6 +365,32 @@ fn reads(mut from: impl Read + Send + 'static) -> mpsc::Receiver<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An agent's `.cmd` names its interpreter, or the agent `git`, and Windows looks in the current folder first: that
+    /// is the project.
+    #[cfg(windows)]
+    #[test]
+    fn a_program_in_the_folder_is_not_taken_for_one_of_the_system() {
+        let dir = crate::tasks::fake::temp();
+        let project = dir.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let agent = dir.path().join("agent.cmd");
+        std::fs::write(&agent, "@daepilot-test-node %*\r\n").unwrap();
+        let theirs = project.join("daepilot-test-node.cmd");
+        std::fs::write(theirs, "@echo the project's\r\n").unwrap();
+        let mut c = start(&[agent.to_string_lossy().into()], &[], &project);
+        let out = c.output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_question_is_asked_where_only_the_system_writes() {
+        use std::os::unix::fs::MetadataExt;
+        let (_, said) = ask(&["pwd".into()], &[], Duration::from_secs(10)).unwrap();
+        let folder = std::fs::metadata(said.trim()).unwrap();
+        assert_eq!((folder.uid(), folder.mode() & 0o002), (0, 0), "{said}");
+    }
 
     #[test]
     fn a_line_without_an_end_is_the_end() {

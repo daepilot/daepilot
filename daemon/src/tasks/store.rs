@@ -89,11 +89,16 @@ impl Store {
         Ok(self.0.join(name))
     }
 
+    /// The daemon's home, with its links followed.
+    pub fn home(&self) -> std::io::Result<PathBuf> {
+        self.0.parent().unwrap_or(&self.0).canonicalize()
+    }
+
     /// Whether a folder is in the daemon's home.
     pub fn holds(&self, folder: &Path) -> bool {
-        let home = self.0.parent().and_then(|h| h.canonicalize().ok());
         let real = folder.canonicalize();
-        home.is_some_and(|h| real.is_ok_and(|f| f.starts_with(h)))
+        self.home()
+            .is_ok_and(|h| real.is_ok_and(|f| f.starts_with(h)))
     }
 
     pub fn log(&self, line: &str) {

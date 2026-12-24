@@ -96,10 +96,11 @@ impl Loose {
             .ctx
             .consent
             .ask(&self.question(&who.app, agent), &still);
+        // with the lock, which `removed` takes before the app's folder goes: nothing is kept for one that is gone
+        let mut st = self.lock();
         // (gone, or nobody to ask: nobody said no)
         let there = still();
         let said_no = there && self.ctx.consent.cannot().is_none();
-        let mut st = self.lock();
         let saved = if yes && there {
             self.keep(store, &who.app, agent)
         } else {

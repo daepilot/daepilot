@@ -7,7 +7,7 @@
 //! behind when it is stopped.
 //! Doesn't protect against: the extension itself. It is no sandbox: it runs as the user and may do all the user may,
 //! its grants only limit what it asks of the daemon. Any program of this user can also change its files, or read its
-//! token from its environment. Grants its app loses while it is connected are gone at its next `hello`.
+//! token from its environment.
 
 mod folder;
 mod install;
@@ -16,6 +16,7 @@ mod run;
 mod tree;
 
 use crate::autostart::{Part, System};
+use crate::consent::Noes;
 use crate::module::*;
 use crate::safe;
 use crate::server::{files, lock};
@@ -208,6 +209,8 @@ pub struct Extensions {
     times: Times,
     state: Mutex<State>,
     login: Part,
+    /// apps the person didn't let install
+    noes: Noes,
     /// the daemon starts when the user logs in: as it was when somebody last looked, which may take a while
     at_login: AtomicBool,
     looked: Mutex<Instant>,
@@ -287,6 +290,7 @@ impl Extensions {
         }
         Arc::new_cyclic(|me| Extensions {
             me: me.clone(),
+            noes: Noes::default(),
             login: Part::new("extensions", &ctx.home, login),
             at_login: AtomicBool::default(),
             looked: Mutex::new(Instant::now()),
@@ -301,7 +305,7 @@ impl Extensions {
 
     /// The daemon answers on `url`: starts those that start by themselves, or after an update those that ran.
     pub fn started(&self, url: &str) {
-        let names: Vec<(String, String)> = {
+        let names: Vec<String> = {
             let mut st = self.lock();
             st.url = url.into();
             let ran = st.ran.take();
@@ -310,16 +314,13 @@ impl Extensions {
                     .map_or(r.autostart && !r.off, |ran| ran.contains(&r.name))
             };
             let own = st.all.values().map(|e| &e.record).filter(goes);
-            own.map(|r| (r.name.clone(), r.app.clone())).collect()
+            own.map(|r| r.name.clone()).collect()
         };
         let _op = self.ops.take();
         // it may have ended before it came to this, or it didn't work then
         self.starts_at_login(None);
-        for (name, app) in names {
-            // the daemon may have ended while its app was being removed
-            if self.most(&app).is_some() {
-                self.start(&name);
-            }
+        for name in names {
+            self.start(&name);
         }
         self.lock().begun = true;
     }
@@ -333,11 +334,30 @@ impl Extensions {
         self.state.lock().unwrap()
     }
 
-    /// What an extension of `app` may have at most, now. None: the app is gone.
+    /// What an extension of `app` may have at most, now. None: the app is gone, or may have no extensions any more.
     fn most(&self, app: &str) -> Option<Vec<Grant>> {
         match app {
             "" => Some(vec![Grant::Run, Grant::Folder, Grant::Process]),
-            _ => self.ctx.out.app(app).map(|(_, grants)| grants),
+            _ => {
+                let (_, grants) = self.ctx.out.app(app)?;
+                grants.contains(&Grant::Extension).then_some(grants)
+            }
+        }
+    }
+
+    /// What this extension may do now.
+    fn may(&self, r: &Record) -> Vec<Grant> {
+        let most = self.most(&r.app).unwrap_or_default();
+        let both = r.grants.iter().filter(|g| most.contains(g));
+        both.copied().collect()
+    }
+
+    /// Has the other parts end what extension `name` left running with a grant it has no more. While it is stopped,
+    /// with `ops` held.
+    fn cut(&self, name: &str) {
+        let record = self.lock().all.get(name).map(|e| e.record.clone());
+        if let Some(r) = record {
+            self.ctx.out.changed(&format!("ext:{name}"), &self.may(&r));
         }
     }
 
@@ -506,14 +526,17 @@ impl Extensions {
         self.look_at_login();
     }
 
-    /// Has it running, or about to. With `ops` held.
+    /// Has it running, or about to, unless its app may have none. With `ops` held.
     fn start(&self, name: &str) {
-        {
+        let app = {
             let st = self.lock();
             match st.all.get(name) {
-                Some(e) if !matches!(e.is, Is::Starting | Is::Running) => {}
+                Some(e) if !matches!(e.is, Is::Starting | Is::Running) => e.record.app.clone(),
                 _ => return,
             }
+        };
+        if self.most(&app).is_none() {
+            return;
         }
         // a keeper that gave up
         self.halt(name, "", Stop::AtOnce);
@@ -568,16 +591,11 @@ impl ExtensionGate for Extensions {
             ext.greeted = ext.run;
             ext.record.clone()
         };
-        let most = self.most(&record.app)?;
-        let grants = record
-            .grants
-            .into_iter()
-            .filter(|g| most.contains(g))
-            .collect();
+        self.most(&record.app)?;
         Some(Who {
             app: format!("ext:{name}"),
             kind: Kind::Extension(name.into()),
-            grants,
+            grants: self.may(&record),
         })
     }
 }
@@ -785,30 +803,38 @@ impl Module for Extensions {
         }
     }
 
-    fn changed(&self, app: &str) {
+    fn changed(&self, app: &str, _: &[Grant]) {
+        // an extension has none of its own; `cut` brings us here with `ops` held
+        if app.starts_with("ext:") {
+            return;
+        }
         let _op = self.ops.take();
-        let names: Vec<String> = self
-            .lock()
-            .all
-            .values()
-            .filter(|e| e.record.app == app)
-            .map(|e| e.record.name.clone())
-            .collect();
-        let most = self.most(app).unwrap_or_default();
-        for name in names {
+        let mine: Vec<(Record, Is)> = {
+            let st = self.lock();
+            let mine = st.all.values().filter(|e| e.record.app == app);
+            mine.map(|e| (e.record.clone(), e.is)).collect()
+        };
+        let most = self.most(app);
+        for (r, is) in mine {
             // its connection still holds the old grants: not a moment longer when one of them is lost
-            let lost = |e: &mut Ext| e.record.grants.iter().any(|g| !most.contains(g));
-            let how = match self.lock().all.get_mut(&name).is_some_and(lost) {
+            let how = match most.is_none() || self.may(&r).len() < r.grants.len() {
                 true => Stop::AtOnce,
                 false => Stop::Warned,
             };
-            self.again(&name, || {
-                let why = "starts again: what its app may do has changed";
-                if self.halt(&name, why, how) {
-                    self.start(&name);
+            let why = match most {
+                Some(_) => "starts again: what its app may do has changed",
+                None => "stopped: its app may have no extensions any more",
+            };
+            self.again(&r.name, || {
+                let ran = self.halt(&r.name, why, how);
+                self.cut(&r.name);
+                // one that starts by itself didn't while its app might have none
+                if ran || is == Is::Stopped && r.autostart && !r.off {
+                    self.start(&r.name);
                 }
             });
         }
+        self.starts_at_login(None);
     }
 
     fn removed(&self, app: &str) {

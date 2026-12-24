@@ -124,6 +124,8 @@ struct Sent {
     waiting: AtomicUsize,
     /// a connection that has no room, whatever the others have
     full: AtomicU64,
+    /// what an app may do, where that isn't all; None: it was removed
+    apps: Mutex<BTreeMap<String, Option<Vec<Grant>>>>,
 }
 
 impl Sent {
@@ -161,8 +163,13 @@ impl Outbox for Sent {
     fn connections(&self, _: &str) -> usize {
         0
     }
-    fn app(&self, _: &str) -> Option<(String, Vec<Grant>)> {
-        None
+    fn app(&self, app: &str) -> Option<(String, Vec<Grant>)> {
+        let apps = self.apps.lock().unwrap();
+        let grants = apps.get(app).cloned();
+        Some((
+            app.into(),
+            grants.unwrap_or_else(|| Some(vec![Grant::Process]))?,
+        ))
     }
 }
 
@@ -1150,6 +1157,32 @@ fn a_removed_app_and_a_stopping_daemon_leave_nothing() {
         d.ask(&other, "process.start", req).unwrap_err().kind,
         ErrorKind::Draining
     );
+}
+
+/// It registered again with less, or another program did in its place: the user agreed to no process any more.
+#[test]
+fn an_app_that_lost_the_grant_has_no_process_left() {
+    let d = Daemon::new(LONG);
+    d.start(1, "a", "family", json!({ "keep": true }));
+    let mine = d.grandchild(1);
+    let now = |grants| d.sent.apps.lock().unwrap().insert("app".into(), grants);
+    // what it still may do goes on
+    d.all.changed("app", &[Grant::Process]);
+    assert!(alive(mine));
+    now(Some(vec![Grant::Run]));
+    d.all.changed("app", &[Grant::Run]);
+    ended(mine);
+    assert_eq!((d.all.busy(), d.all.of("app").len()), (0, 0));
+    // a call that was on its way
+    let exe = std::env::current_exe().unwrap();
+    let req = json!({ "name": "b", "command": [exe, "--list"], "keep": true });
+    assert_eq!(
+        d.kind(1, "process.start", req.clone()),
+        ErrorKind::Forbidden
+    );
+    now(None);
+    d.all.removed("app");
+    assert_eq!(d.kind(1, "process.start", req), ErrorKind::Forbidden);
 }
 
 #[test]

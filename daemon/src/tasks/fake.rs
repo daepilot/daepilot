@@ -130,6 +130,8 @@ pub struct Events {
     came: Condvar,
     /// who asked is gone
     pub gone: AtomicBool,
+    /// what every app may do, where that isn't all; None: it was removed
+    pub may: Mutex<Option<Option<Vec<Grant>>>>,
 }
 
 impl Events {
@@ -179,8 +181,10 @@ impl Outbox for Events {
     fn connections(&self, _: &str) -> usize {
         1
     }
-    fn app(&self, _: &str) -> Option<(String, Vec<Grant>)> {
-        None
+    fn app(&self, app: &str) -> Option<(String, Vec<Grant>)> {
+        let may = self.may.lock().unwrap().clone();
+        let may = may.unwrap_or_else(|| Some(vec![Grant::Run, Grant::Folder]));
+        (!app.is_empty() && !app.starts_with("ext:")).then_some((app.into(), may?))
     }
 }
 

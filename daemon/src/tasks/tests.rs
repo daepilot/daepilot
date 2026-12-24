@@ -913,6 +913,51 @@ fn codex_asks_in_a_folder() {
     assert!(asked().is_empty());
 }
 
+/// The user's home folder, say: what the daemon keeps there isn't for an agent that a file told to look.
+#[test]
+fn the_daemons_own_files_are_asked_about() {
+    let outer = temp();
+    let home = outer.path().join(".daepilot");
+    std::fs::create_dir(&home).unwrap();
+    for f in [home.join("daemon.token"), outer.path().join("a.txt")] {
+        std::fs::write(f, "x").unwrap();
+    }
+    let (events, person) = (Arc::new(Events::default()), Person::who(Some(Choice::Deny)));
+    let dialog = Arc::new(Dialog::default());
+    *dialog.yes.lock().unwrap() = Some(true);
+    let d = Daemon {
+        tasks: Tasks::with(ctx(&home, &events, &dialog), person.clone(), like(&[])),
+        events,
+        person,
+        dialog,
+        home: outer,
+    };
+    let said = |agent: &str, prompt: &str| {
+        let folder = d.home.path();
+        d.said(json!({ "prompt": prompt, "folder": folder, "agent": agent, "loose": true }))
+    };
+    for (agent, prompt, answer) in [
+        ("claude", r#"tool Read {"file_path":"a.txt"}"#, "allowed"),
+        (
+            "claude",
+            r#"tool Read {"file_path":".daepilot/daemon.token"}"#,
+            "denied",
+        ),
+        ("claude", r#"tool Read {"file_path":".daepilot"}"#, "denied"),
+        ("claude", r#"tool Grep {"pattern":"."}"#, "denied"),
+        ("claude", r#"tool Glob {"pattern":"**/*.token"}"#, "denied"),
+        ("opencode", r#"tool read {"filePath":"a.txt"}"#, "allowed"),
+        (
+            "opencode",
+            r#"tool read {"filePath":".daepilot/daemon.token"}"#,
+            "denied",
+        ),
+        ("opencode", r#"tool search {"pattern":"**/*"}"#, "denied"),
+    ] {
+        assert_eq!(said(agent, prompt), answer, "{agent}: {prompt}");
+    }
+}
+
 #[test]
 fn the_others_ask_in_a_folder() {
     let d = daemon();
@@ -1479,6 +1524,7 @@ fn apps_take_turns() {
         asked: 0,
         continues: None,
         first: false,
+        needs: &[],
         job: None,
         run: Run::new(app, id, d.events.clone(), d.person.clone()),
     };
@@ -1828,6 +1874,47 @@ fn a_removed_app_leaves_nothing() {
     );
     assert_eq!((d.tasks.busy(), d.task(&kept).state), (0, TaskState::Done));
     d.tasks.removed("never there");
+}
+
+/// Its call was on its way when the app was removed, or allowed again with less.
+#[test]
+fn an_app_that_may_no_more_gets_no_task() {
+    let d = daemon();
+    let folder = temp();
+    let inside = json!({ "prompt": "say x", "folder": folder.path() });
+    *d.events.may.lock().unwrap() = Some(Some(vec![Grant::Run]));
+    assert_eq!(d.refused(inside.clone()), ErrorKind::Forbidden);
+    assert_eq!(d.said(json!({ "prompt": "say x" })), "x");
+    *d.events.may.lock().unwrap() = Some(None);
+    d.tasks.removed("app");
+    assert_eq!(d.refused(inside), ErrorKind::Forbidden);
+    assert_eq!(
+        d.refused(json!({ "prompt": "say x" })),
+        ErrorKind::Forbidden
+    );
+    assert_eq!(d.tasks.busy(), 0);
+    assert!(!d.home.path().join("tasks").join("app").exists());
+}
+
+/// The user allowed it again, without folders.
+#[test]
+fn what_needs_a_lost_grant_ends() {
+    let d = daemon();
+    let folder = temp();
+    let (inside, pid) = hang(&d, "in", json!({ "folder": folder.path() }));
+    let (answers, other) = hang(&d, "out", json!({}));
+    d.tasks.changed("app", &[Grant::Run]);
+    let t = d.task(&inside);
+    assert_eq!(
+        (t.state, t.error.unwrap().kind),
+        (TaskState::Failed, ErrorKind::Forbidden)
+    );
+    eventually("its agent is gone", || !alive(pid));
+    assert!(alive(other) && d.tasks.busy() == 1);
+    d.tasks.changed("app", &[]);
+    assert_eq!(d.task(&answers).state, TaskState::Failed);
+    // what was done stays
+    assert_eq!(d.tasks.list("app").len(), 2);
 }
 
 // ---------- the real programs, on the user's own subscription: `cargo test -p daepilot real_ -- --ignored` ----------

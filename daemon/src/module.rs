@@ -96,6 +96,22 @@ pub trait Outbox: Send + Sync {
     /// `app` is gone for good, though it was never registered (an extension was removed): the server calls every
     /// module's `removed`, so the next extension of that name doesn't get what this one had.
     fn forget(&self, _app: &str) {}
+    /// An extension may do `now` and no more: the server calls every module's `changed`.
+    fn changed(&self, _app: &str, _now: &[Grant]) {}
+    /// Whether `who` still may what it could when its call came: its app may have been removed since, or allowed again
+    /// with less. A part asks with its lock held as it takes something up, so its `changed` and `removed` find that or
+    /// it isn't taken up. An app may have hung up right after its call, an extension not: its rights end with that.
+    fn still(&self, who: &Caller, needs: Grant) -> Result<(), Failure> {
+        let may = match who.app.as_str() {
+            "" => true,
+            app if app.starts_with("ext:") => self.is_open(who.conn),
+            app => self.app(app).is_some_and(|(_, g)| g.contains(&needs)),
+        };
+        may.then_some(()).ok_or_else(|| {
+            let why = "it may not do this any more";
+            Failure::new(daepilot_protocol::ErrorKind::Forbidden, why)
+        })
+    }
 }
 
 /// Who a `hello` turned out to be.
@@ -212,8 +228,9 @@ pub trait Module: Send + Sync {
     fn came(&self, _who: &Caller) {}
     /// A connection ended, and this module's last call for it has returned.
     fn gone(&self, _who: &Caller) {}
-    /// An app registered again: what acts for it starts over with the grants it has now.
-    fn changed(&self, _app: &str) {}
+    /// An app registered again, or an extension was started anew: it has the grants `now`. What acts for it starts over
+    /// with them, and what needed another one ends.
+    fn changed(&self, _app: &str, _now: &[Grant]) {}
     /// An app was removed: what it had goes too.
     fn removed(&self, _app: &str) {}
     /// Work that would be lost if the daemon stopped now (it restarts only when this is 0 everywhere).

@@ -334,6 +334,20 @@ fn nothing_is_installed_without_a_yes() {
 }
 
 #[test]
+fn an_app_that_hears_no_again_and_again_waits() {
+    let s = Scene::new(FAST);
+    let folder = s.folder(json!({}));
+    *s.w.person.yes.lock().unwrap() = Some(false);
+    for n in 1..6 {
+        assert_eq!(s.install(&app("a"), &folder), Err(ErrorKind::ConsentDenied));
+        assert_eq!(s.w.asked(), n.min(3));
+    }
+    // another app isn't that one
+    s.install(&app("b"), &folder).unwrap_err();
+    assert_eq!(s.w.asked(), 4);
+}
+
+#[test]
 fn never_more_grants_than_the_app() {
     let s = Scene::new(FAST);
     let folder = s.folder(json!({ "grants": ["run", "process"], "autostart": false }));
@@ -375,7 +389,7 @@ fn it_starts_again_when_the_apps_grants_change() {
     let folder = s.folder(json!({ "grants": ["run", "process"], "autostart": false }));
     s.install(&caller(1, "a", &more), &folder).unwrap();
     // one that isn't running stays so
-    s.x.changed("a");
+    s.x.changed("a", &[]);
     let state = || {
         let l = s.call(&app("a"), "extension.list", json!({})).unwrap();
         l["extensions"][0]["state"].as_str().unwrap().to_string()
@@ -384,16 +398,63 @@ fn it_starts_again_when_the_apps_grants_change() {
     s.call(&app("a"), "extension.start", json!({ "name": "phone" }))
         .unwrap();
     let old = s.kid();
-    s.x.changed("b");
+    s.x.changed("b", &[]);
     assert!(s.x.hello("phone", old.token()).is_some());
     s.w.out.grant("a", E);
-    s.x.changed("a");
+    s.x.changed("a", &[]);
     assert!(s.x.hello("phone", old.token()).is_none());
     let new = s.kid();
     assert_eq!(
         s.x.hello("phone", new.token()).unwrap().grants,
         [Grant::Run]
     );
+    // the other parts hear of it: what it left running with the lost one ends
+    let told = s.w.out.changed.lock().unwrap().clone();
+    assert_eq!(
+        told.last().unwrap(),
+        &("ext:phone".into(), vec![Grant::Run])
+    );
+}
+
+/// Its app may do as much as before, but the person agreed to less for this version.
+#[test]
+fn a_version_with_fewer_grants_keeps_nothing_of_the_lost_one() {
+    let s = Scene::new(FAST);
+    let more = [Grant::Run, Grant::Process, Grant::Extension];
+    s.w.out.grant("a", &more);
+    for grants in [json!(["run", "process"]), json!(["run"])] {
+        let folder = s.folder(json!({ "grants": grants }));
+        s.install(&caller(1, "a", &more), &folder).unwrap();
+    }
+    let told = s.w.out.changed.lock().unwrap().clone();
+    assert_eq!(
+        told.last().unwrap(),
+        &("ext:phone".into(), vec![Grant::Run])
+    );
+}
+
+/// The user allowed it again, this time without `extension`: none of its extensions runs, now or at the next login.
+#[test]
+fn it_stops_when_its_app_may_have_none() {
+    let s = Scene::new(FAST);
+    s.install(&app("a"), &s.folder(json!({}))).unwrap();
+    let mut kid = s.kid();
+    s.w.out.grant("a", &[Grant::Run]);
+    s.x.changed("a", &[]);
+    assert!(kid.dead());
+    assert_eq!(s.state().0, "stopped");
+    assert!(s.x.hello("phone", kid.token()).is_none());
+    s.x.stop();
+    let next = with(&s.w);
+    next.started("ws://127.0.0.1:1/v1");
+    let runs = |x: &Extensions| x.lock().all["phone"].keeper.is_some();
+    assert!(!runs(&next));
+    // it may have them again
+    s.w.out.grant("a", E);
+    next.changed("a", &[]);
+    assert!(runs(&next));
+    s.kid();
+    next.stop();
 }
 
 #[test]
@@ -963,13 +1024,13 @@ fn it_is_told_before_it_is_ended() {
     // more for its app: it starts again, with a moment to finish
     let kid = s.kid();
     s.hello(&kid, 8);
-    s.x.changed("a");
+    s.x.changed("a", &[]);
     assert_eq!(told(), [8]);
     // less: not a moment longer
     let kid = s.kid();
     s.hello(&kid, 9);
     s.w.out.grant("a", &[Grant::Extension]);
-    s.x.changed("a");
+    s.x.changed("a", &[]);
     assert!(told().is_empty());
     // one that hangs wouldn't hear it
     let kid = s.kid();
