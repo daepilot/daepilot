@@ -50,6 +50,8 @@ impl Extensions {
         let st = self.lock();
         let ext = st.all.get(&name).filter(|e| e.record.app == who.app);
         let ext = ext.filter(|e| [&e.record.hash, &e.record.refused].contains(&&hash.to_string()));
+        // its folder is gone when the daemon ended while it was being removed
+        let ext = ext.filter(|_| self.dir.join(&name).is_dir());
         Ok(ext.map(|e| json!({ "extension": self.view(e) })))
     }
 
@@ -176,10 +178,13 @@ impl Extensions {
         if last.is_none() {
             // of one that is gone, maybe of another app
             self.clear(&m.name)?;
+            self.settle(&m.name);
+            Log::new(&self.dir, &m.name).remove();
         }
         let ran = self.halt(&m.name, "stopped for another version", Stop::Warned);
         let place = self.dir.join(&m.name);
-        let old = aside(&self.dir, &m.name);
+        let hash_of_old = last.as_ref().map_or("", |(r, _)| &r.hash);
+        let old = aside(&self.dir, &m.name, hash_of_old);
         let had = place.exists();
         if had && let Err(e) = rename(&place, &old) {
             if ran {
@@ -211,7 +216,7 @@ impl Extensions {
             return Err(e);
         }
         if let Some((last, false)) = last
-            && last.works
+            && (last.works && had)
         {
             self.keep_before(&last, &old);
         }
@@ -273,7 +278,7 @@ impl Extensions {
         self.again(name, || {
             self.halt(name, "", Stop::AtOnce);
             let (folder, record) = before(&self.dir, name);
-            let (place, new) = (self.dir.join(name), aside(&self.dir, name));
+            let (place, new) = (self.dir.join(name), aside(&self.dir, name, &failed.hash));
             let Some(mut last) = safe::read::<Record>(&record) else {
                 return;
             };
@@ -327,21 +332,35 @@ pub(super) fn finish(dir: &Path) {
     }
 }
 
-/// Where the folder of extension `name` is while another takes its place.
-pub(super) fn aside(dir: &Path, name: &str) -> PathBuf {
-    dir.join(format!(".old-{name}.{}", safe::id()))
+/// Where the folder of extension `name`, of this hash, is while another takes its place.
+pub(super) fn aside(dir: &Path, name: &str, hash: &str) -> PathBuf {
+    dir.join(format!(".old-{name}.{hash}.{}", safe::id()))
 }
 
-/// Puts back the folders whose replacement never came: the daemon ended in the middle.
+/// Puts back the folders whose replacement never came, or came without its record: the daemon ended in the middle.
 pub(super) fn put_back(dir: &Path) {
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let file = entry.file_name().to_string_lossy().into_owned();
-        if let Some((name, _)) = file.strip_prefix(".old-").and_then(|f| f.split_once('.'))
-            && folder::name_ok(name)
-            && !dir.join(name).exists()
-        {
-            let _ = std::fs::rename(entry.path(), dir.join(name));
+        let Some((name, rest)) = file.strip_prefix(".old-").and_then(|f| f.split_once('.')) else {
+            continue;
+        };
+        if !folder::name_ok(name) {
+            continue;
         }
+        let place = dir.join(name);
+        if place.exists() {
+            let recorded = safe::read::<Record>(&dir.join(format!("{name}.json")));
+            let still =
+                rest.split_once('.').map(|(hash, _)| hash) == recorded.as_ref().map(|r| &*r.hash);
+            let (folder, record) = before(dir, name);
+            // the version before is in its place: `finish` goes on with that
+            let went_back = record.exists() && !folder.exists();
+            let gone = dir.join(format!(".gone-{}", safe::id()));
+            if recorded.is_none() || !still || went_back || std::fs::rename(&place, gone).is_err() {
+                continue;
+            }
+        }
+        let _ = std::fs::rename(entry.path(), place);
     }
 }
 

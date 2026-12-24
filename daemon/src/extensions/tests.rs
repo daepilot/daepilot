@@ -993,7 +993,7 @@ fn a_replacement_cut_off_leaves_the_old_one() {
         .unwrap();
     s.x.stop();
     let place = s.x.dir.join("phone");
-    let aside = aside(&s.x.dir, "phone");
+    let aside = aside(&s.x.dir, "phone", "");
     std::fs::rename(&place, &aside).unwrap();
     let next = with(&s.w);
     assert!(place.join(folder::MANIFEST).is_file() && !aside.exists());
@@ -1113,6 +1113,152 @@ fn it_starts_when_the_user_logs_in_if_the_person_agreed() {
     assert_eq!(list["extensions"][0]["startsAtLogin"], false);
     assert!(!starts());
     x.stop();
+}
+
+/// A link to a folder. Windows: a junction, which needs no rights.
+fn link(target: &Path, at: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, at).unwrap();
+    #[cfg(windows)]
+    {
+        let [at, target] = [at, target].map(|p| p.to_str().unwrap().replace('/', "\\"));
+        let made = Command::new("cmd")
+            .args(["/c", "mklink", "/J", &at, &target])
+            .output();
+        assert!(made.unwrap().status.success());
+    }
+}
+
+#[test]
+fn a_link_in_its_data_leads_to_nothing_that_is_deleted() {
+    let s = Scene::new(FAST);
+    let name = || json!({ "name": "phone" });
+    let mine = s.w.home.join("mine");
+    let file = mine.join("file");
+    let data = s.x.dir.join("phone.data");
+    let there = |p: &Path| p.symlink_metadata().is_ok();
+    std::fs::create_dir(&mine).unwrap();
+    std::fs::write(&file, "").unwrap();
+    // in the folder, or in its place
+    for whole in [false, true] {
+        s.install(&app("a"), &s.folder(json!({}))).unwrap();
+        s.kid();
+        s.call(&app("a"), "extension.stop", name()).unwrap();
+        if whole {
+            std::fs::remove_dir(&data).unwrap();
+            link(&mine, &data);
+        } else {
+            link(&mine, &data.join("link"));
+        }
+        s.install(&app("a"), &s.folder(json!({ "version": "2" })))
+            .unwrap();
+        assert!(there(&data));
+        s.call(&app("a"), "extension.remove", name()).unwrap();
+        assert!(file.is_file() && !there(&data));
+        assert_eq!(std::fs::read_dir(&s.x.dir).unwrap().count(), 0);
+    }
+    // one that leads nowhere now isn't left for the next one of that name
+    s.install(&app("a"), &s.folder(json!({}))).unwrap();
+    s.kid();
+    s.call(&app("a"), "extension.stop", name()).unwrap();
+    std::fs::remove_dir(&data).unwrap();
+    link(&mine, &data);
+    std::fs::remove_dir_all(&mine).unwrap();
+    s.call(&app("a"), "extension.remove", name()).unwrap();
+    assert!(!there(&data));
+}
+
+/// The daemon ended after the new folder was in its place and before its record was: what runs is what was agreed to.
+#[test]
+fn a_replacement_without_its_record_is_taken_back() {
+    let s = Scene::new(FAST);
+    s.install(&app("a"), &s.folder(json!({}))).unwrap();
+    s.kid();
+    s.x.stop();
+    let place = s.x.dir.join("phone");
+    let hash = s.x.lock().all["phone"].record.hash.clone();
+    let aside = aside(&s.x.dir, "phone", &hash);
+    std::fs::rename(&place, &aside).unwrap();
+    std::fs::create_dir(&place).unwrap();
+    std::fs::write(place.join("new"), "").unwrap();
+    let next = with(&s.w);
+    assert!(place.join(folder::MANIFEST).is_file() && !place.join("new").exists());
+    assert!(!aside.exists() && version(&next).0 == "1.0.0");
+}
+
+/// Wherever the daemon ends while it puts the version before back: folder and record are of one version.
+#[test]
+fn a_way_back_cut_off_anywhere_leaves_one_whole() {
+    for steps in 0..=3 {
+        let s = Scene::new(FAST);
+        let _one = runs(&s, "1", 7);
+        let _two = runs(&s, "2", 8);
+        s.x.stop();
+        let place = s.x.dir.join("phone");
+        let (folder, record) = before(&s.x.dir, "phone");
+        let hash = s.x.lock().all["phone"].record.hash.clone();
+        let aside = aside(&s.x.dir, "phone", &hash);
+        if steps > 0 {
+            std::fs::rename(&place, &aside).unwrap();
+        }
+        if steps > 1 {
+            std::fs::rename(&folder, &place).unwrap();
+        }
+        if steps > 2 {
+            std::fs::copy(&record, s.x.dir.join("phone.json")).unwrap();
+        }
+        let next = with(&s.w);
+        let is = version(&next).0;
+        assert_eq!(is, if steps < 2 { "2" } else { "1" }, "{steps}");
+        assert_eq!(folder::manifest(&place).unwrap().version, is, "{steps}");
+        assert!(!aside.exists());
+        assert_eq!(next.lock().all["phone"].trial, steps < 2);
+        assert!(folder.exists() == (steps < 2) && record.exists() == (steps < 2));
+    }
+}
+
+/// The daemon ended while it was being removed, with a version before it: nothing of that is the next one's.
+#[test]
+fn what_is_left_of_another_one_is_not_put_back() {
+    let s = Scene::new(FAST);
+    s.w.out.grant("b", E);
+    for version in ["1", "2"] {
+        s.install(&app("b"), &s.folder(json!({ "version": version })))
+            .unwrap();
+        let kid = s.kid();
+        s.hello(&kid, 7);
+    }
+    s.x.stop();
+    std::fs::remove_dir_all(s.x.dir.join("phone")).unwrap();
+    std::fs::remove_file(s.x.dir.join("phone.json")).unwrap();
+    let next = with(&s.w);
+    next.started("ws://127.0.0.1:2/v1");
+    let bad = s.folder(json!({ "command": ["./not-there"] }));
+    let p = json!({ "path": bad });
+    next.call(&app("a"), "extension.install", p).unwrap();
+    let is = || next.lock().all["phone"].is;
+    until("failed", || is() == Is::Failed);
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(is() == Is::Failed && next.lock().all["phone"].record.app == "a");
+    let log = super::log::last(&next.dir, "phone", 1000);
+    assert!(log.iter().all(|l| !l.text.contains("version 2")), "{log:?}");
+}
+
+#[test]
+fn the_same_again_mends_one_whose_folder_is_gone() {
+    let s = Scene::new(FAST);
+    let folder = s.folder(json!({}));
+    s.install(&app("a"), &folder).unwrap();
+    s.kid();
+    s.x.stop();
+    // the daemon ended while it was being removed
+    std::fs::remove_dir_all(s.x.dir.join("phone")).unwrap();
+    let next = with(&s.w);
+    next.started("ws://127.0.0.1:2/v1");
+    let p = json!({ "path": folder, "ifChanged": true });
+    next.call(&app("a"), "extension.install", p).unwrap();
+    s.kid();
+    next.stop();
 }
 
 #[test]

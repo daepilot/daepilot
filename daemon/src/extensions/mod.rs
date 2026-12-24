@@ -402,7 +402,8 @@ impl Extensions {
             data(&self.dir, name),
             self.dir.join(format!(".gone-{}", safe::id())),
         );
-        if data.exists() {
+        // a link that leads nowhere too
+        if data.symlink_metadata().is_ok() {
             rename(&data, &gone)?;
             let _ = std::fs::remove_dir_all(&gone);
         }
