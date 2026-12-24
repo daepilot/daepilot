@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { getEventListeners } from "node:events";
 import { afterEach, beforeEach, test } from "node:test";
 import { z } from "zod";
 import { connect, type Daepilot } from "../src/index.ts";
@@ -24,6 +25,94 @@ test("text without a schema", async () => {
   daemon.finishTask(task.id, { text: "hello" });
   assert.equal(await result, "hello");
   assert.equal(await task.result(), "hello");
+});
+
+test("the states of a task, and of all", async () => {
+  const all: string[] = [];
+  daepilot.onTask((task) => all.push(`${task.label} ${task.state}`));
+  const task = await daepilot.run("hi", { label: "part 1", first: true });
+  const { params } = daemon.seen.find((s) => s.method === "task.run")!;
+  assert.deepEqual(params, { prompt: "hi", label: "part 1", first: true });
+  assert.equal((await daepilot.tasks())[0]!.label, "part 1");
+  const states: string[] = [];
+  const later: string[] = [];
+  const stop = task.onState((state) => states.push(state));
+  daepilot.task(task.id).onState((state) => later.push(state));
+  await waitFor(() => states.length && later.length);
+  // changes that nobody heard of are asked for
+  daemon.drop();
+  daemon.tasks.get(task.id)!.info.state = "queued";
+  await waitFor(() => daepilot.state !== "connected");
+  await daepilot.status();
+  daemon.changeTask(task.id, { state: "running" });
+  daemon.finishTask(task.id, { text: "x" });
+  await waitFor(() => later.length === 2);
+  assert.deepEqual([states, later], [["running", "done"], ["running", "done"]]);
+  assert.deepEqual(all, ["part 1 running", "part 1 done"]);
+  stop();
+  task.onState((state) => states.push(state));
+  await waitFor(() => states.length === 3);
+  assert.equal(states[2], "done");
+});
+
+test("an answer from before the end doesn't bring a task back", async () => {
+  const task = await daepilot.run("hi");
+  const states: string[] = [];
+  daemon.canned.set("task.get", { task: { ...daemon.tasks.get(task.id)!.info } });
+  daemon.onRequest = (method, { waitMs }) => {
+    if (method === "task.get" && !waitMs) daemon.finishTask(task.id, { text: "x" });
+  };
+  task.onState((state) => states.push(state));
+  await task.info();
+  assert.deepEqual(states, ["running", "done"]);
+});
+
+test("a task that is given up while there is no connection ends when there is one again", async () => {
+  const stop = new AbortController();
+  const task = await daepilot.run("hi", { signal: stop.signal });
+  await daemon.end(4000);
+  stop.abort();
+  // longer than anything waits for a daemon that was stopped
+  await assert.rejects(daepilot.agents(), { reason: "stopped" });
+  await daemon.start();
+  await daepilot.agents();
+  assert.equal(daemon.tasks.get(task.id)!.info.state, "cancelled");
+});
+
+test("nothing listens to a signal whose tasks have ended, or whose connection has", async () => {
+  const { signal } = new AbortController();
+  const task = await daepilot.run("hi", { signal });
+  await daepilot.run("ho", { signal });
+  assert.equal(getEventListeners(signal, "abort").length, 2);
+  // the end of the first is missed
+  daemon.drop();
+  daemon.tasks.get(task.id)!.info.state = "done";
+  await waitFor(() => daepilot.state !== "connected");
+  await daepilot.agents();
+  await waitFor(() => getEventListeners(signal, "abort").length < 2);
+  await daepilot.close();
+  assert.equal(getEventListeners(signal, "abort").length, 0);
+});
+
+test("mistakes that TypeScript would find", async () => {
+  const run = (options: object) => daepilot.run("x", options);
+  const wrong: [() => Promise<unknown>, RegExp][] = [
+    [() => run({ shema: {} }), /^run: there is no option "shema", did you mean "schema"\?$/],
+    [() => run({ cwd: "." }), /^run: there is no option "cwd", there are system, agent, /],
+    [() => run({ schema: "cards" }), /^schema: a schema of zod or a JSON Schema is expected, not "cards"$/],
+    [() => run({ schema: { cards: z.array(z.string()) } }), /^schema: "cards" is no keyword of JSON Schema: did you forget z\.object/],
+    [() => run({ schema: { title: z.string() } }), /^schema: "title" is no keyword/],
+    [() => run({ schema: { name: "Madrid" } }), /^schema: "name" is no keyword/],
+    [() => daepilot.process.start({ name: "a", command: ["b"], cwd: "." } as never), /^process\.start: there is no option "cwd"/],
+    [() => daepilot.remote.enable({ rely: "wss://x" } as never), /^remote\.enable: .* did you mean "relay"\?$/],
+    [() => connect(undefined as never), /^connect: app and name are missing/],
+    [() => connect({ ...options, grant: ["run"] } as never), /^connect: .* did you mean "grants"\?$/],
+  ];
+  const before = daemon.seen.length;
+  for (const [make, message] of wrong) await assert.rejects(make, { kind: "invalid", message });
+  assert.equal(daemon.seen.length, before);
+  // these are schemas
+  for (const schema of [{}, { $ref: "#/$defs/a", $defs: { a: {} } }, { enum: ["a"] }]) await run({ schema });
 });
 
 test("an agent that does it only loosely", async () => {

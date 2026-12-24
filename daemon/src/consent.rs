@@ -5,6 +5,7 @@
 use crate::module::{Consent, Question};
 use crate::safe;
 use crate::server::{files, lock};
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Duration;
@@ -85,20 +86,43 @@ impl Consent for Dialogs {
     }
 }
 
-/// For automated runs: the answer is in a file, `allow` or anything else. Only `daemon run --consent` makes one.
+/// For automated runs: the answer is in a file, `allow`, `wait` (the question stays up until the file says something
+/// else) or anything else. What was asked goes into the file `asked`, a JSON string on each line.
 pub struct FromFile {
     pub file: PathBuf,
     pub home: PathBuf,
 }
 
+impl FromFile {
+    fn said(&self) -> String {
+        std::fs::read_to_string(&self.file).map_or_else(|_| String::new(), |t| t.trim().into())
+    }
+
+    fn asked(&self, text: &str) {
+        let file = self.home.join("asked");
+        // for this user only, when it's the first one
+        let _ = safe::create(&file);
+        if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(&file) {
+            let _ = f.write_all(format!("{}\n", serde_json::json!(text)).as_bytes());
+        }
+    }
+}
+
 impl Consent for FromFile {
-    fn ask(&self, q: &Question, _: &dyn Fn() -> bool) -> bool {
-        let yes = std::fs::read_to_string(&self.file).is_ok_and(|t| t.trim() == "allow");
+    fn ask(&self, q: &Question, still: &dyn Fn() -> bool) -> bool {
+        let text = layout(q, false);
+        self.asked(&text);
+        let mut said = self.said();
+        if said == "wait" {
+            // (it is empty for a moment when it is written)
+            while still() && ["wait", ""].contains(&said.as_str()) {
+                std::thread::sleep(LOOK);
+                said = self.said();
+            }
+        }
+        let yes = said == "allow";
         let answer = if yes { "ALLOWED" } else { "denied" };
-        let line = format!(
-            "NOBODY WAS ASKED, {answer} by --consent: {}",
-            layout(q, false)
-        );
+        let line = format!("NOBODY WAS ASKED, {answer} by --consent: {text}");
         eprintln!("{line}");
         files::log(&self.home, &line);
         yes
@@ -402,6 +426,31 @@ mod tests {
             text: text.into(),
             detail: detail.into(),
         }
+    }
+
+    #[test]
+    fn a_file_may_take_its_time_to_answer() {
+        let w = crate::safe::fakes::World::new(None);
+        let file = w.home.join("consent");
+        std::fs::write(&file, "wait").unwrap();
+        let c = FromFile {
+            file: file.clone(),
+            home: w.home.clone(),
+        };
+        let q = q("a", "one?", "two\nlines");
+        // who asked is gone
+        let until = std::time::Instant::now() + LOOK;
+        assert!(!c.ask(&q, &|| std::time::Instant::now() < until));
+        std::thread::scope(|s| {
+            let answer = s.spawn(|| c.ask(&q, &|| true));
+            std::thread::sleep(2 * LOOK);
+            assert!(!answer.is_finished());
+            std::fs::write(&file, "allow").unwrap();
+            assert!(answer.join().unwrap());
+        });
+        let asked = std::fs::read_to_string(w.home.join("asked")).unwrap();
+        let line = "\"“a” asks:\\n\\none?\\n\\ntwo\\nlines\"\n";
+        assert_eq!(asked, line.repeat(2));
     }
 
     #[test]

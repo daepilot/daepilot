@@ -323,6 +323,12 @@ pub struct TaskRun {
     /// an agent that does this task only loosely will do; the user agrees to that once
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub loose: bool,
+    /// the app's own word for it, given back in `Task`; the agent isn't told
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// before the app's other tasks that wait
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub first: bool,
 }
 
 impl TaskRun {
@@ -353,6 +359,9 @@ impl From<String> for TaskRun {
 pub struct Task {
     /// given by the daemon; an app keeps it to find the task again
     pub id: String,
+    /// what the app gave it
+    #[serde(default)]
+    pub label: Option<String>,
     /// the id of the agent that does it
     pub agent: String,
     /// how far it is

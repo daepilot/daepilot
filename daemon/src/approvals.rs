@@ -342,7 +342,7 @@ fn question(ask: &ApprovalAsk, korean: bool) -> (String, String) {
 }
 
 impl Approver for Approvals {
-    fn ask(&self, app: &str, task: &str, ask: ApprovalAsk, still: &dyn Fn() -> bool) -> Choice {
+    fn ask(&self, app: &str, task: &str, ask: ApprovalAsk) -> Answering {
         let (own, name) = self.own(app);
         // what it said for the user counts for as long as it may
         if own
@@ -353,39 +353,26 @@ impl Approver for Approvals {
                 .get(&(app.into(), task.into()))
                 .is_some_and(|tools| tools.contains(&ask.tool))
         {
-            return Choice::Allow;
+            return Box::new(|_| Choice::Allow);
         }
         let (text, detail) = question(&ask, self.ctx.consent.korean());
         let by = match own {
             true => AnsweredBy::App,
             false => AnsweredBy::Dialog,
         };
-        let Some(Approval { id, .. }) = self.put(app, Some(task), ask, 0, by) else {
-            return Choice::Withdrawn;
+        let up = self.put(app, Some(task), ask, 0, by);
+        let (Some(up), Some(me)) = (up, self.me.upgrade()) else {
+            return Box::new(|_| Choice::Withdrawn);
         };
-        let end = |choice| {
-            self.end(app, &id, choice, false)
-                .map_or(Choice::Withdrawn, |(c, _)| c)
+        let q = Question {
+            app: name,
+            text,
+            detail,
         };
-        if own {
-            return match self.wait(app, &id, None, still) {
-                Ok(Some(c)) => c,
-                _ => end(Choice::Withdrawn),
-            };
-        }
-        let open = || still() && self.lock().find(app, &id).is_ok_and(|e| e.answer.is_none());
-        let yes = self.ctx.consent.ask(
-            &Question {
-                app: name,
-                text,
-                detail,
-            },
-            &open,
-        );
-        end(match yes {
-            _ if !still() => Choice::Withdrawn,
-            true => Choice::Allow,
-            false => Choice::Deny,
+        let app = app.to_string();
+        Box::new(move |still| match own {
+            true => me.answered(&app, &up.id, still),
+            false => me.in_a_dialog(&app, &up.id, &q, still),
         })
     }
 
@@ -417,7 +404,7 @@ impl Module for Approvals {
         match method {
             "approval.ask" => {
                 let bytes = params.to_string().len();
-                let ask: ApprovalAsk = serde_json::from_value(params).map_err(Failure::invalid)?;
+                let ask: ApprovalAsk = safe::params(params)?;
                 self.room(&who.app, bytes)?;
                 let approval = self.put(&who.app, None, ask, bytes, AnsweredBy::App);
                 let approval = approval
@@ -425,20 +412,20 @@ impl Module for Approvals {
                 Ok(json!({ "approval": approval }))
             }
             "approval.wait" => {
-                let p: Wait = serde_json::from_value(params).map_err(Failure::invalid)?;
+                let p: Wait = safe::params(params)?;
                 let max = Duration::from_millis(p.wait_ms).min(WAIT_MAX);
                 let here = || self.ctx.out.is_open(who.conn);
                 Ok(json!({ "choice": self.wait(&who.app, &p.id, Some(max), &here)? }))
             }
             "approval.answer" => {
-                let p: Answer = serde_json::from_value(params).map_err(Failure::invalid)?;
+                let p: Answer = safe::params(params)?;
                 if p.choice == Choice::Withdrawn {
                     return Err(Failure::invalid("choice is allow, always or deny"));
                 }
                 self.once(who, &p.id, p.choice)
             }
             "approval.withdraw" => {
-                let p: Id = serde_json::from_value(params).map_err(Failure::invalid)?;
+                let p: Id = safe::params(params)?;
                 self.once(who, &p.id, Choice::Withdrawn)
             }
             "approval.list" => {
@@ -482,6 +469,47 @@ impl Module for Approvals {
 }
 
 impl Approvals {
+    /// Waits for an answer of the app's own.
+    fn answered(&self, app: &str, id: &str, still: &dyn Fn() -> bool) -> Choice {
+        match self.wait(app, id, None, still) {
+            Ok(Some(c)) => c,
+            _ => self.over(app, id, Choice::Withdrawn),
+        }
+    }
+
+    /// Asks the person at the computer, after what the app's tasks asked before.
+    fn in_a_dialog(&self, app: &str, id: &str, q: &Question, still: &dyn Fn() -> bool) -> Choice {
+        let open = || still() && self.lock().find(app, id).is_ok_and(|e| e.answer.is_none());
+        while open() && !self.is_first(app, id) {
+            drop(self.changed.wait_timeout(self.lock(), LOOK).unwrap());
+        }
+        let yes = self.ctx.consent.ask(q, &open);
+        let choice = match yes {
+            _ if !still() => Choice::Withdrawn,
+            true => Choice::Allow,
+            false => Choice::Deny,
+        };
+        self.over(app, id, choice)
+    }
+
+    fn is_first(&self, app: &str, id: &str) -> bool {
+        let st = self.lock();
+        let waits = |e: &&Entry| {
+            let by = e.approval.answered_by;
+            e.app == app && e.answer.is_none() && by == AnsweredBy::Dialog
+        };
+        st.prompts
+            .values()
+            .find(waits)
+            .is_none_or(|e| e.approval.id == id)
+    }
+
+    /// Ends a prompt with `choice`, or with what it has ended with already.
+    fn over(&self, app: &str, id: &str, choice: Choice) -> Choice {
+        self.end(app, id, choice, false)
+            .map_or(Choice::Withdrawn, |(c, _)| c)
+    }
+
     /// Whether `app` may put up one more, of `bytes`.
     fn room(&self, app: &str, bytes: usize) -> Result<(), Failure> {
         let st = self.lock();
@@ -539,8 +567,9 @@ mod tests {
         ask: ApprovalAsk,
         still: &Arc<AtomicBool>,
     ) -> JoinHandle<Choice> {
-        let (a, app, task, still) = (a.clone(), app.to_string(), task.to_string(), still.clone());
-        std::thread::spawn(move || a.ask(&app, &task, ask, &|| still.load(Ordering::SeqCst)))
+        let still = still.clone();
+        let answer = a.ask(app, task, ask);
+        std::thread::spawn(move || answer(&|| still.load(Ordering::SeqCst)))
     }
 
     fn yes() -> Arc<AtomicBool> {
@@ -709,19 +738,19 @@ mod tests {
         assert_eq!(t.join().unwrap(), Choice::Always);
         a.continues("a", "t2", "t1");
         let no = || false;
-        assert_eq!(a.ask("a", "t1", bash(true), &no), Choice::Allow);
-        assert_eq!(a.ask("a", "t2", bash(true), &no), Choice::Allow);
+        assert_eq!(a.ask("a", "t1", bash(true))(&no), Choice::Allow);
+        assert_eq!(a.ask("a", "t2", bash(true))(&no), Choice::Allow);
         // another tool, conversation or app, or a prompt that says no to always: asked again
         let write = ApprovalAsk {
             tool: "Write".into(),
             ..bash(true)
         };
-        assert_eq!(a.ask("a", "t1", write, &no), Choice::Withdrawn);
-        assert_eq!(a.ask("a", "t3", bash(true), &no), Choice::Withdrawn);
-        assert_eq!(a.ask("b", "t1", bash(true), &no), Choice::Withdrawn);
-        assert_eq!(a.ask("a", "t1", bash(false), &no), Choice::Withdrawn);
+        assert_eq!(a.ask("a", "t1", write)(&no), Choice::Withdrawn);
+        assert_eq!(a.ask("a", "t3", bash(true))(&no), Choice::Withdrawn);
+        assert_eq!(a.ask("b", "t1", bash(true))(&no), Choice::Withdrawn);
+        assert_eq!(a.ask("a", "t1", bash(false))(&no), Choice::Withdrawn);
         a.removed("a");
-        assert_eq!(a.ask("a", "t1", bash(true), &no), Choice::Withdrawn);
+        assert_eq!(a.ask("a", "t1", bash(true))(&no), Choice::Withdrawn);
     }
 
     /// The user allowed the app again, this time without `process`: its old "always" was its own, not the user's.
@@ -738,7 +767,7 @@ mod tests {
         w.out.grant("a", &[Grant::Run, Grant::Folder]);
         a.continues("a", "t2", "t1");
         for task in ["t1", "t2"] {
-            assert_eq!(a.ask("a", task, bash(true), &|| true), Choice::Deny);
+            assert_eq!(a.ask("a", task, bash(true))(&|| true), Choice::Deny);
         }
         assert_eq!(w.asked(), 2);
     }
@@ -771,7 +800,7 @@ mod tests {
             "{app} {text} {detail}"
         );
         *w.person.yes.lock().unwrap() = Some(false);
-        assert_eq!(a.ask("b", "t1", bash(true), &|| true), Choice::Deny);
+        assert_eq!(a.ask("b", "t1", bash(true))(&|| true), Choice::Deny);
         assert_eq!(w.out.seen("approval.resolved").len(), 2);
         // a hole in the methods' grants would undo all of this
         assert!(
@@ -782,10 +811,30 @@ mod tests {
     }
 
     #[test]
+    fn dialogs_come_in_the_order_they_were_asked() {
+        let w = World::new(Some(true));
+        let a = made(&w, GONE);
+        let ask = |n: usize| ApprovalAsk {
+            input: json!(format!("number {n}.")),
+            ..bash(false)
+        };
+        let all: Vec<_> = (0..20)
+            .map(|n| asking(&a, "b", "t", ask(n), &yes()))
+            .collect();
+        for t in all {
+            assert_eq!(t.join().unwrap(), Choice::Allow);
+        }
+        let asked = w.person.asked.lock().unwrap();
+        for (n, (.., detail)) in asked.iter().enumerate() {
+            assert!(detail.contains(&format!("number {n}.")), "{n}: {detail}");
+        }
+    }
+
+    #[test]
     fn an_extension_answers_its_own_only_while_it_holds_process() {
         let w = World::new(Some(false));
         let a = made(&w, GONE);
-        assert_eq!(a.ask("ext:x", "t", bash(false), &|| true), Choice::Deny);
+        assert_eq!(a.ask("ext:x", "t", bash(false))(&|| true), Choice::Deny);
         assert_eq!(w.asked(), 1);
         let ext = Caller {
             kind: Kind::Extension("x".into()),
@@ -858,7 +907,7 @@ mod tests {
         up(&a, "b");
         a.stop();
         assert_eq!(t.join().unwrap(), Choice::Withdrawn);
-        assert_eq!(a.ask("a", "t", bash(false), &|| true), Choice::Withdrawn);
+        assert_eq!(a.ask("a", "t", bash(false))(&|| true), Choice::Withdrawn);
     }
 
     #[test]

@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import { readFileSync, statSync, writeFileSync } from "node:fs";
+import { readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { createServer, type AddressInfo } from "node:net";
 import { join } from "node:path";
 import { afterEach, beforeEach, test } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
 import { WebSocketServer } from "ws";
+import { saveToken } from "../src/daemon.ts";
 import { connect, VERSION } from "../src/index.ts";
 import { Socket } from "../src/socket.ts";
 import { FakeDaemon, waitFor } from "./fake-daemon.ts";
@@ -17,13 +19,16 @@ beforeEach(async () => void (daemon = await FakeDaemon.create()));
 afterEach(() => daemon.remove());
 
 test("the first connect starts the daemon and asks the user, the second does neither", async () => {
-  const first = await connect(quiz);
+  let told = 0;
+  const onAsking = () => void told++;
+  const first = await connect({ ...quiz, onAsking });
   assert.equal(daemon.starts, 1);
   assert.deepEqual(daemon.asked, [{ app: "word-quiz", grants: ["run"] }]);
   assert.equal((await first.agents())[0]?.id, "claude");
   await first.close();
 
-  const second = await connect(quiz);
+  const second = await connect({ ...quiz, onAsking });
+  assert.equal(told, 1);
   assert.equal(daemon.starts, 1);
   assert.equal(daemon.asked.length, 1);
   await second.close();
@@ -39,6 +44,21 @@ test("only the user can read the token", async () => {
   } else {
     assert.equal(statSync(file).mode & 0o777, 0o600);
   }
+});
+
+test("saved many times at once", async () => {
+  await Promise.all(Array.from({ length: 8 }, () => saveToken("word-quiz", "same")));
+  assert.deepEqual(readdirSync(join(daemon.home, "clients")), ["word-quiz.token"]);
+});
+
+test("a token that another copy gets while the daemon starts is used", async () => {
+  await (await connect(quiz)).close();
+  const file = join(daemon.home, "clients", "word-quiz.token");
+  const token = readFileSync(file, "utf8");
+  await rm(file);
+  daemon.onRequest = (method) => method === "daemon.prove" && writeFileSync(file, token);
+  await (await connect(quiz)).close();
+  assert.equal(daemon.asked.length, 1);
 });
 
 test("a no from the user", async () => {
@@ -199,8 +219,8 @@ test("a daemon the user stopped stays so until the app wants something new", asy
   const daepilot = await connect(quiz);
   await daemon.end(4000);
   // it was looked for longer than a daemon that restarts would take
-  await assert.rejects(daepilot.agents(), { kind: "disconnected", message: "daepilot was stopped" });
-  await assert.rejects(daepilot.agents(), { kind: "disconnected", message: "daepilot was stopped" });
+  await assert.rejects(daepilot.agents(), { kind: "disconnected", reason: "stopped", message: "daepilot was stopped" });
+  await assert.rejects(daepilot.agents(), { kind: "disconnected", reason: "stopped" });
   assert.equal(daemon.starts, 1);
   await daepilot.run("hi");
   assert.equal(daemon.starts, 2);
@@ -278,9 +298,24 @@ test("a stop while the user is asked, too", async () => {
     if (method === "app.register") stopped = daemon.end(4000);
   };
   daemon.drop();
-  await assert.rejects(daepilot.agents(), { kind: "disconnected", message: "daepilot was stopped" });
+  await waitFor(() => daemon.connections === 0);
+  await assert.rejects(daepilot.run("hi"), { kind: "disconnected", reason: "stopped" });
   await stopped;
   assert.equal(daemon.starts, 1);
+  await daepilot.close();
+});
+
+test("a stop in the middle of a call: the error says that it was one", async () => {
+  daemon.onRequest = (method) => {
+    if (method === "app.register") void daemon.end(4000);
+  };
+  await assert.rejects(connect(quiz), { kind: "disconnected", reason: "stopped" });
+  daemon.onRequest = () => {};
+  const daepilot = await connect({ ...quiz, grants: ["run", "process"] });
+  daemon.onRequest = (method) => {
+    if (method === "approval.ask") void daemon.end(4000);
+  };
+  await assert.rejects(daepilot.approvals.ask({ tool: "x", input: {} }), { kind: "disconnected", reason: "stopped" });
   await daepilot.close();
 });
 
@@ -330,15 +365,113 @@ test("a lost answer: asked again when that does no harm, else an error", async (
   await daepilot.close();
 });
 
-test("a no while coming back ends everything, without asking twice", async () => {
+test("an app that the user removed asks again when it wants something, not before", async () => {
   const daepilot = await connect(quiz);
+  const states: string[] = [];
+  daepilot.onState((state, why) => states.push([state, why?.kind, why?.reason].join(" ")));
   const result = (await daepilot.run("hi")).result();
+  daemon.apps.clear();
+  daemon.drop();
+  await assert.rejects(result, { kind: "unauthorized", reason: "removed" });
+  await assert.rejects(daepilot.agents(), { kind: "unauthorized", reason: "removed" });
+  assert.equal(states.at(-1), "connecting unauthorized removed");
+  // nor does it go on knocking
+  const hellos = () => daemon.seen.filter((s) => s.method === "hello").length;
+  const before = hellos();
+  await sleep(1_500);
+  assert.deepEqual([daemon.asked.length, hellos()], [1, before]);
+  await daepilot.run("hi");
+  assert.equal(daemon.asked.length, 2);
+  assert.equal(states.at(-1), "connected  ");
+
+  // a no then is the end
   daemon.apps.clear();
   daemon.consent = "no";
   daemon.drop();
-  await assert.rejects(result, { kind: "consent_denied" });
+  await waitFor(() => daemon.connections === 0);
+  await assert.rejects(daepilot.run("hi"), { kind: "consent_denied" });
   await assert.rejects(daepilot.agents(), { kind: "consent_denied" });
+  assert.deepEqual([daemon.asked.length, daepilot.state], [3, "ended"]);
+  await daepilot.close();
+});
+
+test("a removed app comes back with the yes that another copy of it got", async () => {
+  const daepilot = await connect(quiz);
+  daemon.apps.clear();
+  daemon.drop();
+  await assert.rejects(daepilot.agents(), { reason: "removed" });
+  await (await connect(quiz)).close();
+  await waitFor(() => daepilot.state === "connected");
   assert.equal(daemon.asked.length, 2);
+  await daepilot.close();
+});
+
+test("connect is given up", async () => {
+  const stop = new AbortController();
+  daemon.onRequest = (method) => {
+    if (method === "app.register") stop.abort();
+  };
+  daemon.consent = "never";
+  await assert.rejects(connect({ ...quiz, signal: stop.signal }), { kind: "cancelled" });
+  // the question goes with its connection
+  await waitFor(() => daemon.connections === 0);
+  assert.equal(daemon.asked.length, 1);
+  await assert.rejects(connect({ ...quiz, signal: AbortSignal.abort() }), { kind: "cancelled" });
+  // at whatever moment: the app isn't told of a question after it has given up
+  let late = 0;
+  for (let i = 0; i < 30; i++) {
+    const soon = new AbortController();
+    daemon.onRequest = (method) => {
+      const until = performance.now() + i / 10;
+      const abort = () => void (performance.now() < until ? setImmediate(abort) : soon.abort());
+      if (method === "daemon.prove") abort();
+    };
+    const onAsking = () => void (late += Number(soon.signal.aborted));
+    await assert.rejects(connect({ ...quiz, signal: soon.signal, onAsking }), { kind: "cancelled" });
+  }
+  assert.equal(late, 0);
+  // afterwards it changes nothing
+  daemon.consent = "yes";
+  const after = new AbortController();
+  const daepilot = await connect({ ...quiz, signal: after.signal });
+  after.abort();
+  assert.equal((await daepilot.agents()).length, 1);
+  await daepilot.close();
+});
+
+test("a task is given up: before it is given, while it is, and while it runs", async () => {
+  const daepilot = await connect(quiz);
+  const runs = () => daemon.seen.filter((s) => s.method === "task.run").length;
+  await assert.rejects(daepilot.run("hi", { signal: AbortSignal.abort() }), { kind: "cancelled" });
+  assert.equal(runs(), 0);
+
+  const during = new AbortController();
+  daemon.onRequest = (method) => {
+    if (method === "task.run") during.abort();
+  };
+  await assert.rejects(daepilot.run("hi", { signal: during.signal }), { kind: "cancelled" });
+  const state = () => [...daemon.tasks.values()].map((t) => t.info.state);
+  await waitFor(() => state().join() === "cancelled");
+  daemon.onRequest = () => {};
+
+  const later = new AbortController();
+  const task = await daepilot.run("hi", { signal: later.signal });
+  later.abort();
+  await assert.rejects(task.result(), { kind: "cancelled" });
+  assert.deepEqual(state(), ["cancelled", "cancelled"]);
+
+  // while there is no connection it is never sent, nor does it start a daemon that was stopped
+  await daemon.end(4000);
+  await assert.rejects(daepilot.agents(), { reason: "stopped" });
+  const away = new AbortController();
+  daemon.startFails = "not now";
+  const gone = assert.rejects(daepilot.run("hi", { signal: away.signal }), { kind: "cancelled" });
+  away.abort();
+  await gone;
+  daemon.startFails = undefined;
+  await daemon.start();
+  await daepilot.agents();
+  assert.equal(runs(), 2);
   await daepilot.close();
 });
 

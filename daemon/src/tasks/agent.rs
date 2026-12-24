@@ -209,21 +209,26 @@ impl Run {
         *self.written.lock().unwrap() = Default::default();
     }
 
-    /// Asks the person. Blocks; false also when nobody waits any more.
-    pub fn ask(&self, tool: &str, input: Value, still: &dyn Fn() -> bool) -> bool {
+    /// Asks the person, after what was asked before. What it gives waits for the answer: it blocks, and is false also
+    /// when nobody waits any more.
+    pub fn ask(
+        self: &Arc<Run>,
+        tool: &str,
+        input: Value,
+    ) -> impl FnOnce(&dyn Fn() -> bool) -> bool + Send + use<> {
         let ask = ApprovalAsk {
             tool: tool.into(),
             input,
             can_always: true,
             context: Value::Null,
         };
-        let waiting = || !self.stopped() && still();
-        waiting()
-            && matches!(
-                self.approver.ask(&self.app, &self.task, ask, &waiting),
-                Choice::Allow | Choice::Always
-            )
-            && waiting()
+        let answer = (!self.stopped()).then(|| self.approver.ask(&self.app, &self.task, ask));
+        let run = self.clone();
+        move |still| {
+            let waiting = || !run.stopped() && still();
+            let choice = answer.map(|a| a(&waiting));
+            matches!(choice, Some(Choice::Allow | Choice::Always)) && waiting()
+        }
     }
 }
 

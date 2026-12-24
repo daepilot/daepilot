@@ -173,9 +173,13 @@ pub trait Consent: Send + Sync {
     }
 }
 
-/// Puts an approval prompt up for an app's task and waits for the answer (approvals.rs).
+/// Waits for the answer to a prompt that is up, while its `still` says so. Blocks.
+pub type Answering = Box<dyn FnOnce(&dyn Fn() -> bool) -> Choice + Send>;
+
+/// Puts an approval prompt up for an app's task (approvals.rs).
 pub trait Approver: Send + Sync {
-    fn ask(&self, app: &str, task: &str, ask: ApprovalAsk, still: &dyn Fn() -> bool) -> Choice;
+    /// Prompts are shown in the order of these calls.
+    fn ask(&self, app: &str, task: &str, ask: ApprovalAsk) -> Answering;
     /// `task` goes on with the conversation of the earlier task `before`: what the user always allows there holds
     /// here too. Called before `task` asks for anything.
     fn continues(&self, _app: &str, _task: &str, _before: &str) {}

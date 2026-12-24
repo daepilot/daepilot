@@ -8,6 +8,7 @@ mod dashboard;
 pub mod files;
 pub mod hub;
 pub mod line;
+mod questions;
 mod rpc;
 pub mod ws;
 
@@ -114,6 +115,8 @@ pub(crate) struct Server {
     starting: AtomicUsize,
     /// calls of `rpc::NOT_TWICE` at work
     once: AtomicUsize,
+    /// about apps
+    questions: questions::Questions,
     /// connections that haven't said `hello`, by `Way`
     strangers: [AtomicUsize; 4],
     /// refusals of strangers from the network that were logged, and since when
@@ -342,13 +345,14 @@ pub struct Daemon {
 pub fn serve(home: &Path, options: Options) -> Result<Daemon, Refused> {
     safe::create_dir(home)?;
     let stopped = files::stopped_file(home);
-    let was = stopped.exists();
+    let when = || std::fs::metadata(&stopped).and_then(|m| m.modified()).ok();
+    let before = when();
     let held = files::take_lock(home)?.ok_or(Refused::Running)?;
-    // it waited for one that the user stopped since: whoever started it did so before that
-    if !was && stopped.exists() {
-        return Err(Refused::Running);
+    // two were started, and this one waited while the other was stopped: that was meant for both
+    if when().is_some_and(|now| Some(now) != before) {
+        return Err(Refused::Failed("daepilot was just stopped".into()));
     }
-    let _ = std::fs::remove_file(stopped);
+    let _ = std::fs::remove_file(&stopped);
     #[cfg(unix)]
     if crate::unix::tidy(&files::lock_file(home)).unwrap_or(false) {
         files::log(
@@ -403,6 +407,7 @@ pub fn serve(home: &Path, options: Options) -> Result<Daemon, Refused> {
             draining: AtomicBool::new(false),
             starting: AtomicUsize::new(0),
             once: AtomicUsize::new(0),
+            questions: Default::default(),
             strangers: Default::default(),
             refusals: Mutex::new((Instant::now(), 0)),
             stop_asked: AtomicBool::new(false),

@@ -31,6 +31,7 @@ const AROUND: Record<string, [before: string, after: string]> = {
       console.log(explain(await task.result().catch((error) => error)));
     }${CLOSE}`,
   ],
+  many: [CONNECTED + SHOW, CLOSE],
   process: [CONNECTED, CLOSE],
   terminal: [`${CONNECTED}const screen = process.stdout;\n`, CLOSE],
   install: [CONNECTED, CLOSE],

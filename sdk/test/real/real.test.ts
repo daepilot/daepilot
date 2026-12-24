@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { mkdirSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, test } from "node:test";
 import { promisify } from "node:util";
@@ -115,6 +116,25 @@ describe("against the real daemon and relay", { skip: unready }, () => {
     await assert.rejects(daepilot.process.list(), { kind: "forbidden" });
   });
 
+  test("copies of an app that start together for the first time: asked once, all connected", async () => {
+    const here = await Promise.all([app(), app(), app()]);
+    assert.equal(daemon.asked.length, 1);
+    for (const one of here) assert.equal(await (await one.run("say hi")).result(), "hi");
+    await command("apps", "remove", "real-test");
+    await Promise.all(here.map((one) => one.close()));
+
+    const copy = `
+      import { connect } from ${JSON.stringify(new URL("../../src/index.ts", import.meta.url).href)};
+      const daepilot = await connect({ app: "real-test", name: "Real Test" });
+      console.log(await (await daepilot.run("say hi")).result());
+      await daepilot.close();`;
+    const run = () => promisify(execFile)(process.execPath, ["--input-type=module", "-e", copy], { windowsHide: true });
+    await rm(join(daemon.home, "clients"), { recursive: true });
+    const all = await Promise.all(Array.from({ length: 6 }, run));
+    assert.deepEqual(all.map(({ stdout }) => stdout), Array(6).fill("hi\n"));
+    assert.equal(daemon.asked.length, 2);
+  });
+
   test("the person says no", async () => {
     daemon.consent = "deny";
     await assert.rejects(app(["run"]), { kind: "consent_denied" });
@@ -152,6 +172,58 @@ describe("against the real daemon and relay", { skip: unready }, () => {
     daepilot.approvals.onRequested(({ id }) => void daepilot.approvals.answer(id, "allow"));
     const task = await device.run(`use Write ${JSON.stringify(input)}`, { folder: folder });
     assert.equal(await task.result(), "allowed");
+  });
+
+  test("several prompts of one task: in the agent's order, and answered in any other", async () => {
+    const names = ["one", "two", "three", "four", "five"];
+    daemon.agent = async ({ use }) => JSON.stringify(await Promise.all(names.map((command) => use("Bash", { command }))));
+    const daepilot = await app();
+    const ids: string[] = [];
+    const asked: string[] = [];
+    daepilot.approvals.onRequested(({ id, input }) => {
+      ids.push(id);
+      asked.push((input as { command: string }).command);
+    });
+    const task = await daepilot.run("x", { folder });
+    await until(() => ids.length === names.length);
+    assert.deepEqual(asked, names);
+    for (const [i, choice] of [[4, "allow"], [2, "deny"], [0, "allow"], [3, "allow"], [1, "deny"]] as const) {
+      await daepilot.approvals.answer(ids[i]!, choice);
+    }
+    assert.equal(await task.result(), "[true,false,false,true,true]");
+  });
+
+  test("text cut in the middle of a character, both ways, and what is nested too deeply", async () => {
+    const half = "변경: 😀".slice(0, -1);
+    const asked: string[] = [];
+    daemon.agent = ({ prompt }) => (asked.push(prompt), half);
+    const daepilot = await app();
+    assert.equal(await (await daepilot.run(half)).result(), "변경: \ufffd");
+    assert.deepEqual(asked, ["변경: \ufffd"]);
+    let schema: object = { type: "string" };
+    for (let i = 0; i < 200; i++) schema = { items: schema };
+    await assert.rejects(daepilot.run("x", { schema: { ...schema } }), { kind: "invalid", message: /can't be read: recursion limit/ });
+  });
+
+  test("keys keep their order: in a schema, and in what a tool wants to do", async () => {
+    const input = { file_path: "a.ts", old_string: "z", new_string: "b" };
+    const names = ["reason", "severity", "file"];
+    let schema: any;
+    daemon.agent = async (turn) => {
+      schema = turn.schema;
+      await turn.use("Edit", input);
+      return { reason: "r", severity: "s", file: "f" };
+    };
+    const daepilot = await app();
+    const shown: string[][] = [];
+    daepilot.approvals.onRequested(({ id, input }) => {
+      shown.push(Object.keys(input as object));
+      void daepilot.approvals.answer(id, "allow");
+    });
+    const properties = Object.fromEntries(names.map((name) => [name, { type: "string" }]));
+    const task = await daepilot.run("x", { schema: { type: "object", properties, required: names }, folder });
+    assert.deepEqual(Object.keys((await task.result()) as object), names);
+    assert.deepEqual([shown, Object.keys(schema.properties)], [[Object.keys(input)], names]);
   });
 
   /** Writes its lines while nobody may be listening, and echoes what it is told. */
@@ -283,8 +355,8 @@ describe("against the real daemon and relay", { skip: unready }, () => {
       const asked = daemon.asked.length;
       if (!crash) {
         // What waits is told soon, through the relay too, and the app doesn't start it again.
-        await assert.rejects(device.tasks(), { kind: "disconnected", message: "daepilot was stopped" });
-        await assert.rejects(daepilot.tasks(), { kind: "disconnected", message: "daepilot was stopped" });
+        await assert.rejects(device.tasks(), { kind: "disconnected", reason: "stopped" });
+        await assert.rejects(daepilot.tasks(), { kind: "disconnected", reason: "stopped" });
       }
       const tasks = crash && device.tasks();
       await daemon.start();
@@ -316,18 +388,24 @@ describe("against the real daemon and relay", { skip: unready }, () => {
   test("remote access is turned off, then the app is removed: a connected device knows which it is", async () => {
     const { daepilot, relay, device } = await phone();
     const why: string[] = [];
-    device.onState((_, error) => error && why.push(error.message));
+    device.onState((_, error) => error && why.push(`${error.reason}`));
     await device.tasks();
     await daepilot.remote.disable();
-    const off = "remote access was turned off at the computer";
-    await assert.rejects(device.tasks(), { kind: "disconnected", message: off });
-    assert.deepEqual([...new Set(why)], [off]);
+    await assert.rejects(device.tasks(), { kind: "disconnected", reason: "remote_off" });
+    assert.deepEqual([...new Set(why)], ["remote_off"]);
     await daepilot.remote.enable({ relay: relay.url, relayToken: relay.token });
     device.resume();
     assert.deepEqual(await device.tasks(), []);
+    const asked = daemon.asked.length;
     await command("apps", "remove", "real-test");
     await until(() => device.state === "ended");
     assert.equal(device.states.at(-1), "ended: unauthorized");
+    assert.equal(why.at(-1), "removed");
+    // The app is quiet too, until it wants something.
+    await assert.rejects(daepilot.tasks(), { kind: "unauthorized", reason: "removed" });
+    assert.equal(daemon.asked.length, asked);
+    assert.equal(await (await daepilot.run("say again")).result(), "again");
+    assert.equal(daemon.asked.length, asked + 1);
   });
 
   test("all of remote access is reset", async () => {

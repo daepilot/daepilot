@@ -3,13 +3,13 @@
 
 use super::acp::{self, Acp, Login};
 use super::agent::{Agent, Answer, Held, Job, Run};
-use crate::module::{Approver, Consent, Ctx, Outbox, Question};
+use crate::module::{Answering, Approver, Consent, Ctx, Outbox, Question};
 use daepilot_protocol::{ApprovalAsk, Choice, ErrorKind, Failure, Grant};
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 const MARK: &str = "daepilot-fake-agent";
@@ -188,31 +188,45 @@ impl Outbox for Events {
 #[derive(Default)]
 pub struct Person {
     pub choice: Mutex<Option<Choice>>,
+    /// answers to single prompts, by their input
+    pub said: Mutex<Vec<(Value, Choice)>>,
     pub asked: Mutex<Vec<(String, ApprovalAsk)>>,
     pub given_up: Mutex<usize>,
     pub went_on: Mutex<Vec<(String, String, String)>>,
+    me: Weak<Person>,
 }
 
 impl Person {
     pub fn who(choice: Option<Choice>) -> Arc<Person> {
-        Arc::new(Person {
+        Arc::new_cyclic(|me| Person {
             choice: Mutex::new(choice),
+            me: me.clone(),
             ..Default::default()
         })
+    }
+
+    fn answer(&self, input: &Value) -> Option<Choice> {
+        let said = self.said.lock().unwrap();
+        let one = said.iter().find(|(i, _)| i == input).map(|(_, c)| *c);
+        one.or(*self.choice.lock().unwrap())
     }
 }
 
 impl Approver for Person {
-    fn ask(&self, _app: &str, task: &str, ask: ApprovalAsk, still: &dyn Fn() -> bool) -> Choice {
+    fn ask(&self, _app: &str, task: &str, ask: ApprovalAsk) -> Answering {
+        let input = ask.input.clone();
         self.asked.lock().unwrap().push((task.into(), ask));
-        while still() {
-            if let Some(c) = *self.choice.lock().unwrap() {
-                return c;
+        let me = self.me.upgrade().unwrap();
+        Box::new(move |still| {
+            while still() {
+                if let Some(c) = me.answer(&input) {
+                    return c;
+                }
+                std::thread::sleep(Duration::from_millis(10));
             }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        *self.given_up.lock().unwrap() += 1;
-        Choice::Withdrawn
+            *me.given_up.lock().unwrap() += 1;
+            Choice::Withdrawn
+        })
     }
     fn continues(&self, app: &str, task: &str, before: &str) {
         self.went_on
@@ -433,6 +447,12 @@ fn claude(args: &mut Vec<String>) {
                 json!([{ "type": "tool_result", "tool_use_id": "u1", "is_error": error }]);
             put(json!({ "type": "user", "message": { "content": content } }));
         };
+        if let Some(inputs) = script.strip_prefix("several ") {
+            let answers = several(serde_json::from_str(inputs).unwrap());
+            say(&answers);
+            done(&answers);
+            continue;
+        }
         match act(&script, turn, args) {
             Act::Say(text) => {
                 say(&text);
@@ -492,6 +512,36 @@ fn claude(args: &mut Vec<String>) {
         }
         turn += 1;
     }
+}
+
+/// Claude Code asks for several tools at once, and uses each one as soon as that has its answer. An input with `hasty`
+/// is used with the first yes, whatever that is for.
+fn several(inputs: Vec<Value>) -> String {
+    let id = |i: usize| format!("u{i}");
+    let content: Vec<Value> = (inputs.iter().enumerate())
+        .map(
+            |(i, input)| json!({ "type": "tool_use", "id": id(i), "name": "Bash", "input": input }),
+        )
+        .collect();
+    put(json!({ "type": "assistant", "message": { "content": content } }));
+    for (i, input) in inputs.iter().enumerate() {
+        let request = json!({ "subtype": "can_use_tool", "tool_name": "Bash", "input": input, "tool_use_id": id(i) });
+        put(
+            json!({ "type": "control_request", "request_id": format!("q{i}"), "request": request }),
+        );
+    }
+    let hasty = inputs.iter().position(|i| i["hasty"] == true);
+    let mut answers = vec![];
+    for _ in &inputs {
+        let r = &take()["response"];
+        let yes = r["response"]["behavior"] == "allow";
+        let i = r["request_id"].as_str().unwrap()[1..].parse().unwrap();
+        let used = hasty.filter(|_| yes).unwrap_or(i);
+        let result = json!([{ "type": "tool_result", "tool_use_id": id(used), "is_error": !yes }]);
+        put(json!({ "type": "user", "message": { "content": result } }));
+        answers.push(format!("{i} {yes}"));
+    }
+    answers.join(", ")
 }
 
 fn pi(args: &[String]) {

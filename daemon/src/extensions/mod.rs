@@ -643,7 +643,7 @@ impl Module for Extensions {
                     "only an extension emits",
                 ));
             };
-            let p: Emit = serde_json::from_value(params).map_err(Failure::invalid)?;
+            let p: Emit = safe::params(params)?;
             let out = &self.ctx.out;
             let needs = Some(Grant::Extension);
             let until = Instant::now() + HELD_UP;
@@ -669,15 +669,11 @@ impl Module for Extensions {
                 "only an app uses extensions",
             ));
         }
-        let name = |params| {
-            serde_json::from_value(params)
-                .map(|p: Name| p.name)
-                .map_err(Failure::invalid)
-        };
+        let name = |params| safe::params(params).map(|p: Name| p.name);
         let view = |name: &str| self.of(who, name, |e| json!({ "extension": self.view(e) }));
         match method {
             "extension.install" => {
-                let p: Install = serde_json::from_value(params).map_err(Failure::invalid)?;
+                let p: Install = safe::params(params)?;
                 self.install(who, &p.path, p.if_changed)
             }
             "extension.list" => {
@@ -692,7 +688,7 @@ impl Module for Extensions {
                 Ok(json!({ "extensions": mine.map(|e| self.view(e)).collect::<Vec<_>>() }))
             }
             "extension.log" => {
-                let p: Logged = serde_json::from_value(params).map_err(Failure::invalid)?;
+                let p: Logged = safe::params(params)?;
                 view(&p.name)?;
                 let max = p.lines.unwrap_or(LINES).min(LINES_MAX);
                 Ok(json!({ "lines": log::last(&self.dir, &p.name, max) }))
@@ -724,7 +720,7 @@ impl Module for Extensions {
                 view(&name)
             }
             "extension.call" => {
-                let p: Call = serde_json::from_value(params).map_err(Failure::invalid)?;
+                let p: Call = safe::params(params)?;
                 let conn = self.reach(who, &p.name)?;
                 self.ctx.out.request(
                     conn,

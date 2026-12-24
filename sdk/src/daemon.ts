@@ -1,5 +1,6 @@
 import { execFile, spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { homedir, userInfo } from "node:os";
@@ -21,6 +22,20 @@ export function daepilotHome(): string {
   return process.env.DAEPILOT_HOME || join(homedir(), ".daepilot");
 }
 
+/**
+ * What the daemon's program is found and started with. In an app's test it is what `startTestDaemon` made: with this
+ * process's own, the daemon would ask the person and have their agents.
+ */
+export function environment(): NodeJS.ProcessEnv {
+  const test = process.env.DAEPILOT_TEST;
+  if (!test) return process.env;
+  try {
+    return JSON.parse(readFileSync(test, "utf8"));
+  } catch {
+    throw new DaepilotError("daemon_missing", "the test daemon was closed");
+  }
+}
+
 /** When the daemon started that was last told of a newer program: once is enough. */
 let told: unknown;
 
@@ -36,7 +51,7 @@ export async function reach(
   signal: AbortSignal,
   program?: string,
 ): Promise<Socket> {
-  const brought = start && !process.env.DAEPILOT_BIN ? (program ?? packaged()) : undefined;
+  const brought = start && !environment().DAEPILOT_BIN ? (program ?? packaged()) : undefined;
   const { version, startedAt } = await runningInfo();
   // `install` compares versions itself. The package has the SDK's, which saves asking it.
   if (brought && startedAt !== undefined && startedAt !== told && (program || version !== VERSION)) {
@@ -92,12 +107,13 @@ async function openRunning(handlers: Handlers, signal: AbortSignal): Promise<Soc
   return Socket.open(`ws://127.0.0.1:${port}/v1`, handlers, signal, proveDaemon(key, port));
 }
 
-const programName = windows ? "daepilot.exe" : "daepilot";
+export const programName = windows ? "daepilot.exe" : "daepilot";
 
 export function findBinary(): string {
-  if (process.env.DAEPILOT_BIN) return process.env.DAEPILOT_BIN;
+  const { DAEPILOT_BIN, PATH } = environment();
+  if (DAEPILOT_BIN) return DAEPILOT_BIN;
   // PATH is searched here because Windows would look in the current folder first.
-  const folders = (process.env.PATH ?? "").split(delimiter).filter(isAbsolute);
+  const folders = (PATH ?? "").split(delimiter).filter(isAbsolute);
   const found = [join(daepilotHome(), "bin"), ...folders].map((f) => join(f, programName)).find((f) => existsSync(f));
   if (!found) throw new DaepilotError("daemon_missing", "daepilot is not installed on this computer");
   return found;
@@ -124,7 +140,7 @@ function run(binary: string, args: string[], maxMs: number): Promise<void> {
       clearTimeout(timer);
       reject(new DaepilotError("daemon_missing", `${binary} ${args.join(" ")}: ${why}`));
     };
-    const child = spawn(binary, args, { stdio: ["ignore", "ignore", "pipe"], windowsHide: true });
+    const child = spawn(binary, args, { env: environment(), stdio: ["ignore", "ignore", "pipe"], windowsHide: true });
     const timer = setTimeout(() => child.kill(), maxMs);
     let said = "";
     child.stderr.setEncoding("utf8").on("data", (text: string) => (said += text));
@@ -159,7 +175,7 @@ export async function readToken(app: string): Promise<string | undefined> {
 
 export async function saveToken(app: string, token: string): Promise<void> {
   const file = tokenFile(app);
-  const draft = `${file}.${process.pid}`;
+  const draft = `${file}.${randomUUID()}`;
   await mkdir(dirname(file), { recursive: true, mode: 0o700 });
   try {
     // Restricted while still empty, then filled, then put in place.

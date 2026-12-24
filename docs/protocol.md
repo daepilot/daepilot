@@ -12,6 +12,7 @@ All apps share one daemon, and it is as new as the newest of them. So a daemon s
 - Requests go both ways. A client request without an `id` is a notification: no answer.
 - An event is a notification from the daemon: `{"jsonrpc":"2.0","method":"process.output","params":{…}}`.
 - An error carries `data.kind` (`ErrorKind`, snake_case). Clients decide by `kind`, never by the message.
+- What can't be read is answered with `invalid`: with its own `id` when that can be told, as for one nested more than 127 deep, else with null. Half of a surrogate pair (`"\ud83d"`), which JavaScript writes when it cut a text there, is read as U+FFFD.
 - Requests of one connection are handled in order, except slow ones, which answer when they are done.
 - A handshake with an `Origin` header is refused: web pages can't talk to the daemon.
 - A close frame is answered with one, then the socket is closed.
@@ -47,6 +48,7 @@ All apps share one daemon, and it is as new as the newest of them. So a daemon s
 | `extensions/<name>.data/` | what an extension keeps |
 | `extensions/<name>.before/`, `extensions/<name>.before.json` | the version before, until the new one has run for a minute |
 | `devices.json` | paired devices, SHA-256 of their tokens; whether `remote` is on, its port and other options |
+| `asked`, `browsed` | only in an automated run: what the user would have been asked, a JSON string on each line; the address a browser would have opened |
 | `remote.key` | the private half of the daemon's key for sealed connections, readable by this user only |
 
 `daepilot uninstall` turns the start at login off, stops the daemon and removes these files; another file in the folder stays. An app that brings a daemon installs it again when it is opened.
@@ -88,7 +90,8 @@ Only these are answered on a new connection. The rest get `unauthorized`. A conn
 - `daemon.prove` shows that this is the daemon that wrote `daemon.token`. `nonce`: 32 random bytes, new for every connection. `proof`: HMAC-SHA256 with the text of `daemon.token` as the key over the text `daepilot-daemon-v1:<port>:<nonce>`, with the port the daemon listens on and `nonce` as it was sent. Both are base64url without padding. Answered once per connection, and not over the network; another length is `invalid`.
 - `app` is the app's id: 1 to 64 of `a-z 0-9 . _ -`, with a letter or digit first and last, and no device name of Windows (`con`, `com1`). `name` is what the user sees, at most 60 characters, without `“` and `”`, and not `daepilot`.
 - `app.register` asks the person at the computer in a system dialog, outside the app, naming the app, its executable and what it asks for, and the app it takes the place of when the id was registered with another name or executable. No: `consent_denied`. On Linux the dialog is `zenity`'s or `kdialog`'s: with neither, or without a screen, every answer is no, and the error's message, `daemon.status` and `daemon.log` say why. Registering again asks again and replaces the token. That, and removing the app, closes the connections of the app and its devices; its running extensions start again with the grants it has now.
-- The daemon asks the OS which executable is at the other end of a local connection and keeps it with the app. A later `hello` from another executable is `unauthorized`: the client registers again. When the OS can't tell, `hello` is refused. An AppImage runs from another place at each start, so there the user is asked each time.
+- Copies of an app that start together are one question. Who registers the same (`app`, `name`, executable, and no grant more) while the question is up gets the answer to it, and the same token; so does one within 10 s of a yes, while the connection it was asked on is open and the token is still the app's. Any other question about the same `app` waits until this one is answered: only then is it known whose place it takes. A client looks for a token of another copy once more right before it registers, saves its own first, and then says `hello` on the same connection.
+- The daemon asks the OS which executable is at the other end of a local connection and keeps it with the app. A later `hello` from another executable is `unauthorized`, and so is one after the user removed the app: the client looks whether another copy has saved another token, and else registers again, which asks the user. One that was connected does that only when its app asks for something new, as after 4000; until then it looks at the token's file and leaves the daemon alone. When the OS can't tell, `hello` is refused. An AppImage runs from another place at each start, so there the user is asked each time.
 - After `app.register` or `device.pair` the connection still has to say `hello`.
 - An app, a device and an extension have at most 64 connections each; `hello` on one more is `invalid`.
 - `hello` and `device.pair` never say which part was wrong. A device takes `unauthorized` as the end of its pairing; a daemon that is just stopping, or turning remote access off, answers its `hello` with `draining`.
@@ -193,6 +196,8 @@ To every connection of the app that holds `process`:
 - An ended task's answer is kept 30 days, at most 200 per app. One that a queued or running task continues stays until that has ended.
 - Tasks go on when the app is closed. At most 4 run at a time over all apps; the rest are queued. A place that gets free goes to the app with the fewest running, then to the one whose last turn is longest ago. A device counts as its app, an extension as itself.
 - An app may have 200 tasks and 32 MB of prompts and schemas that aren't done yet; one more is `invalid`. `system` is at most 256 KB.
+- `label`: the app's own word for a task, at most 200 characters, given back in `Task`. The agent isn't told, and `task.all` doesn't have it.
+- `first`: before the app's other queued tasks, behind those that are `first` too. It changes nothing for other apps.
 - A task that was running when the daemon stopped is `failed` with `interrupted`.
 - `error.kind`: `agent_missing`, `agent_login`, `agent_limit`, `agent_failed`, `bad_answer`, `interrupted`; `unsupported` or `consent_denied` when an agent became less strict while the task waited.
 - The daemon runs the user's own command line agent, unchanged, and never reads its login.
@@ -217,6 +222,7 @@ Events, to the app's connections that hold `run`:
 - `wait` holds for at most 60000 ms. It gives the answer for 5 minutes after it was given; `withdrawn` counts as one.
 - An app that holds `process` answers its own prompts, from any of its connections or devices. For any other app the daemon asks in a system dialog, so an app can't say yes for the user.
 - An app may have 1000 prompts and 32 MB of them waiting for an answer; one more is `invalid`. Its last 1000 answers are kept.
+- An agent may ask several things at once. They are put up, and shown in dialogs, in the order it asked, and may be answered in any other: a yes is for that one alone, and an agent that uses something else with it is ended.
 - A prompt ends when its task does, or when the app has had no connection that could answer it for 30 s: a phone without `process` doesn't count, but for one in a system dialog any connection does.
 - `always` holds for the same tool in the same task's conversation, until the daemon stops. For a prompt an app put up itself, the app remembers it.
 - `approval`: what `ask` was given, and `{id, task, answeredBy, askedAt}`. `answeredBy` is `app`, or `dialog` for one asked in a system dialog: that one is listed too, but `answer` and `withdraw` are `forbidden` for it.

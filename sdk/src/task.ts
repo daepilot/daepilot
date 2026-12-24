@@ -1,8 +1,10 @@
 import { DaepilotError } from "./error.ts";
 import type { Link } from "./link.ts";
-import { callback, quiet } from "./listeners.ts";
+import { callback, Listeners, quiet } from "./listeners.ts";
+import { check, invalid } from "./options.ts";
 import { fromWire } from "./socket.ts";
-import type { TaskInfo } from "./wire.ts";
+import { cancellable } from "./sleep.ts";
+import type { TaskInfo, TaskState } from "./wire.ts";
 
 const WAIT_MS = 60_000;
 /** The daemon refuses more than 256 slow requests of a connection at once: this many short ones, and as many waits. */
@@ -50,7 +52,29 @@ export interface RunOptions {
    * `run` waits for that; a no is `consent_denied`.
    */
   loose?: boolean;
+  /**
+   * Your own mark on it, at most 200 characters: it comes back in `TaskInfo`, so you know the task by it in `tasks()`.
+   * The agent isn't told.
+   */
+  label?: string;
+  /** Before your app's other tasks that wait, for what the user is waiting for. One that runs isn't interrupted. */
+  first?: boolean;
+  /** Cancels the task when it is aborted. `run`, if it is still waiting, or else `result` fails with `cancelled`. */
+  signal?: AbortSignal;
 }
+
+const OPTIONS: Record<keyof RunOptions | "schema", true> = {
+  system: true,
+  agent: true,
+  model: true,
+  folder: true,
+  continue: true,
+  loose: true,
+  label: true,
+  first: true,
+  signal: true,
+  schema: true,
+};
 
 export type JsonSchema = { readonly [key: string]: unknown };
 
@@ -71,13 +95,36 @@ export type AnySchema = JsonSchema | StandardSchema<unknown>;
 
 const isStandard = (schema: AnySchema): schema is StandardSchema<unknown> => "~standard" in schema;
 
+/** Those of draft 2020-12, and `definitions` from before. */
+const KEYWORDS = new Set(
+  `$schema $id $ref $anchor $dynamicRef $dynamicAnchor $defs $comment $vocabulary definitions
+  title description default examples deprecated readOnly writeOnly type enum const
+  allOf anyOf oneOf not if then else dependentSchemas dependentRequired
+  properties patternProperties additionalProperties unevaluatedProperties propertyNames required minProperties maxProperties
+  items prefixItems contains minContains maxContains unevaluatedItems minItems maxItems uniqueItems
+  minimum maximum exclusiveMinimum exclusiveMaximum multipleOf minLength maxLength pattern format
+  contentEncoding contentMediaType contentSchema`.split(/\s+/),
+);
+
 function jsonSchema(schema: AnySchema): JsonSchema {
-  if (!isStandard(schema)) return schema;
+  if (!schema || !["object", "function"].includes(typeof schema)) {
+    throw invalid(`schema: a schema of zod or a JSON Schema is expected, not ${JSON.stringify(schema)}`);
+  }
+  if (!isStandard(schema)) {
+    // JSON Schema passes over a keyword it doesn't know: this would allow any answer.
+    const names = Object.keys(schema);
+    const field = names.find((name) => isObject(schema[name]) && "~standard" in schema[name]);
+    const wrong = field ?? (names.some((name) => KEYWORDS.has(name)) ? undefined : names[0]);
+    if (wrong !== undefined) throw invalid(`schema: "${wrong}" is no keyword of JSON Schema: did you forget z.object(…) around it?`);
+    return schema;
+  }
   if (!schema["~standard"].jsonSchema) {
-    throw new DaepilotError("invalid", "this schema can't give its JSON Schema: pass a JSON Schema instead");
+    throw invalid("schema: this one can't give its JSON Schema: pass a JSON Schema instead");
   }
   return schema["~standard"].jsonSchema.input({ target: "draft-2020-12" });
 }
+
+const isObject = (value: unknown): value is object => typeof value === "object" && value !== null;
 
 interface Reader {
   read: (text: string, added: string) => void;
@@ -93,12 +140,17 @@ export class Task<T = string> {
   /** The answer as far as it is known. */
   #text = "";
   #readers = new Set<Reader>();
+  #state: TaskState | undefined;
+  #onState = new Listeners<[state: TaskState]>();
   #final: TaskInfo | undefined;
   #finish!: (task: TaskInfo) => void;
   /** Told by an event, maybe before its turn to wait comes. */
   #finished = new Promise<TaskInfo>((done) => (this.#finish = done));
   #looking = false;
   #lookAgain = false;
+  /** The app's: aborted when the task is to end. */
+  #signal: AbortSignal | undefined;
+  #unbind = () => {};
 
   /** @internal */
   constructor(shared: Shared, id: string, schema?: AnySchema) {
@@ -134,6 +186,21 @@ export class Task<T = string> {
     return () => void this.#readers.delete(reader);
   }
 
+  /** How it stands, now and after each change: `queued` while others are before it, `running`, and how it ended. */
+  onState(listener: (state: TaskState) => void): () => void {
+    let told: TaskState | undefined;
+    const tell = (state: TaskState) => {
+      if (state !== told) listener((told = state));
+    };
+    const stop = this.#onState.add(tell);
+    if (this.#state) queueMicrotask(() => callback(() => tell(this.#state!)));
+    if (!this.#final) {
+      this._look();
+      this.#wait().catch(() => {});
+    }
+    return stop;
+  }
+
   cancel(): Promise<void> {
     return quiet(this.#shared.link.request("task.cancel", { id: this.id }, ({ task }) => this._changed(task)));
   }
@@ -163,6 +230,28 @@ export class Task<T = string> {
   }
 
   /** @internal */
+  _endsWith(signal: AbortSignal): void {
+    if (this.#final) return;
+    const cancel = () => void this.cancel();
+    signal.addEventListener("abort", cancel);
+    this.#signal = signal;
+    this.#unbind = () => signal.removeEventListener("abort", cancel);
+    if (signal.aborted) cancel();
+  }
+
+  /** @internal Connected again. */
+  _back(): void {
+    // It may have been given up for longer than a request waits for a connection.
+    if (this.#signal?.aborted) void this.cancel();
+    else this._look();
+  }
+
+  /** @internal There won't be a connection again. */
+  _gone(): void {
+    this.#unbind();
+  }
+
+  /** @internal */
   _follow(): void {
     const { live } = this.#shared;
     const same = live.get(this.id);
@@ -176,17 +265,26 @@ export class Task<T = string> {
     const old = !hasEnded(task) && this.#text.startsWith(task.text ?? "");
     if (task.text != null && !old) this.#replace(task.text);
     this.#deliver();
+    this.#moved(task.state);
     if (!hasEnded(task)) return;
     this.#final = task;
     this.#finish(task);
+    this.#unbind();
     const { live } = this.#shared;
     live.get(this.id)?.delete(this);
     if (!live.get(this.id)?.size) live.delete(this.id);
   }
 
-  /** @internal Asks for what is written so far, if somebody reads it. */
+  /** An answer may be from before the last event: it never goes back. */
+  #moved(state: TaskState): void {
+    if (this.#final || state === this.#state || (state === "queued" && this.#state)) return;
+    this.#state = state;
+    this.#onState.emit(state);
+  }
+
+  /** @internal Asks how it stands, if somebody wants to know. */
   _look(): void {
-    if (this.#final || !this.#readers.size) return;
+    if (this.#final || !(this.#readers.size || this.#onState.size || this.#signal)) return;
     this.#lookAgain = this.#looking;
     if (this.#looking) return;
     this.#looking = true;
@@ -247,18 +345,21 @@ export class Tasks {
     this.#shared = { link, live: new Map(), asks: new Turns(), waits: new Turns() };
   }
 
-  async run(prompt: string, { schema, ...options }: RunOptions & { schema?: AnySchema }): Promise<Task<any>> {
+  async run(prompt: string, given: RunOptions & { schema?: AnySchema }): Promise<Task<any>> {
+    check("run", given, OPTIONS);
+    const { schema, signal, ...options } = given;
     const { link, asks } = this.#shared;
     const folder = options.folder === undefined ? undefined : link.folder(options.folder);
-    const params = { ...options, prompt, folder, schema: schema && jsonSchema(schema) };
-    return asks.take(() =>
-      link.request("task.run", params, ({ task }) => {
-        const mine = this.get(task.id, schema);
-        mine._follow();
-        mine._changed(task);
-        return mine;
-      }),
-    );
+    const params = { ...options, prompt, folder, schema: schema === undefined ? undefined : jsonSchema(schema) };
+    const take = ({ task }: { task: TaskInfo }) => {
+      const mine = this.get(task.id, schema);
+      mine._follow();
+      mine._changed(task);
+      // It may begin a moment after nobody waits for it any more.
+      if (signal) mine._endsWith(signal);
+      return mine;
+    };
+    return cancellable(signal, () => asks.take(() => link.request("task.run", params, take, signal)));
   }
 
   get(id: string, schema?: AnySchema): Task<any> {
@@ -271,7 +372,16 @@ export class Tasks {
 
   /** Connected again. */
   back(): void {
-    for (const same of this.#shared.live.values()) for (const task of same) task._look();
+    for (const task of this.#live()) task._back();
+  }
+
+  /** Not connected again. */
+  gone(): void {
+    for (const task of this.#live()) task._gone();
+  }
+
+  #live(): Task<any>[] {
+    return [...this.#shared.live.values()].flatMap((same) => [...same]);
   }
 
   wrote({ id, at, text }: { id: string; at: number; text: string }): void {

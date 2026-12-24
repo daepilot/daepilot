@@ -146,8 +146,7 @@ fn a_token_another_copy_of_the_app_replaced_is_read_again() {
 #[test]
 fn copies_that_connect_at_once_are_one_question() {
     let d = TestDaemon::start("at-once");
-    // (a real daemon before the one that knows of this asks each, but lets them all in too)
-    let once = |asked| assert!(d.real() || d.asked() == asked, "{}", d.asked());
+    let once = |asked| assert_eq!(d.asked(), asked);
     let all: Vec<_> = (0..8)
         .map(|_| Client::new(d.options("app"), |_, _| {}))
         .collect();

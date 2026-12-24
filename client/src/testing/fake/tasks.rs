@@ -204,6 +204,7 @@ impl Shared {
             app: app.into(),
             task: Task {
                 id: format!("t{}", self.id()),
+                label: ask.label.clone(),
                 agent,
                 state: TaskState::Queued,
                 created_at: now(),

@@ -62,6 +62,8 @@ export type TaskState = "queued" | "running" | "done" | "failed" | "cancelled";
 
 export interface TaskInfo {
   id: string;
+  /** What the app gave it. */
+  label: string | null;
   agent: string;
   state: TaskState;
   createdAt: number;

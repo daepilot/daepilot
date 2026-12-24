@@ -1150,6 +1150,68 @@ fn a_question_ends_with_its_task() {
     d.tasks.stop();
 }
 
+#[test]
+fn several_questions_at_once() {
+    let d = daemon_in(temp(), None);
+    let folder = temp();
+    let ask = |inputs: &Value| {
+        let prompt = format!("several {inputs}");
+        d.start(json!({ "prompt": prompt, "folder": folder.path() }))
+    };
+    let say = |input: &Value, choice| d.person.said.lock().unwrap().push((input.clone(), choice));
+    let asked = || -> Vec<Value> {
+        let all = d.person.asked.lock().unwrap();
+        all.iter().map(|(_, a)| a.input.clone()).collect()
+    };
+
+    // each answer is for its own question, in whatever order they come
+    let three = json!([{ "command": "a" }, { "command": "b" }, { "command": "c" }]);
+    let id = ask(&three);
+    eventually("the questions", || asked().len() == 3);
+    say(&three[2], Choice::Allow);
+    thread::sleep(Duration::from_millis(100));
+    say(&three[0], Choice::Deny);
+    thread::sleep(Duration::from_millis(100));
+    say(&three[1], Choice::Allow);
+    let t = d.task(&id);
+    let text = t.text.unwrap_or_default();
+    // (on a busy computer two may arrive the other way round)
+    let mut answers: Vec<_> = text.split(", ").collect();
+    answers.sort();
+    assert_eq!(answers, ["0 false", "1 true", "2 true"], "{:?}", t.error);
+
+    // a yes to one is none to another
+    let two = json!([{ "command": "d", "hasty": true }, { "command": "e" }]);
+    let id = ask(&two);
+    say(&two[1], Choice::Allow);
+    let e = d.task(&id).error.unwrap();
+    assert!(e.message.contains("used Bash without asking"), "{e}");
+
+    // they come in the agent's order, from the others too
+    let many: Vec<Value> = (0..30)
+        .map(|n| json!({ "command": n.to_string() }))
+        .collect();
+    d.person.asked.lock().unwrap().clear();
+    ask(&json!(many));
+    eventually("the questions", || asked().len() == many.len());
+    assert_eq!(asked(), many);
+    let questions = many.iter().map(|input| {
+        let call = json!({ "toolCallId": input["command"], "title": "Bash", "kind": "execute", "rawInput": input });
+        let options = json!([{ "optionId": "y", "kind": "allow_once" }, { "optionId": "n", "kind": "reject_once" }]);
+        let params = json!({ "sessionId": "s1", "toolCall": call, "options": options });
+        json!({ "id": input["command"], "method": "session/request_permission", "params": params })
+    });
+    let prompt = format!("raw {}", json!(questions.collect::<Vec<_>>()));
+    d.person.asked.lock().unwrap().clear();
+    d.start(
+        json!({ "prompt": prompt, "folder": folder.path(), "agent": "opencode", "loose": true }),
+    );
+    eventually("the questions", || asked().len() == many.len());
+    let commands =
+        |all: &[Value]| -> Vec<Value> { all.iter().map(|i| i["command"].clone()).collect() };
+    assert_eq!(commands(&asked()), commands(&many));
+}
+
 /// Each goes on from a copy of what its agent kept.
 #[test]
 fn conversations_of_the_others_go_on() {
@@ -1401,6 +1463,7 @@ fn apps_take_turns() {
             app: app.into(),
             task: Task {
                 id: id.into(),
+                label: None,
                 agent: "x".into(),
                 state: TaskState::Queued,
                 created_at: 0,
@@ -1415,6 +1478,7 @@ fn apps_take_turns() {
         order: 0,
         asked: 0,
         continues: None,
+        first: false,
         job: None,
         run: Run::new(app, id, d.events.clone(), d.person.clone()),
     };
@@ -1427,7 +1491,14 @@ fn apps_take_turns() {
         ("b", "b2"),
     ] {
         st.entries.insert(id.into(), entry(app, id));
-        st.queue.push_back(id.into());
+        st.wait(id);
+    }
+    // what an app has put first goes before its own, and takes no turn from another
+    for (app, id) in [("b", "b0"), ("a", "a0"), ("a", "a00")] {
+        let mut e = entry(app, id);
+        e.first = true;
+        st.entries.insert(id.into(), e);
+        st.wait(id);
     }
     let mut order = vec![];
     while let Some(id) = st.next() {
@@ -1436,7 +1507,43 @@ fn apps_take_turns() {
         st.turns.insert(app, turn);
         order.push(id);
     }
-    assert_eq!(order, ["a1", "b1", "c1", "a2", "b2", "a3"]);
+    assert_eq!(
+        order,
+        ["a0", "b0", "c1", "a00", "b1", "a1", "b2", "a2", "a3"]
+    );
+}
+
+#[test]
+fn an_apps_own_word_for_a_task() {
+    let d = daemon();
+    let label = "é".repeat(LABEL_MAX);
+    let id = d.start(json!({ "prompt": "say hi", "label": label }));
+    assert_eq!(d.task(&id).label.as_deref(), Some(&*label));
+    d.start(json!({ "prompt": "say hi" }));
+    let all = d.call("task.list", json!({})).unwrap();
+    let of = |i: usize| all["tasks"][i]["label"].clone();
+    assert_eq!([of(0), of(1)], [json!(null), json!(label)]);
+    let long = json!({ "prompt": "x", "label": format!("{label}.") });
+    assert_eq!(d.refused(long), ErrorKind::Invalid);
+}
+
+#[test]
+fn a_wrong_parameter_is_named() {
+    let d = daemon();
+    for (params, words) in [
+        (
+            json!({ "prompt": "x", "continue": {} }),
+            "continue: invalid type: map",
+        ),
+        (
+            json!({ "prompt": "x", "model": 3 }),
+            "model: invalid type: integer",
+        ),
+        (json!({}), "missing field `prompt`"),
+    ] {
+        let e = d.call("task.run", params).unwrap_err();
+        assert!(e.message.starts_with(words), "{e}");
+    }
 }
 
 #[test]
@@ -1621,6 +1728,7 @@ fn old_and_many_tasks_go() {
         let id = format!("t{n:016x}");
         let (agent, state) = ("pi".to_string(), TaskState::Done);
         let task = Task {
+            label: None,
             id,
             agent,
             state,

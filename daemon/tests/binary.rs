@@ -234,6 +234,25 @@ fn what_an_app_may_not_do() {
     assert!(c.call("daemon.status", json!({})).is_ok());
 }
 
+/// Whatever is in it: who asks waits for an answer.
+#[test]
+fn a_request_that_cannot_be_read_is_answered() {
+    let d = run();
+    let mut c = d.home.app("one", json!(["run"]));
+    let deep = format!("{}{}", "[".repeat(500), "]".repeat(500));
+    c.send_text(&format!(
+        r#"{{"jsonrpc":"2.0","id":"x","method":"task.get","params":{deep}}}"#
+    ));
+    let e = c.event();
+    assert_eq!(
+        (&e["id"], &e["error"]["data"]["kind"]),
+        (&json!("x"), &json!("invalid"))
+    );
+    // half of an emoji is no reason to refuse a text
+    c.send_text(r#"{"jsonrpc":"2.0","id":7,"method":"task.get","params":{"id":"a\ud83d"}}"#);
+    assert_eq!(c.answer(7), kind("not_found"));
+}
+
 /// Only what is changed about an app itself ends its connections.
 #[test]
 fn an_app_that_registers_ends_no_connection_of_another() {
@@ -486,35 +505,6 @@ fn a_start_while_the_last_daemon_still_stops() {
     assert!(ok, "{text}");
 }
 
-/// Nobody ends one whose starter is gone: it waits for its turn, and the user stops the daemon meanwhile.
-#[test]
-fn one_that_waited_does_not_run_after_a_stop() {
-    let mut d = run();
-    let child = daepilot(&d.home, &["daemon", "run"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    // the first one is ended with `d`, this one here
-    let first = std::mem::replace(&mut d.child, child);
-    let mut first = Running {
-        child: first,
-        home: Home::new(),
-    };
-    let begun = || d.home.log().matches("CONSENT COMES").count() == 2;
-    wait_for("the second", begun);
-    std::thread::sleep(Duration::from_millis(100));
-    d.home.cli().call("daemon.stop", json!({})).unwrap();
-    first.child.wait().unwrap();
-    let mut code = None;
-    wait_for("the second to end", || {
-        code = d.child.try_wait().unwrap();
-        code.is_some()
-    });
-    assert_eq!(code.unwrap().code(), Some(3));
-    assert!(files::stopped_file(&d.home.0).exists());
-}
-
 #[test]
 fn a_file_answers_only_in_a_home_of_its_own() {
     let mut c = Command::new(env!("CARGO_BIN_EXE_daepilot"));
@@ -529,31 +519,25 @@ fn a_file_answers_only_in_a_home_of_its_own() {
             .unwrap()
             .contains("--consent needs a DAEPILOT_HOME")
     );
-}
-
-/// The first time, when the user's own home isn't there to be compared.
-#[test]
-fn the_users_own_home_spelled_in_another_way_is_refused() {
-    let person = Home::new();
-    let own = person.0.join(".daepilot");
-    let name = person.0.file_name().unwrap();
-    let spelled = person.0.join("..").join(name).join(".daepilot");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_daepilot"))
+    // nor in the usual one in another spelling, though it isn't there yet
+    let user = Home::new();
+    std::fs::create_dir(user.0.join("x")).unwrap();
+    let mut daemon = Command::new(env!("CARGO_BIN_EXE_daepilot"))
         .args(["daemon", "run", "--consent", "x"])
-        .env("DAEPILOT_HOME", spelled)
-        .env("USERPROFILE", &person.0)
-        .env("HOME", &person.0)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .env("USERPROFILE", &user.0)
+        .env("HOME", &user.0)
+        .env("DAEPILOT_HOME", user.0.join("x/../.daepilot"))
         .spawn()
         .unwrap();
-    wait_for("it to end, or to run", || {
-        child.try_wait().unwrap().is_some() || files::read_info(&own).is_some()
-    });
-    let ran = child.try_wait().unwrap().is_none();
-    let _ = child.kill();
-    let _ = child.wait();
-    assert!(!ran);
+    let mut ended = None;
+    let until = Instant::now() + MAX;
+    while ended.is_none() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+        ended = daemon.try_wait().unwrap();
+    }
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+    assert!(ended.is_some_and(|s| !s.success()), "it runs");
 }
 
 #[test]

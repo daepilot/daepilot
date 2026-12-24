@@ -261,6 +261,7 @@ mod tests {
     fn record(app: &str) -> Record {
         let task = Task {
             id: new_id(),
+            label: None,
             agent: "fake".into(),
             state: daepilot_protocol::TaskState::Done,
             created_at: 1,

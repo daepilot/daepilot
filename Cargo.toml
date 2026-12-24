@@ -9,11 +9,13 @@ version = "0.1.0"
 [workspace.dependencies]
 daepilot-protocol = { path = "protocol" }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# the order of keys means something: to an agent in a schema, to a person in what a tool wants to do
+serde_json = { version = "1", features = ["preserve_order"] }
 base64 = "0.22"
 getrandom = "0.3"
 sha2 = "0.10"
 semver = "1"
+serde_path_to_error = "0.1"
 snow = { version = "0.10", default-features = false, features = ["std", "use-chacha20poly1305", "use-curve25519", "use-sha2", "use-getrandom"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
 

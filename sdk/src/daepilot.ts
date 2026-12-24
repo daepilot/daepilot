@@ -1,6 +1,7 @@
 import { DaepilotError } from "./error.ts";
 import type { ConnectionState, Link } from "./link.ts";
 import { Listeners, quiet } from "./listeners.ts";
+import { check } from "./options.ts";
 import { Processes } from "./process.ts";
 import type { Socket } from "./socket.ts";
 import { Tasks, type AnySchema, type JsonSchema, type RunOptions, type StandardSchema, type Task } from "./task.ts";
@@ -24,6 +25,7 @@ import {
   type TaskInfo,
 } from "./wire.ts";
 
+const REMOTE_OPTIONS: Record<keyof RemoteOptions, true> = { port: true, lan: true, relay: true, relayToken: true };
 const HELLO_MS = 10_000;
 const APPROVAL_WAIT_MS = 60_000;
 const LOOK_MS = 50;
@@ -61,12 +63,14 @@ export class Daepilot {
   #tasks: Tasks;
   #state: ConnectionState = "connecting";
   #onState = new Listeners<[state: ConnectionState, why?: DaepilotError]>();
+  #onTask = new Listeners<[task: TaskInfo]>();
 
   /** @internal */
   constructor(link: Link) {
     this.#link = link;
     link.onState = (state, why) => {
       this.#state = state;
+      if (state === "ended") this.#tasks.gone();
       this.#onState.emit(state, why);
     };
     this.#tasks = new Tasks(link);
@@ -88,7 +92,8 @@ export class Daepilot {
         case "process.changed":
           return this.process._changed(params.process);
         case "task.changed":
-          return this.#tasks.changed(params);
+          this.#tasks.changed(params);
+          return this.#onTask.emit(params.task);
         case "task.text":
           return this.#tasks.wrote(params);
         case "approval.requested":
@@ -110,10 +115,12 @@ export class Daepilot {
   /**
    * - `connected`: also after each reconnect. Events of the time between are not made up for, so lists the app shows are
    *   to be asked for again.
-   * - `connecting`: with the reason after each try that failed.
+   * - `connecting`: with the error after each try that failed. Its `reason` says what the user did, if that is why:
+   *   `stopped`, `remote_off`, or `removed`. An app that was stopped or removed stays so until it asks for something
+   *   new, such as a task: then daepilot is started, or the user asked again.
    * - `ended`: it won't come back; `connect` makes a new one. With `closed` the app called `close()`; with
-   *   `consent_denied` the user removed the app and said no when it asked again; with `unauthorized` a device is no
-   *   longer paired.
+   *   `consent_denied` the user removed the app and said no when it asked again; with `unauthorized` and `removed` a
+   *   device is no longer paired.
    */
   onState(listener: (state: ConnectionState, why?: DaepilotError) => void): () => void {
     return this.#onState.add(listener);
@@ -137,6 +144,14 @@ export class Daepilot {
   /** This app's tasks, newest first. */
   tasks(): Promise<TaskInfo[]> {
     return this.#link.request("task.list", {}, ({ tasks }) => tasks);
+  }
+
+  /**
+   * Each change of state of any of this app's tasks, also of those that another copy of it or a phone gave. What
+   * changed while there was no connection isn't made up for: ask `tasks()` when it is there again.
+   */
+  onTask(listener: (task: TaskInfo) => void): () => void {
+    return this.#onTask.add(listener);
   }
 
   /** The agents daepilot knows, installed or not. */
@@ -338,7 +353,8 @@ export class Remote {
   }
 
   /** The user is asked to agree the first time, and again for other options, which take the place of the old. */
-  enable(options: RemoteOptions = {}): Promise<RemoteInfo> {
+  async enable(options: RemoteOptions = {}): Promise<RemoteInfo> {
+    check("remote.enable", options, REMOTE_OPTIONS);
     return this.#link.request("remote.enable", options, ({ remote }) => remote);
   }
 

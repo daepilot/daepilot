@@ -373,16 +373,14 @@ fn serve(home: &Path, named: bool, file: Option<PathBuf>) -> Result<String, Stri
                     || std::fs::canonicalize(a)
                         .is_ok_and(|a| std::fs::canonicalize(b).is_ok_and(|b| a == b))
             };
-            let own = || usual_home().is_none_or(|u| same(&u, home));
-            let refused = "--consent needs a DAEPILOT_HOME of its own";
-            if !named || own() {
-                return Err(refused.into());
-            }
+            let own = || match usual_home() {
+                Some(usual) if named && !same(&usual, home) => Ok(()),
+                _ => Err("--consent needs a DAEPILOT_HOME of its own"),
+            };
+            own()?;
             safe::create_dir(home).map_err(|e| e.to_string())?;
-            // spelled in another way, it's known only once it's there
-            if own() {
-                return Err(refused.into());
-            }
+            // the usual one in another spelling is only known once it is there
+            own()?;
             let warning = format!(
                 "CONSENT COMES FROM A FILE, NOBODY IS ASKED: {}",
                 file.display()

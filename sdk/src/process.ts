@@ -2,6 +2,7 @@ import { fromBase64, toBase64 } from "./bytes.ts";
 import { DaepilotError, hasKind } from "./error.ts";
 import type { Link } from "./link.ts";
 import { Listeners, quiet } from "./listeners.ts";
+import { check } from "./options.ts";
 import { Utf8 } from "./utf8.ts";
 import type { ProcessEnd, ProcessInfo, TerminalSize } from "./wire.ts";
 
@@ -26,6 +27,16 @@ export interface StartOptions {
   /** Stays when the app is gone. */
   keep?: boolean;
 }
+
+const OPTIONS: Record<keyof StartOptions, true> = {
+  name: true,
+  command: true,
+  folder: true,
+  env: true,
+  baseEnv: true,
+  terminal: true,
+  keep: true,
+};
 
 export interface Output {
   /** 0: the terminal, or stdout. 1: stderr. */
@@ -217,7 +228,8 @@ export class Processes {
     this.#link = link;
   }
 
-  start(options: StartOptions): Promise<Process> {
+  async start(options: StartOptions): Promise<Process> {
+    check("process.start", options, OPTIONS);
     const folder = options.folder === undefined ? undefined : this.#link.folder(options.folder);
     return this.#attach("process.start", { ...options, folder }, []);
   }

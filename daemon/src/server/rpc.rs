@@ -2,13 +2,14 @@
 
 use super::apps::{NAME_MAX, valid_id, valid_name};
 use super::hub::Conn;
+use super::questions::{Given, Wish};
 use super::ws::{self, End, Message};
 use super::{Counted, Server, VERSION, dashboard, files, lock, spawn};
 use crate::module::{Caller, Kind, Opens, Outbox, Question, Way, Who};
 use crate::{peer, safe};
 use daepilot_protocol::{CLOSE_REMOVED, ErrorKind, Failure, Grant, PROTOCOL};
 use serde::Deserialize;
-use serde::de::DeserializeOwned;
+use serde::de::IgnoredAny;
 use serde_json::{Value, json};
 use std::io::{BufReader, Read};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -127,14 +128,32 @@ pub fn speak(server: &Arc<Server>, opens: Opens, way: Way) {
     }
 }
 
+/// What a message is about, also of one that is nested too deeply to be read.
+#[derive(Deserialize)]
+struct Outline {
+    #[serde(default)]
+    id: Value,
+    method: Option<IgnoredAny>,
+}
+
 fn message(server: &Arc<Server>, conn: &Arc<Conn>, text: &str) {
     let refuse = |f: Failure| {
         conn.push(server.hub.answer(&Value::Null, &Err(f)));
     };
-    let mut m = match serde_json::from_str(text) {
+    let mut m = match safe::json(text.as_bytes()) {
         Ok(Value::Object(m)) => m,
         Ok(_) => return refuse(Failure::invalid("a message is one JSON object")),
-        Err(e) => return refuse(Failure::invalid(format!("not JSON: {e}"))),
+        Err(e) => {
+            let why = Err(Failure::invalid(format!("this can't be read: {e}")));
+            // who waits for an answer is told all the same
+            let id = match serde_json::from_str(text) {
+                Ok(Outline { id, method: None }) => return conn.answered(&id, why),
+                Ok(Outline { id, .. }) if id.is_string() || id.is_number() => id,
+                _ => Value::Null,
+            };
+            conn.push(server.hub.answer(&id, &why));
+            return;
+        }
     };
     let id = m.remove("id");
     if id
@@ -335,10 +354,6 @@ pub fn act(server: &Arc<Server>, method: &str, params: Value) -> Answer {
     }
 }
 
-fn read<T: DeserializeOwned>(params: Value) -> Result<T, Failure> {
-    serde_json::from_value(params).map_err(Failure::invalid)
-}
-
 fn unauthorized(message: &str) -> Failure {
     Failure::new(ErrorKind::Unauthorized, message)
 }
@@ -351,7 +366,7 @@ struct Prove {
 }
 
 fn prove(server: &Server, conn: &Conn, params: Value) -> Answer {
-    let p: Prove = read(params)?;
+    let p: Prove = safe::params(params)?;
     let proof = safe::proof(&server.token, server.info.port, &p.nonce)
         .ok_or_else(|| Failure::invalid("nonce: not 32 bytes as base64url"))?;
     if conn.proved.swap(true, Ordering::SeqCst) {
@@ -381,7 +396,7 @@ struct Hello {
 }
 
 fn hello(server: &Server, conn: &Conn, params: Value) -> Answer {
-    let h: Hello = read(params)?;
+    let h: Hello = safe::params(params)?;
     // all it ever spoke: every app shares this daemon, and only some are new
     if !(1..=PROTOCOL).contains(&h.protocol) {
         let why = format!(
@@ -561,7 +576,7 @@ fn wants(grants: &[Grant], korean: bool) -> String {
 }
 
 fn register(server: &Server, conn: &Conn, params: Value) -> Answer {
-    let mut r: Register = read(params)?;
+    let mut r: Register = safe::params(params)?;
     if !safe::same(&safe::hash(&r.daemon_token), &safe::hash(&server.token)) {
         return Err(unauthorized("register refused"));
     }
@@ -589,11 +604,45 @@ fn register(server: &Server, conn: &Conn, params: Value) -> Answer {
     if conn.asking.swap(true, Ordering::SeqCst) {
         return Err(Failure::new(ErrorKind::Exists, "already asking"));
     }
+    let wish = Wish {
+        app: r.app.clone(),
+        name: name.into(),
+        exe: exe.clone(),
+        grants: r.grants.clone(),
+    };
+    let still = || conn.open() && !server.stopping();
+    let there = |conn: u64, app: &str, token: &str| {
+        let hub = &server.hub;
+        let now = hub.apps.get(app);
+        hub.is_open(conn) && now.is_some_and(|a| a.token_sha256 == safe::hash(token))
+    };
+    let given = match server.questions.same(wish, conn.id, &still, there) {
+        Ok(given) => given.unwrap_or_else(|| Err(server.consent.denied())),
+        Err(mine) => {
+            let given = ask(server, &r.app, name, &exe, &r.grants, &still);
+            mine.answer((given.is_ok() || still()).then(|| given.clone()));
+            given
+        }
+    };
+    *lock(&conn.since) = Instant::now();
+    conn.asking.store(false, Ordering::SeqCst);
+    given.map(|(token, grants)| json!({ "token": token, "grants": grants }))
+}
+
+/// Asks the user about an app, and registers it with a yes.
+fn ask(
+    server: &Server,
+    app: &str,
+    name: &str,
+    exe: &str,
+    grants: &[Grant],
+    still: &dyn Fn() -> bool,
+) -> Given {
     let korean = server.consent.korean();
-    let mut detail = safe::visible(&exe);
+    let mut detail = safe::visible(exe);
     // an id is not shown: another program could ask for this one under a harmless name
-    if let Some(old) = server.hub.apps.get(&r.app)
-        && !(old.name == name && peer::same_exe(&old.exe, &exe))
+    if let Some(old) = server.hub.apps.get(app)
+        && !(old.name == name && peer::same_exe(&old.exe, exe))
     {
         let (name, exe) = (&old.name, safe::visible(&old.exe));
         detail.push_str(&if korean {
@@ -608,34 +657,27 @@ fn register(server: &Server, conn: &Conn, params: Value) -> Answer {
     }
     let q = Question {
         app: name.into(),
-        text: wants(&r.grants, korean),
+        text: wants(grants, korean),
         detail,
     };
-    let still = || conn.open() && !server.stopping();
-    let yes = catch_unwind(AssertUnwindSafe(|| server.consent.ask(&q, &still))).unwrap_or(false);
-    *lock(&conn.since) = Instant::now();
-    conn.asking.store(false, Ordering::SeqCst);
+    let yes = catch_unwind(AssertUnwindSafe(|| server.consent.ask(&q, still))).unwrap_or(false);
+    let said = if yes { "allowed" } else { "denied" };
     files::log(
         &server.home,
-        &format!(
-            "register {} ({exe}) {:?}: {}",
-            r.app,
-            r.grants,
-            if yes { "allowed" } else { "denied" }
-        ),
+        &format!("register {app} ({exe}) {grants:?}: {said}"),
     );
     if !yes {
         return Err(server.consent.denied());
     }
-    let token = server.hub.apps.register(&r.app, name, &exe, &r.grants)?;
-    // nobody keeps what was allowed before, its devices neither; this connection hasn't said hello
-    for c in server.hub.of(&r.app) {
+    let token = server.hub.apps.register(app, name, exe, grants)?;
+    // nobody keeps what was allowed before, its devices neither; who asks now hasn't said hello
+    for c in server.hub.of(app) {
         c.close(1000);
     }
     for m in &server.modules {
-        m.changed(&r.app);
+        m.changed(app);
     }
-    Ok(json!({ "token": token, "grants": r.grants }))
+    Ok((token, grants.to_vec()))
 }
 
 #[derive(Deserialize)]
@@ -645,7 +687,7 @@ struct Pair {
 }
 
 fn pair(server: &Server, conn: &Conn, params: Value) -> Answer {
-    let p: Pair = read(params)?;
+    let p: Pair = safe::params(params)?;
     let what = || {
         Failure::invalid(format!(
             "name is 1 to {NAME_MAX} visible characters, none of \u{201c}\u{201d}, and not daepilot"
@@ -692,7 +734,7 @@ fn own(server: &Arc<Server>, method: &str, params: Value) -> Answer {
             "cannotAsk": server.consent.cannot(),
         })),
         "daemon.stop" => {
-            let how: Stop = read(params)?;
+            let how: Stop = safe::params(params)?;
             if how.when_idle || how.restart {
                 server.stop_when_idle(how.restart);
             } else {
@@ -709,7 +751,7 @@ fn own(server: &Arc<Server>, method: &str, params: Value) -> Answer {
             Ok(json!({ "apps": apps.collect::<Vec<_>>() }))
         }
         "app.remove" => {
-            let app = read::<Remove>(params)?.app;
+            let app = safe::params::<Remove>(params)?.app;
             if !hub.apps.remove(&app)? {
                 return Err(Failure::new(ErrorKind::NotFound, format!("no app {app}")));
             }

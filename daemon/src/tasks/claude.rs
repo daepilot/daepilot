@@ -79,7 +79,12 @@ impl Agent for Claude {
             sound: false,
         };
         talk.child.input.line(&initialize(job));
-        let (text, data) = converse(job, &job.prompt, run, |p| talk.turn(p))?;
+        // (the tool it answers with takes only an object)
+        let first = match job.schema.as_ref().filter(|s| !s.is_object()) {
+            Some(s) => format!("{}\n\n{}", job.prompt, s.instruction()),
+            None => job.prompt.clone(),
+        };
+        let (text, data) = converse(job, &first, run, |p| talk.turn(p))?;
         // it saves the conversation on its way out
         talk.child.leave(Duration::from_secs(5));
         Ok(Answer {
@@ -133,10 +138,10 @@ fn initialize(job: &Job) -> Value {
     } else if let Some(s) = &job.system {
         request["appendSystemPrompt"] = json!(s);
     }
-    if let Some(s) = job.schema.as_ref().filter(|s| s.raw["type"] == "object") {
+    if let Some(s) = job.schema.as_ref().filter(|s| s.is_object()) {
         let mut schema = s.raw.clone();
         // it silently drops a schema that names a draft
-        schema.as_object_mut().unwrap().remove("$schema");
+        schema.as_object_mut().unwrap().shift_remove("$schema");
         request["jsonSchema"] = schema;
     }
     json!({ "type": "control_request", "request_id": "init", "request": request })
@@ -289,17 +294,14 @@ impl Talk<'_> {
         Ok(())
     }
 
-    /// A tool wants to be used: reading in the folder is fine, the rest is asked, each on a thread of its own.
+    /// A tool wants to be used: reading in the folder is fine, the rest is asked. Each waits for its answer on a thread
+    /// of its own, and the answer goes to that question alone: several may be open.
     fn asked(&self, v: &Value) {
         let text = |v: &Value| v.as_str().unwrap_or("").to_string();
         let (request, tool) = (text(&v["request_id"]), text(&v["request"]["tool_name"]));
         let id = text(&v["request"]["tool_use_id"]);
         let given = v["request"]["input"].clone();
-        let (asks, input, run) = (
-            self.asks.clone(),
-            self.child.input.clone(),
-            self.run.clone(),
-        );
+        let (asks, input) = (self.asks.clone(), self.child.input.clone());
         let folder = self
             .job
             .folder
@@ -312,12 +314,13 @@ impl Talk<'_> {
             return answer(&input, &asks, &request, &id, given, true);
         }
         asks.open.fetch_add(1, Ordering::SeqCst);
+        let answered = self.run.ask(&tool, given.clone());
         thread::spawn(move || {
             let still = || {
                 !asks.over.load(Ordering::SeqCst)
                     && !asks.withdrawn.lock().unwrap().contains(&request)
             };
-            let yes = run.ask(&tool, given.clone(), &still);
+            let yes = answered(&still);
             if still() {
                 answer(&input, &asks, &request, &id, given, yes);
             }

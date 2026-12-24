@@ -4,7 +4,7 @@ mod common;
 
 use common::{Client, Home, MAX, kind, wait_for};
 use daepilot::module::*;
-use daepilot::server::{Daemon, Limits, Modules, Options, serve};
+use daepilot::server::{Daemon, Limits, Modules, Options, files, serve};
 use daepilot_protocol::{ErrorKind, Failure, Grant};
 use serde_json::{Value, json};
 use std::net::{TcpListener, TcpStream};
@@ -17,6 +17,8 @@ use std::time::{Duration, Instant};
 struct Yes {
     asked: Mutex<Vec<String>>,
     silent: AtomicBool,
+    /// says no instead
+    no: AtomicBool,
 }
 
 impl Consent for Yes {
@@ -32,7 +34,7 @@ impl Consent for Yes {
             }
             std::thread::sleep(Duration::from_millis(5));
         }
-        true
+        !self.no.load(Ordering::SeqCst)
     }
 }
 
@@ -414,6 +416,13 @@ fn the_daemon_asks_a_connection() {
         assert_eq!(c.answer(id), want);
     }
     assert_eq!(c.call("fake.back", json!({})), kind("timeout"));
+    assert_eq!(c.event()["method"], "ask");
+    // an answer nobody can read is one too
+    let id = c.send("fake.back", json!("q"));
+    let ask = c.event();
+    let deep = format!("{}{}", "[".repeat(500), "]".repeat(500));
+    c.send_text(&format!(r#"{{"id":{},"result":{deep}}}"#, ask["id"]));
+    assert_eq!(c.answer(id), kind("invalid"));
 }
 
 #[test]
@@ -581,6 +590,40 @@ fn an_extension_and_a_device() {
 }
 
 #[test]
+fn one_that_waited_for_its_turn_does_not_undo_a_stop() {
+    let home = Home::new();
+    let begin = || {
+        let modules = |_: Ctx, _: Accept| Modules {
+            all: vec![],
+            extensions: None,
+            devices: None,
+            started: vec![],
+        };
+        let options = Options {
+            consent: Arc::new(Yes::default()),
+            modules: Box::new(modules),
+            limits: Limits::default(),
+        };
+        serve(&home.0, options)
+    };
+    // the second time the file of the stop before is still there when both are started
+    for _ in 0..2 {
+        let lock = files::take_lock(&home.0).unwrap();
+        std::thread::scope(|s| {
+            let second = s.spawn(begin);
+            std::thread::sleep(Duration::from_millis(200));
+            // the first takes that away, and is stopped
+            let _ = std::fs::remove_file(files::stopped_file(&home.0));
+            std::fs::write(files::stopped_file(&home.0), "").unwrap();
+            drop(lock);
+            assert!(second.join().unwrap().is_err());
+        });
+    }
+    // one that is started after it is wanted
+    assert!(begin().is_ok());
+}
+
+#[test]
 fn a_stranger_sends_little() {
     use std::io::Write;
     let t = start(Limits::default());
@@ -649,6 +692,88 @@ fn a_question_goes_when_its_app_does() {
     wait_for("the question to go", || {
         t.consent.asked.lock().unwrap().contains(&"left".into())
     });
+}
+
+/// Copies of an app that start together.
+#[test]
+fn the_same_question_is_asked_once() {
+    let t = start(Limits::default());
+    let asked = || t.consent.asked.lock().unwrap().len();
+    let silent = |is| t.consent.silent.store(is, Ordering::SeqCst);
+    let app = |grants: Value| t.home.register_params("one", grants);
+    // the token
+    let late = |params| {
+        let mut c = t.home.connect();
+        let r = c.call("app.register", params).unwrap();
+        r["token"].as_str().unwrap().to_string()
+    };
+    let alone = || {
+        let status = t.home.cli().call("daemon.status", json!({}));
+        status.unwrap()["connections"] == 1
+    };
+    let both = |first: Value, second: Value| {
+        wait_for("those of before to go", alone);
+        silent(true);
+        let before = asked();
+        let (mut a, mut b) = (t.home.connect(), t.home.connect());
+        let first = a.send("app.register", first);
+        wait_for("the question", || asked() > before);
+        let second = b.send("app.register", second);
+        std::thread::sleep(Duration::from_millis(100));
+        silent(false);
+        let answers = (a.answer(first), b.answer(second));
+        (a, b, answers, asked() - before)
+    };
+
+    // one yes, one registration, and both are the app
+    let (mut a, mut b, (x, y), n) = both(app(json!(["run", "folder"])), app(json!(["run"])));
+    assert_eq!((n, &x), (1, &y));
+    let token = x.unwrap()["token"].as_str().unwrap().to_string();
+    assert!(a.hello("one", &token).is_ok() && b.hello("one", &token).is_ok());
+    // one that looked for the token just before the other had saved it
+    assert_eq!((late(app(json!(["run"]))), asked()), (token.clone(), 1));
+    // that is over with the one who asked, and a no is one for all
+    drop(a);
+    drop(b);
+    wait_for("them to go", alone);
+    assert_ne!(late(app(json!(["run"]))), token);
+    t.consent.no.store(true, Ordering::SeqCst);
+    let (.., answers, n) = both(app(json!([])), app(json!([])));
+    assert_eq!(
+        (n, answers),
+        (1, (kind("consent_denied"), kind("consent_denied")))
+    );
+    t.consent.no.store(false, Ordering::SeqCst);
+
+    // another name, or more than was asked, is another question
+    let mut other = app(json!(["run"]));
+    other["name"] = json!("else");
+    assert_eq!(both(app(json!(["run"])), other).3, 2);
+    assert_eq!(
+        both(app(json!(["run"])), app(json!(["run", "folder"]))).3,
+        2
+    );
+
+    // a yes that was taken back isn't one
+    let (_a, _b, (x, _), _) = both(app(json!([])), app(json!([])));
+    let mut cli = t.home.cli();
+    cli.call("app.remove", json!({ "app": "one" })).unwrap();
+    let before = asked();
+    assert_ne!(json!(late(app(json!([])))), x.unwrap()["token"]);
+    assert_eq!(asked(), before + 1);
+
+    // the first leaves without an answer: the second asks
+    silent(true);
+    let (mut a, mut b) = (t.home.connect(), t.home.connect());
+    let before = asked();
+    a.send("app.register", app(json!([])));
+    wait_for("the question", || asked() > before);
+    let id = b.send("app.register", app(json!([])));
+    std::thread::sleep(Duration::from_millis(100));
+    drop(a);
+    wait_for("its own question", || asked() == before + 3);
+    silent(false);
+    assert!(b.answer(id).is_ok());
 }
 
 #[test]
