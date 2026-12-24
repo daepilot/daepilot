@@ -519,6 +519,24 @@ fn a_file_answers_only_in_a_home_of_its_own() {
             .unwrap()
             .contains("--consent needs a DAEPILOT_HOME")
     );
+    // nor in the usual one in another spelling, though it isn't there yet
+    let user = Home::new();
+    std::fs::create_dir(user.0.join("x")).unwrap();
+    let mut daemon = Command::new(env!("CARGO_BIN_EXE_daepilot"))
+        .args(["daemon", "run", "--consent", "x"])
+        .env("USERPROFILE", &user.0)
+        .env("HOME", &user.0)
+        .env("DAEPILOT_HOME", user.0.join("x/../.daepilot"))
+        .spawn()
+        .unwrap();
+    let mut ended = None;
+    let until = Instant::now() + MAX;
+    while ended.is_none() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+        ended = daemon.try_wait().unwrap();
+    }
+    let _ = daemon.kill();
+    assert!(ended.is_some_and(|s| !s.success()), "it runs");
 }
 
 #[test]
