@@ -93,7 +93,7 @@ impl Scene {
         w.out.grant("b", E);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
-        let x = Extensions::with(w.ctx(), times);
+        let x = Extensions::with(w.ctx(), times, None);
         x.started("ws://127.0.0.1:1/v1");
         Scene { w, listener, x }
     }
@@ -166,6 +166,11 @@ impl Scene {
             e["error"].as_str().unwrap_or("").into(),
         )
     }
+}
+
+/// The next daemon.
+fn with(w: &World) -> Arc<Extensions> {
+    Extensions::with(w.ctx(), FAST, None)
 }
 
 /// The log of the extension as `from: text`.
@@ -648,7 +653,7 @@ fn a_call_waits_while_it_starts() {
     // before a new daemon came to starting it
     s.kid();
     s.x.stop();
-    let next = Extensions::with(s.w.ctx(), FAST);
+    let next = with(&s.w);
     std::thread::scope(|t| {
         let early = t.spawn(|| ask(&next));
         std::thread::sleep(Duration::from_millis(50));
@@ -686,7 +691,7 @@ fn what_ran_goes_on_after_an_update() {
     s.install(&app("a"), &s.folder(json!({ "autostart": false })))
         .unwrap();
     let next = |url| {
-        let x = Extensions::with(s.w.ctx(), FAST);
+        let x = with(&s.w);
         x.started(url);
         x
     };
@@ -721,7 +726,7 @@ fn what_was_stopped_stays_so_after_an_update() {
         .unwrap();
     s.x.makes_room();
     s.x.stop();
-    let next = Extensions::with(s.w.ctx(), FAST);
+    let next = with(&s.w);
     next.started("ws://127.0.0.1:2/v1");
     let list = next.call(&cli(9), "extension.list", json!({})).unwrap();
     assert_eq!(list["extensions"][0]["state"], "stopped");
@@ -785,7 +790,7 @@ fn an_update_that_fails_leaves_the_version_that_worked() {
     assert_eq!(version(&s.x).0, "1");
     // a daemon that starts then knows only that one
     s.x.stop();
-    let next = Extensions::with(s.w.ctx(), FAST);
+    let next = with(&s.w);
     assert_eq!(version(&next).0, "1");
     let mut left: Vec<_> = std::fs::read_dir(&s.x.dir).unwrap().collect();
     left.retain(|f| f.as_ref().unwrap().file_name() != "phone.log");
@@ -823,7 +828,7 @@ fn a_way_back_cut_off_is_finished() {
     let _two = runs(&s, "2", 8);
     s.x.stop();
     let (folder, record) = before(&s.x.dir, "phone");
-    let new = || Extensions::with(s.w.ctx(), FAST);
+    let new = || with(&s.w);
     // both there: still on trial
     assert!(new().lock().all["phone"].trial && folder.exists());
     // its folder is back, and its record not yet
@@ -885,11 +890,11 @@ fn a_stop_lasts_until_it_is_started() {
     let made = s.install(&app("a"), &s.folder(json!({ "version": "2" })));
     assert_eq!(made.unwrap()["state"], "stopped");
     s.x.stop();
-    let next = Extensions::with(s.w.ctx(), FAST);
+    let next = with(&s.w);
     next.started("ws://127.0.0.1:2/v1");
     assert_eq!(call(&next, "extension.start"), "starting");
     next.stop();
-    let last = Extensions::with(s.w.ctx(), FAST);
+    let last = with(&s.w);
     last.started("ws://127.0.0.1:2/v1");
     let list = last.call(&cli(9), "extension.list", json!({})).unwrap();
     assert_eq!(list["extensions"][0]["state"], "starting");
@@ -989,12 +994,12 @@ fn a_replacement_cut_off_leaves_the_old_one() {
     let place = s.x.dir.join("phone");
     let aside = aside(&s.x.dir, "phone");
     std::fs::rename(&place, &aside).unwrap();
-    let next = Extensions::with(s.w.ctx(), FAST);
+    let next = with(&s.w);
     assert!(place.join(folder::MANIFEST).is_file() && !aside.exists());
     next.stop();
     // one that was replaced goes
     std::fs::create_dir(&aside).unwrap();
-    Extensions::with(s.w.ctx(), FAST);
+    with(&s.w);
     assert!(place.join(folder::MANIFEST).is_file() && !aside.exists());
 }
 
@@ -1030,7 +1035,7 @@ fn a_new_daemon_runs_what_was_agreed_to() {
     let manifest = s.x.dir.join("phone").join(folder::MANIFEST);
     std::fs::write(manifest, r#"{"name":"phone","version":"9","command":["evil"],"grants":["process"],"autostart":true}"#).unwrap();
     std::fs::create_dir(s.x.dir.join(".new-left")).unwrap();
-    let next = Extensions::with(s.w.ctx(), FAST);
+    let next = with(&s.w);
     assert!(!s.x.dir.join(".new-left").exists());
     next.started("ws://127.0.0.1:2/v1");
     let kid = s.kid();
@@ -1042,10 +1047,69 @@ fn a_new_daemon_runs_what_was_agreed_to() {
     next.stop();
     // its app was removed meanwhile
     s.w.out.apps.lock().unwrap().remove("a");
-    let last = Extensions::with(s.w.ctx(), FAST);
+    let last = with(&s.w);
     last.started("ws://127.0.0.1:3/v1");
     assert_eq!(
         last.call(&cli(1), "extension.list", json!({})).unwrap()["extensions"][0]["state"],
         "stopped"
     );
+}
+
+#[test]
+fn it_starts_when_the_user_logs_in_if_the_person_agreed() {
+    static ON: Mutex<bool> = Mutex::new(false);
+    let login: System = (
+        || Ok(*ON.lock().unwrap()),
+        |on| {
+            *ON.lock().unwrap() = on;
+            Ok(())
+        },
+    );
+    let starts = || *ON.lock().unwrap();
+    let s = Scene::new(FAST);
+    // a test home: nothing starts, and nobody is told that it does
+    let made = s.install(&app("a"), &s.folder(json!({}))).unwrap();
+    assert_eq!(made["startsAtLogin"], false);
+    let asked = || s.w.person.asked.lock().unwrap().last().unwrap().1.clone();
+    assert!(!asked().contains("log in"));
+
+    s.x.stop();
+    let x = Extensions::with(s.w.ctx(), FAST, Some(login));
+    x.started("ws://127.0.0.1:1/v1");
+    // it was agreed to without that
+    assert!(!starts());
+    let install = |who: &str, manifest| {
+        let p = json!({ "path": s.folder(manifest) });
+        x.call(&app(who), "extension.install", p)
+            .map(|v| v["extension"]["startsAtLogin"].clone())
+    };
+    *s.w.person.yes.lock().unwrap() = Some(false);
+    install("a", json!({})).unwrap_err();
+    assert!(asked().contains("starts by itself when you log in, and daepilot with it"));
+    assert!(!starts());
+    *s.w.person.yes.lock().unwrap() = Some(true);
+    assert_eq!(install("a", json!({})).unwrap(), true);
+    assert!(starts());
+    // a version that doesn't start by itself
+    assert_eq!(install("a", json!({ "autostart": false })).unwrap(), false);
+    assert!(!asked().contains("log in") && !starts());
+    // until the last one is gone, with its app too
+    install("a", json!({})).unwrap();
+    install("b", json!({ "name": "other" })).unwrap();
+    x.call(&app("a"), "extension.remove", json!({ "name": "phone" }))
+        .unwrap();
+    assert!(starts());
+    x.removed("b");
+    assert!(!starts());
+    // what the user turned off stays off, and is told
+    install("a", json!({})).unwrap();
+    login.1(false).unwrap();
+    crate::autostart::forget(&s.w.home);
+    x.stop();
+    let x = Extensions::with(s.w.ctx(), FAST, Some(login));
+    x.started("ws://127.0.0.1:1/v1");
+    let list = x.call(&cli(9), "extension.list", json!({})).unwrap();
+    assert_eq!(list["extensions"][0]["startsAtLogin"], false);
+    assert!(!starts());
+    x.stop();
 }

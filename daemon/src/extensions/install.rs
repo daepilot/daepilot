@@ -50,7 +50,7 @@ impl Extensions {
         let st = self.lock();
         let ext = st.all.get(&name).filter(|e| e.record.app == who.app);
         let ext = ext.filter(|e| [&e.record.hash, &e.record.refused].contains(&&hash.to_string()));
-        Ok(ext.map(|e| json!({ "extension": e.view() })))
+        Ok(ext.map(|e| json!({ "extension": self.view(e) })))
     }
 
     /// Asks the person about the copy in `new`, and puts it in place.
@@ -87,20 +87,31 @@ impl Extensions {
             .map_or_else(|| "daepilot".into(), |(name, _)| name);
         let korean = self.ctx.consent.korean();
         let old = old.map(|v| safe::visible(&v));
+        let login = m.autostart && self.login.can();
         let text = if korean {
             let change = old
                 .map(|v| format!(" (지금 있는 {v} 버전 대신)"))
                 .unwrap_or_default();
+            let start = if login {
+                " 컴퓨터에 로그인하면 daepilot과 함께 저절로 시작되고,"
+            } else {
+                ""
+            };
             format!(
-                "확장 {} {}{change} 설치를 허락할까요? 이 프로그램은 앱을 닫아도 뒤에서 돌고, 이 컴퓨터에서 내가 할 수 있는 일은 무엇이든 할 수 있어요.",
+                "확장 {} {}{change} 설치를 허락할까요? 이 프로그램은 앱을 닫아도 뒤에서 돌고,{start} 이 컴퓨터에서 내가 할 수 있는 일은 무엇이든 할 수 있어요.",
                 m.name, m.version
             )
         } else {
             let change = old
                 .map(|v| format!(" in place of version {v}"))
                 .unwrap_or_default();
+            let start = if login {
+                " starts by itself when you log in, and daepilot with it,"
+            } else {
+                ""
+            };
             format!(
-                "It wants to install the extension {} {}{change}. This program runs in the background, also while the app is closed, and can do anything you can do on this computer.",
+                "It wants to install the extension {} {}{change}. This program runs in the background, also while the app is closed,{start} and can do anything you can do on this computer.",
                 m.name, m.version
             )
         };
@@ -144,8 +155,9 @@ impl Extensions {
             return Err(Failure::new(ErrorKind::Forbidden, "the app lost a grant"));
         }
         let name = m.name.clone();
-        self.again(&name, || self.put(who, m, new, hash))?;
-        self.of(who, &name, |e| json!({ "extension": e.view() }))
+        self.again(&name, || self.put(who, m, new, hash, login))?;
+        self.starts_at_login(Some(&name));
+        self.of(who, &name, |e| json!({ "extension": self.view(e) }))
     }
 
     /// Puts what is in `new` in place, and starts it if it is to run. With `ops` held.
@@ -155,6 +167,7 @@ impl Extensions {
         m: folder::Manifest,
         new: &Path,
         hash: String,
+        login: bool,
     ) -> Result<(), Failure> {
         let last = {
             let st = self.lock();
@@ -181,6 +194,7 @@ impl Extensions {
             command: m.command,
             autostart: m.autostart,
             grants: m.grants,
+            login,
             works: false,
             hash,
             refused: String::new(),
@@ -283,6 +297,7 @@ impl Extensions {
             ext.last_error = Some(Trouble::now(message));
             self.tell(&ext);
             self.lock().all.insert(name.into(), ext);
+            self.starts_at_login(None);
             self.start(name);
         });
     }

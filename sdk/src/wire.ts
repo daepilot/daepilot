@@ -116,6 +116,8 @@ export interface ExtensionInfo {
   grants: Grant[];
   /** The folder it keeps things in, as `Extension.data`. */
   data?: string;
+  /** It has `autostart`, and the daemon starts when the user logs in. False: it waits until an app is opened. */
+  startsAtLogin?: boolean;
 }
 
 /** A line of an extension's log. */

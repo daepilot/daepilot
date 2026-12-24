@@ -255,10 +255,14 @@ fn on_home(c: Command, home: &Path, named: bool) -> Result<String, String> {
             entries_of(home);
             if let Some(on) = set {
                 autostart::set(on).map_err(|e| format!("can't change it: {e}"))?;
+                autostart::forget(home);
             }
-            let on = autostart::is_on().map_err(|e| e.to_string())?;
-            let what = if on { "starts" } else { "doesn't start" };
-            Ok(format!("the daemon {what} when you log in"))
+            if !autostart::is_on().map_err(|e| e.to_string())? {
+                return Ok("the daemon doesn't start when you log in".into());
+            }
+            let parts = autostart::parts(home).join(" and ");
+            let why = if parts.is_empty() { "" } else { ", for " };
+            Ok(format!("the daemon starts when you log in{why}{parts}"))
         }
         Command::Show { what, json } => show::show(home, what, json),
         Command::Watch { json } => show::watch(home, json),
@@ -418,7 +422,7 @@ fn reset(home: &Path) -> Result<String, String> {
     let told = remove_devices(home).unwrap_or(0);
     let lock = alone(home).map_err(|e| format!("it isn't reset, try again: {e}"))?;
     entries_of(home);
-    let done = remote::reset(home, autostart::set);
+    let done = remote::reset(home, autostart::Part::system());
     drop(lock);
     let again = if ran {
         std::env::current_exe()

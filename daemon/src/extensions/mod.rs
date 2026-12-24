@@ -14,8 +14,10 @@ pub mod log;
 mod run;
 mod tree;
 
+use crate::autostart::{Part, System};
 use crate::module::*;
 use crate::safe;
+use crate::server::files;
 use daepilot_protocol::{ErrorKind, Failure, Grant};
 use install::{before, finish, put_back, rename};
 use log::Log;
@@ -23,6 +25,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::thread::JoinHandle;
@@ -35,6 +38,8 @@ const FINISH: Duration = Duration::from_secs(3);
 /// longer than that: an app that doesn't read at all is dropped by the server.
 const ON_ITS_WAY: usize = 4 * 1024 * 1024;
 const HELD_UP: Duration = Duration::from_secs(10);
+/// How old may be what is said about the start at login.
+const GLANCE: Duration = Duration::from_secs(10);
 /// Lines of a log, unless its app asks for more or less, and at most.
 const LINES: usize = 200;
 const LINES_MAX: usize = 10_000;
@@ -73,6 +78,9 @@ struct Record {
     /// the hash of a newer version that failed, so that this one is back
     #[serde(default)]
     refused: String,
+    /// it starts when the user logs in, and the daemon with it: the person agreed to that too
+    #[serde(default)]
+    login: bool,
     /// was stopped by its app or the user, until one of them starts it
     #[serde(default)]
     off: bool,
@@ -163,17 +171,6 @@ impl Ext {
             let _ = keeper.send(msg);
         }
     }
-
-    fn view(&self) -> Value {
-        let Record {
-            name,
-            version,
-            app,
-            grants,
-            ..
-        } = &self.record;
-        json!({ "name": name, "version": version, "app": app, "state": self.is, "error": self.error, "lastError": self.last_error, "grants": grants, "data": self.data })
-    }
 }
 
 #[derive(Default)]
@@ -209,6 +206,10 @@ pub struct Extensions {
     dir: PathBuf,
     times: Times,
     state: Mutex<State>,
+    login: Part,
+    /// the daemon starts when the user logs in: as it was when somebody last looked, which may take a while
+    at_login: AtomicBool,
+    looked: Mutex<Instant>,
     /// held by whoever starts, stops, puts in place or removes one: one at a time
     ops: Mutex<()>,
 }
@@ -229,10 +230,11 @@ impl Extensions {
                 pause: secs(1),
                 window: secs(300),
             },
+            Part::system(),
         )
     }
 
-    fn with(ctx: Ctx, times: Times) -> Arc<Extensions> {
+    fn with(ctx: Ctx, times: Times, login: Option<System>) -> Arc<Extensions> {
         let dir = ctx.home.join("extensions");
         let mut state = State::default();
         put_back(&dir);
@@ -253,8 +255,11 @@ impl Extensions {
             }
         }
         Arc::new_cyclic(|me| Extensions {
-            ctx,
             me: me.clone(),
+            login: Part::new("extensions", &ctx.home, login),
+            at_login: AtomicBool::default(),
+            looked: Mutex::new(Instant::now()),
+            ctx,
             dir,
             times,
             state: Mutex::new(state),
@@ -264,6 +269,7 @@ impl Extensions {
 
     /// The daemon answers on `url`: starts those that start by themselves, or after an update those that ran.
     pub fn started(&self, url: &str) {
+        self.look_at_login();
         let names: Vec<(String, String)> = {
             let mut st = self.lock();
             st.url = url.into();
@@ -297,6 +303,16 @@ impl Extensions {
         }
     }
 
+    /// An extension as its app sees it.
+    fn view(&self, e: &Ext) -> Value {
+        let r = &e.record;
+        json!({
+            "name": r.name, "version": r.version, "app": r.app, "state": e.is, "error": e.error,
+            "lastError": e.last_error, "grants": r.grants, "data": e.data,
+            "startsAtLogin": r.login && self.at_login.load(Ordering::SeqCst),
+        })
+    }
+
     /// `f` on extension `name`, if `who` may see it.
     fn of<T>(&self, who: &Caller, name: &str, f: impl FnOnce(&mut Ext) -> T) -> Result<T, Failure> {
         find(&mut self.lock(), who, name).map(f)
@@ -316,7 +332,7 @@ impl Extensions {
             &ext.record.app,
             Some(Grant::Extension),
             "extension.changed",
-            json!({ "extension": ext.view() }),
+            json!({ "extension": self.view(ext) }),
         );
     }
 
@@ -411,8 +427,34 @@ impl Extensions {
         // what can't be deleted now goes when the daemon starts next
         let _ = std::fs::remove_dir_all(&old);
         self.lock().all.remove(name);
+        self.starts_at_login(None);
         self.ctx.out.forget(&format!("ext:{name}"));
         Ok(())
+    }
+
+    fn look_at_login(&self) {
+        *self.looked.lock().unwrap() = Instant::now();
+        self.at_login.store(self.login.is_on(), Ordering::SeqCst);
+    }
+
+    /// The daemon starts when the user logs in as long as there is an extension the person agreed to that for.
+    /// `agreed`: just now, for this one. With `ops` held.
+    fn starts_at_login(&self, agreed: Option<&str>) {
+        let (one, any) = {
+            let st = self.lock();
+            let mut all = st.all.values().filter(|e| e.record.login);
+            let one = all.clone().find(|e| Some(&*e.record.name) == agreed);
+            (one.map(|e| e.log.clone()), all.next().is_some())
+        };
+        if let Some(log) = one {
+            if let Err(e) = self.login.wants() {
+                log.say(&format!("it won't start when the user logs in: {e}"));
+            }
+        } else if !any && let Err(e) = self.login.leaves() {
+            let why = format!("it still starts with the computer: {e}");
+            files::log(&self.ctx.home, &why);
+        }
+        self.look_at_login();
     }
 
     /// Has it running, or about to. With `ops` held.
@@ -583,19 +625,22 @@ impl Module for Extensions {
                 .map(|p: Name| p.name)
                 .map_err(Failure::invalid)
         };
-        let view = |name: &str| self.of(who, name, |e| json!({ "extension": e.view() }));
+        let view = |name: &str| self.of(who, name, |e| json!({ "extension": self.view(e) }));
         match method {
             "extension.install" => {
                 let p: Install = serde_json::from_value(params).map_err(Failure::invalid)?;
                 self.install(who, &p.path, p.if_changed)
             }
             "extension.list" => {
+                if self.looked.lock().unwrap().elapsed() > GLANCE {
+                    self.look_at_login();
+                }
                 let st = self.lock();
                 let mine = st
                     .all
                     .values()
                     .filter(|e| who.kind == Kind::Cli || e.record.app == who.app);
-                Ok(json!({ "extensions": mine.map(Ext::view).collect::<Vec<_>>() }))
+                Ok(json!({ "extensions": mine.map(|e| self.view(e)).collect::<Vec<_>>() }))
             }
             "extension.log" => {
                 let p: Logged = serde_json::from_value(params).map_err(Failure::invalid)?;
