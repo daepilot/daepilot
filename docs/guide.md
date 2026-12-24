@@ -58,6 +58,7 @@ node main.ts
 Below that is the path of the program that asks. With `node main.ts` that is Node itself.
 
 - After a yes your app isn't asked for again, until it wants more or its program is another file.
+- Copies of your app that connect at the same time, in one process or in several, are one question. One connection is enough for a process: make it once and use it everywhere.
 - After a no, `connect` fails with `consent_denied`. Don't try again by yourself: offer a button.
 - `app` is your app's id. Its tasks belong to that id, so keep it.
 - An open connection keeps a Node program running. `close()` ends it; tasks go on without it.
@@ -468,13 +469,25 @@ const file = process.platform === "win32" ? "daepilot.exe" : "daepilot";
 const packed = `app.asar.unpacked/node_modules/@daepilot/bin-${process.platform}-${process.arch}/bin/${file}`;
 const program = app.isPackaged ? join(process.resourcesPath, packed) : undefined;
 
-let connection: Daepilot | undefined;
+let connection: Promise<Daepilot> | undefined;
 
-async function connected(): Promise<Daepilot> {
-  if (!connection || connection.state === "ended") {
-    connection = await connect({ app: "my-app", name: "My App", program });
-  }
+/** One connection for all windows: who asks while it is being made waits for the same one. */
+function connected(): Promise<Daepilot> {
+  connection ??= begin();
   return connection;
+}
+
+async function begin(): Promise<Daepilot> {
+  try {
+    const daepilot = await connect({ app: "my-app", name: "My App", program });
+    daepilot.onState((state) => {
+      if (state === "ended") connection = undefined;
+    });
+    return daepilot;
+  } catch (error) {
+    connection = undefined;
+    throw error;
+  }
 }
 
 ipcMain.handle("ask", async (_event, prompt: string) => {

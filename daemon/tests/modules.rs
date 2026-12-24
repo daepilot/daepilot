@@ -17,6 +17,8 @@ use std::time::{Duration, Instant};
 struct Yes {
     asked: Mutex<Vec<String>>,
     silent: AtomicBool,
+    /// says no instead
+    no: AtomicBool,
 }
 
 impl Consent for Yes {
@@ -32,7 +34,7 @@ impl Consent for Yes {
             }
             std::thread::sleep(Duration::from_millis(5));
         }
-        true
+        !self.no.load(Ordering::SeqCst)
     }
 }
 
@@ -630,6 +632,88 @@ fn a_question_goes_when_its_app_does() {
     wait_for("the question to go", || {
         t.consent.asked.lock().unwrap().contains(&"left".into())
     });
+}
+
+/// Copies of an app that start together.
+#[test]
+fn the_same_question_is_asked_once() {
+    let t = start(Limits::default());
+    let asked = || t.consent.asked.lock().unwrap().len();
+    let silent = |is| t.consent.silent.store(is, Ordering::SeqCst);
+    let app = |grants: Value| t.home.register_params("one", grants);
+    // the token
+    let late = |params| {
+        let mut c = t.home.connect();
+        let r = c.call("app.register", params).unwrap();
+        r["token"].as_str().unwrap().to_string()
+    };
+    let alone = || {
+        let status = t.home.cli().call("daemon.status", json!({}));
+        status.unwrap()["connections"] == 1
+    };
+    let both = |first: Value, second: Value| {
+        wait_for("those of before to go", alone);
+        silent(true);
+        let before = asked();
+        let (mut a, mut b) = (t.home.connect(), t.home.connect());
+        let first = a.send("app.register", first);
+        wait_for("the question", || asked() > before);
+        let second = b.send("app.register", second);
+        std::thread::sleep(Duration::from_millis(100));
+        silent(false);
+        let answers = (a.answer(first), b.answer(second));
+        (a, b, answers, asked() - before)
+    };
+
+    // one yes, one registration, and both are the app
+    let (mut a, mut b, (x, y), n) = both(app(json!(["run", "folder"])), app(json!(["run"])));
+    assert_eq!((n, &x), (1, &y));
+    let token = x.unwrap()["token"].as_str().unwrap().to_string();
+    assert!(a.hello("one", &token).is_ok() && b.hello("one", &token).is_ok());
+    // one that looked for the token just before the other had saved it
+    assert_eq!((late(app(json!(["run"]))), asked()), (token.clone(), 1));
+    // that is over with the one who asked, and a no is one for all
+    drop(a);
+    drop(b);
+    wait_for("them to go", alone);
+    assert_ne!(late(app(json!(["run"]))), token);
+    t.consent.no.store(true, Ordering::SeqCst);
+    let (.., answers, n) = both(app(json!([])), app(json!([])));
+    assert_eq!(
+        (n, answers),
+        (1, (kind("consent_denied"), kind("consent_denied")))
+    );
+    t.consent.no.store(false, Ordering::SeqCst);
+
+    // another name, or more than was asked, is another question
+    let mut other = app(json!(["run"]));
+    other["name"] = json!("else");
+    assert_eq!(both(app(json!(["run"])), other).3, 2);
+    assert_eq!(
+        both(app(json!(["run"])), app(json!(["run", "folder"]))).3,
+        2
+    );
+
+    // a yes that was taken back isn't one
+    let (_a, _b, (x, _), _) = both(app(json!([])), app(json!([])));
+    let mut cli = t.home.cli();
+    cli.call("app.remove", json!({ "app": "one" })).unwrap();
+    let before = asked();
+    assert_ne!(json!(late(app(json!([])))), x.unwrap()["token"]);
+    assert_eq!(asked(), before + 1);
+
+    // the first leaves without an answer: the second asks
+    silent(true);
+    let (mut a, mut b) = (t.home.connect(), t.home.connect());
+    let before = asked();
+    a.send("app.register", app(json!([])));
+    wait_for("the question", || asked() > before);
+    let id = b.send("app.register", app(json!([])));
+    std::thread::sleep(Duration::from_millis(100));
+    drop(a);
+    wait_for("its own question", || asked() == before + 3);
+    silent(false);
+    assert!(b.answer(id).is_ok());
 }
 
 #[test]

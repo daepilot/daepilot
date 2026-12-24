@@ -1,4 +1,5 @@
 import { execFile, spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -159,7 +160,7 @@ export async function readToken(app: string): Promise<string | undefined> {
 
 export async function saveToken(app: string, token: string): Promise<void> {
   const file = tokenFile(app);
-  const draft = `${file}.${process.pid}`;
+  const draft = `${file}.${randomUUID()}`;
   await mkdir(dirname(file), { recursive: true, mode: 0o700 });
   try {
     // Restricted while still empty, then filled, then put in place.

@@ -2,6 +2,7 @@
 
 use super::apps::{NAME_MAX, valid_id, valid_name};
 use super::hub::Conn;
+use super::questions::{Given, Wish};
 use super::ws::{self, End, Message};
 use super::{Counted, Server, VERSION, dashboard, files, lock, spawn};
 use crate::module::{Caller, Kind, Opens, Outbox, Question, Way, Who};
@@ -588,11 +589,45 @@ fn register(server: &Server, conn: &Conn, params: Value) -> Answer {
     if conn.asking.swap(true, Ordering::SeqCst) {
         return Err(Failure::new(ErrorKind::Exists, "already asking"));
     }
+    let wish = Wish {
+        app: r.app.clone(),
+        name: name.into(),
+        exe: exe.clone(),
+        grants: r.grants.clone(),
+    };
+    let still = || conn.open() && !server.stopping();
+    let there = |conn: u64, app: &str, token: &str| {
+        let hub = &server.hub;
+        let now = hub.apps.get(app);
+        hub.is_open(conn) && now.is_some_and(|a| a.token_sha256 == safe::hash(token))
+    };
+    let given = match server.questions.same(wish, conn.id, &still, there) {
+        Ok(given) => given.unwrap_or_else(|| Err(server.consent.denied())),
+        Err(mine) => {
+            let given = ask(server, &r.app, name, &exe, &r.grants, &still);
+            mine.answer((given.is_ok() || still()).then(|| given.clone()));
+            given
+        }
+    };
+    *lock(&conn.since) = Instant::now();
+    conn.asking.store(false, Ordering::SeqCst);
+    given.map(|(token, grants)| json!({ "token": token, "grants": grants }))
+}
+
+/// Asks the user about an app, and registers it with a yes.
+fn ask(
+    server: &Server,
+    app: &str,
+    name: &str,
+    exe: &str,
+    grants: &[Grant],
+    still: &dyn Fn() -> bool,
+) -> Given {
     let korean = server.consent.korean();
-    let mut detail = safe::visible(&exe);
+    let mut detail = safe::visible(exe);
     // an id is not shown: another program could ask for this one under a harmless name
-    if let Some(old) = server.hub.apps.get(&r.app)
-        && !(old.name == name && peer::same_exe(&old.exe, &exe))
+    if let Some(old) = server.hub.apps.get(app)
+        && !(old.name == name && peer::same_exe(&old.exe, exe))
     {
         let (name, exe) = (&old.name, safe::visible(&old.exe));
         detail.push_str(&if korean {
@@ -607,34 +642,27 @@ fn register(server: &Server, conn: &Conn, params: Value) -> Answer {
     }
     let q = Question {
         app: name.into(),
-        text: wants(&r.grants, korean),
+        text: wants(grants, korean),
         detail,
     };
-    let still = || conn.open() && !server.stopping();
-    let yes = catch_unwind(AssertUnwindSafe(|| server.consent.ask(&q, &still))).unwrap_or(false);
-    *lock(&conn.since) = Instant::now();
-    conn.asking.store(false, Ordering::SeqCst);
+    let yes = catch_unwind(AssertUnwindSafe(|| server.consent.ask(&q, still))).unwrap_or(false);
+    let said = if yes { "allowed" } else { "denied" };
     files::log(
         &server.home,
-        &format!(
-            "register {} ({exe}) {:?}: {}",
-            r.app,
-            r.grants,
-            if yes { "allowed" } else { "denied" }
-        ),
+        &format!("register {app} ({exe}) {grants:?}: {said}"),
     );
     if !yes {
         return Err(server.consent.denied());
     }
-    let token = server.hub.apps.register(&r.app, name, &exe, &r.grants)?;
-    // nobody keeps what was allowed before, its devices neither; this connection hasn't said hello
-    for c in server.hub.of(&r.app) {
+    let token = server.hub.apps.register(app, name, exe, grants)?;
+    // nobody keeps what was allowed before, its devices neither; who asks now hasn't said hello
+    for c in server.hub.of(app) {
         c.close(1000);
     }
     for m in &server.modules {
-        m.changed(&r.app);
+        m.changed(app);
     }
-    Ok(json!({ "token": token, "grants": r.grants }))
+    Ok((token, grants.to_vec()))
 }
 
 #[derive(Deserialize)]

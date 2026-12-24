@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { mkdirSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, test } from "node:test";
 import { promisify } from "node:util";
@@ -113,6 +114,25 @@ describe("against the real daemon and relay", { skip: unready }, () => {
     assert.equal(await more.result(), "more");
     assert.deepEqual((await again.tasks()).map((t) => t.id), [more.id, wrong.id, data.id, task.id]);
     await assert.rejects(daepilot.process.list(), { kind: "forbidden" });
+  });
+
+  test("copies of an app that start together for the first time: asked once, all connected", async () => {
+    const here = await Promise.all([app(), app(), app()]);
+    assert.equal(daemon.asked.length, 1);
+    for (const one of here) assert.equal(await (await one.run("say hi")).result(), "hi");
+    await command("apps", "remove", "real-test");
+    await Promise.all(here.map((one) => one.close()));
+
+    const copy = `
+      import { connect } from ${JSON.stringify(new URL("../../src/index.ts", import.meta.url).href)};
+      const daepilot = await connect({ app: "real-test", name: "Real Test" });
+      console.log(await (await daepilot.run("say hi")).result());
+      await daepilot.close();`;
+    const run = () => promisify(execFile)(process.execPath, ["--input-type=module", "-e", copy], { windowsHide: true });
+    await rm(join(daemon.home, "clients"), { recursive: true });
+    const all = await Promise.all(Array.from({ length: 6 }, run));
+    assert.deepEqual(all.map(({ stdout }) => stdout), Array(6).fill("hi\n"));
+    assert.equal(daemon.asked.length, 2);
   });
 
   test("the person says no", async () => {

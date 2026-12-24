@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import { readFileSync, statSync, writeFileSync } from "node:fs";
+import { readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { createServer, type AddressInfo } from "node:net";
 import { join } from "node:path";
 import { afterEach, beforeEach, test } from "node:test";
 import { WebSocketServer } from "ws";
+import { saveToken } from "../src/daemon.ts";
 import { connect, VERSION } from "../src/index.ts";
 import { Socket } from "../src/socket.ts";
 import { FakeDaemon, waitFor } from "./fake-daemon.ts";
@@ -39,6 +40,21 @@ test("only the user can read the token", async () => {
   } else {
     assert.equal(statSync(file).mode & 0o777, 0o600);
   }
+});
+
+test("saved many times at once", async () => {
+  await Promise.all(Array.from({ length: 8 }, () => saveToken("word-quiz", "same")));
+  assert.deepEqual(readdirSync(join(daemon.home, "clients")), ["word-quiz.token"]);
+});
+
+test("a token that another copy gets while the daemon starts is used", async () => {
+  await (await connect(quiz)).close();
+  const file = join(daemon.home, "clients", "word-quiz.token");
+  const token = readFileSync(file, "utf8");
+  await rm(file);
+  daemon.onRequest = (method) => method === "daemon.prove" && writeFileSync(file, token);
+  await (await connect(quiz)).close();
+  assert.equal(daemon.asked.length, 1);
 });
 
 test("a no from the user", async () => {

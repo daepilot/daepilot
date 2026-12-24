@@ -10,7 +10,7 @@ use daepilot::server::{files, ws};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io::{BufReader, Cursor, Read, Write};
-use std::net::TcpStream;
+use std::net::{Shutdown, TcpStream};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -51,11 +51,12 @@ impl Home {
         std::fs::read_to_string(files::log_file(&self.0)).unwrap_or_default()
     }
 
-    /// Registers and returns the token.
+    /// Registers and returns the token. The daemon has seen the connection end: the next to register is asked about.
     pub fn register(&self, app: &str, grants: Value) -> String {
-        let r = self
-            .connect()
-            .call("app.register", self.register_params(app, grants));
+        let mut c = self.connect();
+        let r = c.call("app.register", self.register_params(app, grants));
+        c.socket.shutdown(Shutdown::Write).unwrap();
+        assert!(c.ended());
         r.expect("registered")["token"].as_str().unwrap().into()
     }
 

@@ -47,11 +47,12 @@ function dialAsApp(app: string, name: string, grants: Grant[], program: string |
     const start = !stopped && (downMs === 0 || downMs > RESTART_MS);
     const open = () => reach(start, () => downMs === 0 || news(), handlers, signal, program);
     let wanted = grants;
-    let refused: string | undefined;
+    let tried: string | undefined;
     // A connection that a test forgot must not go on to the user's own daemon.
     if (daepilotHome() !== home) throw new DaepilotError("closed", "DAEPILOT_HOME is another folder now");
-    for (let registered = false; ; registered = true) {
-      for (let token = await readToken(app); token; token = await otherToken(app, refused)) {
+    for (let registered = false; ; ) {
+      for (let token = await readToken(app); token; token = await otherToken(app, tried)) {
+        tried = token;
         const socket = await open();
         try {
           const { grants: has } = await sayHello(socket, { app, token });
@@ -63,17 +64,27 @@ function dialAsApp(app: string, name: string, grants: Grant[], program: string |
         } catch (error) {
           void socket.close();
           if (!hasKind(error, "unauthorized")) throw error;
-          refused = token;
         }
       }
       if (registered) throw new DaepilotError("unauthorized", "the daemon refuses the token it just gave");
       const socket = await open();
       try {
+        // Another copy may have got one while the daemon started.
+        const late = await readToken(app);
+        if (late && late !== tried) {
+          void socket.close();
+          continue;
+        }
         const params = { daemonToken: await daemonToken(), app, name, grants: wanted };
         const { token } = await socket.request("app.register", params);
-        await saveToken(app, token);
-      } finally {
+        registered = true;
+        await saveToken(app, (tried = token));
+        // On the same connection: while it is there, a copy that asks the same gets the same answer.
+        await sayHello(socket, { app, token });
+        return socket;
+      } catch (error) {
         void socket.close();
+        if (!registered || !hasKind(error, "unauthorized")) throw error;
       }
     }
   };
@@ -83,10 +94,10 @@ function dialAsApp(app: string, name: string, grants: Grant[], program: string |
  * The token that replaces a refused one. Registering replaces the token of every running copy of the app, so another
  * copy may be about to save the new one: asking the user again would shut that copy out in turn.
  */
-async function otherToken(app: string, refused: string | undefined): Promise<string | undefined> {
+async function otherToken(app: string, tried: string | undefined): Promise<string | undefined> {
   for (const end = performance.now() + OTHER_COPY_MS; performance.now() < end; await sleep(50)) {
     const token = await readToken(app);
-    if (token && token !== refused) return token;
+    if (token && token !== tried) return token;
   }
   return undefined;
 }

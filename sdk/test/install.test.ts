@@ -237,8 +237,9 @@ test("the guide's Electron app: the SDK in app.asar, the program beside it", opt
      process.resourcesPath = ${JSON.stringify(resources)};`,
   );
   const more = `globalThis.explain = (error) => error.kind;
-    console.log(JSON.stringify(await globalThis.ask({}, "hi")));
-    await connection.close();`;
+    // Two windows, before there is a connection.
+    console.log(JSON.stringify(await Promise.all([globalThis.ask({}, "hi"), globalThis.ask({}, "ho")])));
+    await (await connection).close();`;
   writeFileSync(join(app, "main.ts"), `// @ts-nocheck\n${code("electron")}\n${more}`);
   writeFileSync(join(app, "package.json"), '{ "type": "module" }');
   // No agent of this computer is found: that is how far it gets.
@@ -246,7 +247,10 @@ test("the guide's Electron app: the SDK in app.asar, the program beside it", opt
   mkdirSync(user);
   const options = { cwd: app, env: { ...env, HOME: user, USERPROFILE: user }, encoding: "utf8" } as const;
   const said = execFileSync(process.execPath, ["main.ts"], options);
-  assert.deepEqual(JSON.parse(said), { problem: "agent_missing" });
+  assert.deepEqual(JSON.parse(said), [{ problem: "agent_missing" }, { problem: "agent_missing" }]);
+  const log = readFileSync(join(home, "daemon.log"), "utf8");
+  assert.equal(log.match(/register my-app/g)?.length, 1);
+  assert.equal(log.match(/connection \d+: App my-app/g)?.length, 1);
   assert.ok(existsSync(join(home, "bin", exe)));
 });
 
