@@ -367,6 +367,42 @@ fn waiting_in_a_callback_is_refused() {
     assert!(matches!(answer, Err(Error::Offline(_))), "{answer:?}");
 }
 
+/// Neither may one whose connection is gone by then: what it waits for needs what it holds.
+#[test]
+fn waiting_in_a_callback_is_refused_after_a_drop_too() {
+    let d = TestDaemon::start("callback-drop");
+    let _go = held(&d);
+    let c = d.client("app");
+    let task = c.run("count").unwrap();
+    let (tx, rx) = mpsc::channel();
+    let (same, client) = (task.clone(), c.clone());
+    task.on_text(move |_, _| {
+        client.offline(true);
+        client.offline(false);
+        drop(tx.send((same.result().err(), same.cancel(), client.tasks().err())));
+    });
+    let (result, cancel, tasks) = rx.recv_timeout(SOON).unwrap();
+    for e in [result, cancel.err(), tasks] {
+        assert!(matches!(e, Some(Error::Offline(_))), "{e:?}");
+    }
+    assert_eq!(task.info().unwrap().state, TaskState::Running);
+}
+
+/// Two places of an app that found the same task again, each by itself.
+#[test]
+fn everyone_who_follows_a_task_hears_of_it() {
+    let d = TestDaemon::start("both");
+    let go = held(&d);
+    let id = d.client("app").run("count").unwrap().id().to_string();
+    let c = d.client("app");
+    let (one, two) = (c.task(&id), c.task(&id));
+    let told = [read(&one), read(&two)];
+    assert!(wait(|| told.iter().all(|t| !t.lock().unwrap().is_empty())));
+    go.send(()).unwrap();
+    let all = |t: &Told| t.lock().unwrap().last().unwrap().0 == "one two";
+    assert!(wait(|| told.iter().all(all)));
+}
+
 /// What it starts is as strange to the user as itself.
 #[test]
 fn a_process_of_a_test_has_nothing_of_the_users() {

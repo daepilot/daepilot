@@ -12,6 +12,7 @@ use daepilot_protocol::{CLOSE_STOPPED, ErrorKind, Failure, Grant, PROTOCOL, Proc
 use semver::Version;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::io::{BufReader, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
@@ -65,6 +66,22 @@ pub fn until(max: Duration) -> Instant {
     Instant::now() + max.min(YEARS)
 }
 
+thread_local! {
+    /// this thread reads a connection, and is in a callback when it comes by here
+    static READS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// A callback can't wait for the daemon: it holds up what it would wait for. Nor when that connection has ended: the
+/// next one waits for what the callback holds.
+pub fn may_wait(what: &str) -> Result<(), Error> {
+    if !READS.get() {
+        return Ok(());
+    }
+    Err(Error::Offline(format!(
+        "{what} asked for in a callback, where its answer can't be read"
+    )))
+}
+
 type Answer = Result<Value, Failure>;
 /// Runs on the reading thread, before anything that came after the answer is looked at.
 type Take = Box<dyn FnOnce(Answer) + Send>;
@@ -75,7 +92,6 @@ pub struct Conn {
     /// who takes the answers that are still to come; None once the connection has ended
     waiting: Mutex<Option<HashMap<u64, Take>>>,
     next: AtomicU64,
-    reader: OnceLock<ThreadId>,
     /// the daemon ended it to make room for a newer one: new things it hadn't answered weren't done
     room: AtomicBool,
     /// told once it has ended
@@ -143,7 +159,7 @@ impl Conn {
         max: Duration,
         take: impl FnOnce(Value) -> T + Send + 'static,
     ) -> Result<T, Error> {
-        self.may_wait(method)?;
+        may_wait(method)?;
         let (tx, rx) = mpsc::channel();
         let id = self.ask(method, params, move |answer| {
             let _ = tx.send(answer.map(take));
@@ -156,15 +172,6 @@ impl Conn {
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => Err(Error::Lost),
         }
-    }
-
-    pub fn may_wait(&self, method: &str) -> Result<(), Error> {
-        if self.reader.get() != Some(&thread::current().id()) {
-            return Ok(());
-        }
-        Err(Error::Offline(format!(
-            "{method} asked for in a callback, where its answer can't be read"
-        )))
     }
 
     fn alive(&self) -> bool {
@@ -443,11 +450,11 @@ impl Inner {
         max: Duration,
         take: impl Fn(Value) -> Value + Clone + Send + 'static,
     ) -> Result<T, Error> {
+        may_wait(method)?;
         let until = Instant::now() + PATIENCE;
         let mut tries = 0;
         let answer = loop {
             let conn = self.live_soon(method, until)?;
-            conn.may_wait(method)?;
             let answer = conn.call_with(method, params.clone(), max, take.clone());
             let again = match &answer {
                 Err(Error::Refused(f)) => f.kind == ErrorKind::Draining,
@@ -510,6 +517,7 @@ impl Inner {
         if self.conn().is_some() {
             return Ok(());
         }
+        may_wait("a connection")?;
         let until = until(max);
         let mut state = lock(&self.state);
         // what an earlier try came upon may be over: another one now, unless one is on its way
@@ -890,13 +898,12 @@ impl Inner {
             stream: Mutex::new(stream),
             waiting: Mutex::new(Some(HashMap::new())),
             next: AtomicU64::new(1),
-            reader: OnceLock::new(),
             room: AtomicBool::new(false),
             over,
         });
         let (me, c) = (self.clone(), conn.clone());
         thread::spawn(move || {
-            let _ = c.reader.set(thread::current().id());
+            READS.set(true);
             let _end = ShutOnDrop(&c);
             me.read(&c, reader, kept);
         });

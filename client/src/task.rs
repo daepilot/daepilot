@@ -1,6 +1,6 @@
 //! Tasks: what the user's agent is given to do. Followed by id, over lost connections and restarts of the app too.
 
-use crate::link::{Conn, Inner, lock, until};
+use crate::link::{Conn, Inner, lock, may_wait, until};
 use crate::{Error, WAIT};
 use daepilot_protocol::{self as protocol, ErrorKind, Failure};
 use serde::Deserialize;
@@ -62,15 +62,15 @@ impl Task {
     /// Waits for its end for at most `max`. None: it isn't over yet.
     pub fn wait(&self, max: Duration) -> Result<Option<protocol::Task>, Error> {
         let until = until(max);
-        let conn = self.inner.conn();
         let mut end = lock(&self.known.end);
         if !matches!(&*end, Some(Ok(_))) {
             *end = None;
             drop(end);
+            may_wait("a task's end")?;
+            // before the connection is looked for: one that comes up in between asks for those that are followed
             self.inner.tasks.follow(&self.known);
             // its end may be long past, or it may not be there at all
-            if let Some(conn) = conn {
-                conn.may_wait("a task's end")?;
+            if let Some(conn) = self.inner.conn() {
                 self.inner.tasks.look(&conn, &self.known);
             }
             end = lock(&self.known.end);
@@ -254,7 +254,13 @@ impl Known {
     fn over(&self, all: &Tasks, end: Result<protocol::Task, Failure>) {
         *lock(&self.end) = Some(end);
         self.ended.notify_all();
-        lock(&all.0).remove(&self.id);
+        let mut all = lock(&all.0);
+        if let Some(same) = all.get_mut(&self.id) {
+            same.retain(|k| !std::ptr::eq(&**k, self));
+            if same.is_empty() {
+                all.remove(&self.id);
+            }
+        }
     }
 
     fn wrote(&self, at: u64, text: &str) -> bool {
@@ -266,14 +272,14 @@ impl Known {
     }
 }
 
-/// The tasks somebody here follows, by id.
+/// The tasks somebody here follows, by id. Several of one, when it was found again in several places before any of them
+/// followed it.
 #[derive(Clone, Default)]
-pub struct Tasks(Arc<Mutex<HashMap<String, Arc<Known>>>>);
+pub struct Tasks(Arc<Mutex<HashMap<String, Vec<Arc<Known>>>>>);
 
 impl Tasks {
     pub fn known(&self, id: &str) -> Arc<Known> {
-        let known = lock(&self.0).get(id).cloned();
-        known.unwrap_or_else(|| {
+        self.of(id).pop().unwrap_or_else(|| {
             Arc::new(Known {
                 id: id.into(),
                 written: Mutex::default(),
@@ -285,6 +291,10 @@ impl Tasks {
         })
     }
 
+    fn of(&self, id: &str) -> Vec<Arc<Known>> {
+        lock(&self.0).get(id).cloned().unwrap_or_default()
+    }
+
     /// A task the daemon just made.
     pub fn new_one(&self, task: &protocol::Task) {
         let known = self.known(&task.id);
@@ -293,7 +303,11 @@ impl Tasks {
     }
 
     fn follow(&self, known: &Arc<Known>) {
-        lock(&self.0).insert(known.id.clone(), known.clone());
+        let mut all = lock(&self.0);
+        let same = all.entry(known.id.clone()).or_default();
+        if !same.iter().any(|k| Arc::ptr_eq(k, known)) {
+            same.push(known.clone());
+        }
     }
 
     /// Asks how it stands, without waiting for it.
@@ -319,7 +333,7 @@ impl Tasks {
 
     /// There is a new connection: what was written or ended meanwhile was told to nobody.
     pub fn back(&self, conn: &Conn) {
-        let all: Vec<_> = lock(&self.0).values().cloned().collect();
+        let all: Vec<_> = lock(&self.0).values().flatten().cloned().collect();
         for known in all {
             // (what was asked on the last one has no answer any more)
             known.looking.store(false, Ordering::SeqCst);
@@ -328,21 +342,22 @@ impl Tasks {
     }
 
     pub fn event(&self, conn: &Conn, method: &str, params: &Value) {
-        let known = |id: &Value| lock(&self.0).get(id.as_str()?).cloned();
+        let known = |id: &Value| self.of(id.as_str().unwrap_or(""));
         match method {
             "task.changed" => {
-                if let Some(known) = known(&params["task"]["id"])
-                    && let Ok(one) = One::deserialize(params)
-                {
-                    known.told(self, &one.task);
+                for known in known(&params["task"]["id"]) {
+                    if let Ok(one) = One::deserialize(params) {
+                        known.told(self, &one.task);
+                    }
                 }
             }
             "task.text" => {
-                if let Some(known) = known(&params["id"])
-                    && let (Some(at), Some(text)) = (params["at"].as_u64(), params["text"].as_str())
-                    && !known.wrote(at, text)
-                {
-                    self.look(conn, &known);
+                for known in known(&params["id"]) {
+                    if let (Some(at), Some(text)) = (params["at"].as_u64(), params["text"].as_str())
+                        && !known.wrote(at, text)
+                    {
+                        self.look(conn, &known);
+                    }
                 }
             }
             _ => {}
