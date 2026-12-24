@@ -660,7 +660,16 @@ fn ask(
         text: wants(grants, korean),
         detail,
     };
-    let yes = catch_unwind(AssertUnwindSafe(|| server.consent.ask(&q, still))).unwrap_or(false);
+    // by program: it can give itself any id and name. Looked at again when its turn comes, after its other questions
+    let enough = || server.noes.enough(exe);
+    if enough() {
+        return Err(server.consent.denied());
+    }
+    let may = || still() && !enough();
+    let yes = catch_unwind(AssertUnwindSafe(|| server.consent.ask(&q, &may))).unwrap_or(false);
+    if yes || !enough() && still() && server.consent.cannot().is_none() {
+        server.noes.heard(exe, yes);
+    }
     let said = if yes { "allowed" } else { "denied" };
     files::log(
         &server.home,

@@ -16,6 +16,7 @@ mod run;
 mod tree;
 
 use crate::autostart::{Part, System};
+use crate::consent::Noes;
 use crate::module::*;
 use crate::safe;
 use crate::server::{files, lock};
@@ -208,6 +209,8 @@ pub struct Extensions {
     times: Times,
     state: Mutex<State>,
     login: Part,
+    /// apps the person didn't let install
+    noes: Noes,
     /// the daemon starts when the user logs in: as it was when somebody last looked, which may take a while
     at_login: AtomicBool,
     looked: Mutex<Instant>,
@@ -287,6 +290,7 @@ impl Extensions {
         }
         Arc::new_cyclic(|me| Extensions {
             me: me.clone(),
+            noes: Noes::default(),
             login: Part::new("extensions", &ctx.home, login),
             at_login: AtomicBool::default(),
             looked: Mutex::new(Instant::now()),

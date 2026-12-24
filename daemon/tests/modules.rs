@@ -377,6 +377,23 @@ fn nobody_keeps_what_was_taken_away() {
     assert!(other.call("fake.echo", json!(1)).is_ok());
 }
 
+/// Under other ids and names, too: it's the same program.
+#[test]
+fn who_hears_no_again_and_again_is_not_asked_about_for_a_while() {
+    let t = start(Limits::default());
+    t.consent.no.store(true, Ordering::SeqCst);
+    let asks = |app: &str| {
+        let mut c = t.home.connect();
+        let params = t.home.register_params(app, json!(["process"]));
+        c.call("app.register", params).unwrap_err()
+    };
+    let asked = || t.consent.asked.lock().unwrap().len();
+    for (n, app) in ["a", "b", "a", "c", "d"].into_iter().enumerate() {
+        assert_eq!(asks(app), "consent_denied");
+        assert_eq!(asked(), (n + 1).min(3));
+    }
+}
+
 #[test]
 fn forget_reaches_every_module() {
     let t = start(Limits::default());

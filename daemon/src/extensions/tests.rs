@@ -334,6 +334,20 @@ fn nothing_is_installed_without_a_yes() {
 }
 
 #[test]
+fn an_app_that_hears_no_again_and_again_waits() {
+    let s = Scene::new(FAST);
+    let folder = s.folder(json!({}));
+    *s.w.person.yes.lock().unwrap() = Some(false);
+    for n in 1..6 {
+        assert_eq!(s.install(&app("a"), &folder), Err(ErrorKind::ConsentDenied));
+        assert_eq!(s.w.asked(), n.min(3));
+    }
+    // another app isn't that one
+    s.install(&app("b"), &folder).unwrap_err();
+    assert_eq!(s.w.asked(), 4);
+}
+
+#[test]
 fn never_more_grants_than_the_app() {
     let s = Scene::new(FAST);
     let folder = s.folder(json!({ "grants": ["run", "process"], "autostart": false }));

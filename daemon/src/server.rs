@@ -12,6 +12,7 @@ mod questions;
 mod rpc;
 pub mod ws;
 
+use crate::consent::Noes;
 use crate::module::{Accept, Consent, Ctx, DeviceGate, ExtensionGate, Kind, Module, Opens, Way};
 use crate::safe;
 use daepilot_protocol::{ErrorKind, Failure, Grant, PROTOCOL};
@@ -119,6 +120,8 @@ pub(crate) struct Server {
     questions: questions::Questions,
     /// connections that haven't said `hello`, by `Way`
     strangers: [AtomicUsize; 4],
+    /// programs the user didn't let register
+    noes: Noes,
     /// refusals of strangers from the network that were logged, and since when
     refusals: Mutex<(Instant, usize)>,
     /// `daemon.stop` was called: stops once it's answered
@@ -409,6 +412,7 @@ pub fn serve(home: &Path, options: Options) -> Result<Daemon, Refused> {
             once: AtomicUsize::new(0),
             questions: Default::default(),
             strangers: Default::default(),
+            noes: Noes::default(),
             refusals: Mutex::new((Instant::now(), 0)),
             stop_asked: AtomicBool::new(false),
             drain_asked: AtomicBool::new(false),

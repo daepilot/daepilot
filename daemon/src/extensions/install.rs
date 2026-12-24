@@ -138,11 +138,16 @@ impl Extensions {
             safe::visible(&from.display().to_string())
         );
         let still = || !self.lock().stopped && self.ctx.out.is_open(who.conn);
-        let yes = self
-            .ctx
-            .consent
-            .ask(&Question { app, text, detail }, &still)
-            && still();
+        if self.noes.enough(&who.app) {
+            return Err(self.ctx.consent.denied());
+        }
+        let question = Question { app, text, detail };
+        let yes = self.ctx.consent.ask(&question, &still);
+        let there = still();
+        if there && self.ctx.consent.cannot().is_none() {
+            self.noes.heard(&who.app, yes);
+        }
+        let yes = yes && there;
         if !yes {
             return Err(self.ctx.consent.denied());
         }

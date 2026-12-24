@@ -1,16 +1,24 @@
 //! Asks the person at this computer in a system dialog, which no app can answer.
 //!
-//! What a dialog shows comes from apps, so it's cleaned here and never becomes part of a script or of markup.
+//! What a dialog shows comes from apps, so it's cleaned here and never becomes part of a script or of markup. An app
+//! can't have a click meant for one dialog answer the next, or ask until the person gives in.
 
 use crate::module::{Consent, Question};
 use crate::safe;
 use crate::server::{files, lock};
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Condvar, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const LOOK: Duration = Duration::from_millis(200);
+/// Between two dialogs. The next one is in the same place: the second half of a double click, or a click on one whose
+/// app just left, would answer it.
+const PAUSE: Duration = Duration::from_millis(700);
+/// After this many noes who asks waits this long: some app may ask over and over.
+const NOES: usize = 3;
+const LATER: Duration = Duration::from_secs(5 * 60);
 const TEXT_MAX: usize = 1700;
 const LINES_MAX: usize = 25;
 
@@ -20,13 +28,21 @@ type Show = fn(text: &str, still: &dyn Fn() -> bool) -> bool;
 /// The real one: a dialog of the system, one at a time.
 pub struct Dialogs {
     show: Show,
-    up: Mutex<bool>,
+    pause: Duration,
+    up: Mutex<Up>,
     free: Condvar,
+}
+
+#[derive(Default)]
+struct Up {
+    is: bool,
+    /// when the last one went
+    went: Option<Instant>,
 }
 
 impl Default for Dialogs {
     fn default() -> Dialogs {
-        Dialogs::with(show)
+        Dialogs::with(show, PAUSE)
     }
 }
 
@@ -35,16 +51,20 @@ struct Turn<'a>(&'a Dialogs);
 
 impl Drop for Turn<'_> {
     fn drop(&mut self) {
-        *lock(&self.0.up) = false;
+        *lock(&self.0.up) = Up {
+            is: false,
+            went: Some(Instant::now()),
+        };
         self.0.free.notify_one();
     }
 }
 
 impl Dialogs {
-    fn with(show: Show) -> Dialogs {
+    fn with(show: Show, pause: Duration) -> Dialogs {
         Dialogs {
             show,
-            up: Mutex::new(false),
+            pause,
+            up: Mutex::default(),
             free: Condvar::new(),
         }
     }
@@ -54,12 +74,18 @@ impl Dialogs {
             let up = lock(&self.up);
             let (mut up, _) = self
                 .free
-                .wait_timeout_while(up, LOOK, |up| *up)
+                .wait_timeout_while(up, LOOK, |up| up.is)
                 .unwrap_or_else(|e| e.into_inner());
-            if !*up {
-                *up = true;
+            if up.is {
+                continue;
+            }
+            let since = up.went.map_or(self.pause, |at| at.elapsed());
+            if since >= self.pause {
+                up.is = true;
                 return Some(Turn(self));
             }
+            drop(up);
+            std::thread::sleep((self.pause - since).min(LOOK));
         }
         None
     }
@@ -83,6 +109,30 @@ impl Consent for Dialogs {
 
     fn browse(&self, url: &str) -> Result<(), String> {
         crate::browser::open(url)
+    }
+}
+
+/// Who heard a no lately, and how often.
+#[derive(Default)]
+pub struct Noes(Mutex<HashMap<String, (usize, Instant)>>);
+
+impl Noes {
+    /// Whether `who` isn't to be asked about now.
+    pub fn enough(&self, who: &str) -> bool {
+        let mut all = lock(&self.0);
+        all.retain(|_, (_, at)| at.elapsed() < LATER);
+        all.get(who).is_some_and(|(n, _)| *n >= NOES)
+    }
+
+    /// What the person said. A yes makes up for the noes.
+    pub fn heard(&self, who: &str, yes: bool) {
+        let mut all = lock(&self.0);
+        if yes {
+            all.remove(who);
+        } else {
+            let had = all.get(who).map_or(0, |(n, _)| *n);
+            all.insert(who.into(), (had + 1, Instant::now()));
+        }
     }
 }
 
@@ -531,12 +581,15 @@ mod tests {
 
     #[test]
     fn one_dialog_at_a_time() {
-        let d = Arc::new(Dialogs::with(|_, _| {
-            MOST.fetch_max(UP.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
-            std::thread::sleep(Duration::from_millis(10));
-            UP.fetch_sub(1, Ordering::SeqCst);
-            true
-        }));
+        let d = Arc::new(Dialogs::with(
+            |_, _| {
+                MOST.fetch_max(UP.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(10));
+                UP.fetch_sub(1, Ordering::SeqCst);
+                true
+            },
+            Duration::ZERO,
+        ));
         let all: Vec<_> = (0..8)
             .map(|_| {
                 let d = d.clone();
@@ -548,21 +601,31 @@ mod tests {
     }
 
     #[test]
+    fn the_next_dialog_does_not_take_the_last_ones_click() {
+        let d = Dialogs::default();
+        let d = Dialogs::with(|_, _| true, d.pause);
+        assert!(d.ask(&q("a", "b", ""), &|| true));
+        let went = std::time::Instant::now();
+        assert!(d.ask(&q("a", "b", ""), &|| true));
+        assert!(went.elapsed() > Duration::from_millis(500));
+    }
+
+    #[test]
     fn nobody_waiting_is_a_no() {
-        let d = Dialogs::with(|_, _| true);
+        let d = Dialogs::with(|_, _| true, Duration::ZERO);
         assert!(!d.ask(&q("a", "b", ""), &|| false));
-        *lock(&d.up) = true;
+        lock(&d.up).is = true;
         let left = AtomicUsize::new(2);
         let still = || left.fetch_sub(1, Ordering::SeqCst) > 0;
         assert!(!d.ask(&q("a", "b", ""), &still));
         // a dialog that breaks lets the next one up
-        let d = Dialogs::with(|_, _| panic!("as expected in this test"));
+        let d = Dialogs::with(|_, _| panic!("as expected in this test"), Duration::ZERO);
         assert!(
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(
                 || d.ask(&q("a", "b", ""), &|| true)
             ))
             .is_err()
         );
-        assert!(!*lock(&d.up));
+        assert!(!lock(&d.up).is);
     }
 }
