@@ -536,6 +536,7 @@ fn a_file_answers_only_in_a_home_of_its_own() {
         ended = daemon.try_wait().unwrap();
     }
     let _ = daemon.kill();
+    let _ = daemon.wait();
     assert!(ended.is_some_and(|s| !s.success()), "it runs");
 }
 
