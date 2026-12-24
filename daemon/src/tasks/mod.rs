@@ -46,6 +46,8 @@ const WAITING_MAX: usize = 200;
 const WAITING_BYTES: usize = 32 * 1024 * 1024;
 /// A system prompt stays with its task for as long as that is kept.
 const SYSTEM_MAX: usize = 256 * 1024;
+/// In characters: a mark, not a place to keep things.
+const LABEL_MAX: usize = 200;
 /// Ended tasks kept per app, and for how long.
 const KEPT_MAX: usize = 200;
 const KEPT_MS: u64 = 30 * 24 * 60 * 60 * 1000;
@@ -102,12 +104,26 @@ struct Entry {
     asked: usize,
     /// the task whose conversation it goes on with
     continues: Option<String>,
+    /// it goes before its app's others
+    first: bool,
     /// while it is queued
     job: Option<Box<Job>>,
     run: Arc<Run>,
 }
 
 impl State {
+    /// Puts a task behind all others, or, when it is a `first` one, before those of its app that aren't. For the other
+    /// apps it makes no difference.
+    fn wait(&mut self, id: &str) {
+        let me = &self.entries[id];
+        let after = |q: &String| {
+            let e = self.entries.get(q);
+            e.is_some_and(|e| me.first && !e.first && e.record.app == me.record.app)
+        };
+        let at = self.queue.iter().position(after);
+        self.queue.insert(at.unwrap_or(self.queue.len()), id.into());
+    }
+
     /// The task whose turn it is: of the app that has the fewest at work, and among those of the one that waited longest
     /// since its last turn. An extension is an app of its own here.
     fn next(&mut self) -> Option<String> {
@@ -204,6 +220,7 @@ impl Tasks {
                 order: state.count,
                 asked: 0,
                 continues: None,
+                first: false,
                 job: None,
                 run,
             };
@@ -344,6 +361,9 @@ impl Tasks {
         if system > SYSTEM_MAX {
             return Err(Failure::invalid("system: longer than 256 KB"));
         }
+        if ask.label.iter().flat_map(|l| l.chars()).count() > LABEL_MAX {
+            return Err(Failure::invalid("label: longer than 200 characters"));
+        }
         let schema = ask.schema.as_ref().map_or(0, |s| s.to_string().len());
         let asked = ask.prompt.len() + system + schema;
         // before anything is made of it, and again once it is added
@@ -422,6 +442,7 @@ impl Tasks {
         st.count += 1;
         let task = Task {
             id: id.clone(),
+            label: ask.label,
             agent: agent.into(),
             state: TaskState::Queued,
             created_at: now(),
@@ -440,12 +461,13 @@ impl Tasks {
             order: st.count,
             asked,
             continues: ask.continues,
+            first: ask.first,
             job: Some(job),
             run: Run::new(&who.app, &id, self.out.clone(), self.approver.clone()),
         };
         self.tell(&entry);
         st.entries.insert(id.clone(), entry);
-        st.queue.push_back(id.clone());
+        st.wait(&id);
         self.pump(&mut st);
         self.prune(&mut st, &who.app);
         Ok(st.entries[&id].task())

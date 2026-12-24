@@ -26,6 +26,34 @@ test("text without a schema", async () => {
   assert.equal(await task.result(), "hello");
 });
 
+test("the states of a task, and of all", async () => {
+  const all: string[] = [];
+  daepilot.onTask((task) => all.push(`${task.label} ${task.state}`));
+  const task = await daepilot.run("hi", { label: "part 1", first: true });
+  const { params } = daemon.seen.find((s) => s.method === "task.run")!;
+  assert.deepEqual(params, { prompt: "hi", label: "part 1", first: true });
+  assert.equal((await daepilot.tasks())[0]!.label, "part 1");
+  const states: string[] = [];
+  const later: string[] = [];
+  const stop = task.onState((state) => states.push(state));
+  daepilot.task(task.id).onState((state) => later.push(state));
+  await waitFor(() => states.length && later.length);
+  // changes that nobody heard of are asked for
+  daemon.drop();
+  daemon.tasks.get(task.id)!.info.state = "queued";
+  await waitFor(() => daepilot.state !== "connected");
+  await daepilot.status();
+  daemon.changeTask(task.id, { state: "running" });
+  daemon.finishTask(task.id, { text: "x" });
+  await waitFor(() => later.length === 2);
+  assert.deepEqual([states, later], [["running", "done"], ["running", "done"]]);
+  assert.deepEqual(all, ["part 1 running", "part 1 done"]);
+  stop();
+  task.onState((state) => states.push(state));
+  await waitFor(() => states.length === 3);
+  assert.equal(states[2], "done");
+});
+
 test("mistakes that TypeScript would find", async () => {
   const run = (options: object) => daepilot.run("x", options);
   const wrong: [() => Promise<unknown>, RegExp][] = [

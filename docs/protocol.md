@@ -182,6 +182,8 @@ Events, to attached connections:
 - An ended task's answer is kept 30 days, at most 200 per app. One that a queued or running task continues stays until that has ended.
 - Tasks go on when the app is closed. At most 4 run at a time over all apps; the rest are queued. A place that gets free goes to the app with the fewest running, then to the one whose last turn is longest ago. A device counts as its app, an extension as itself.
 - An app may have 200 tasks and 32 MB of prompts and schemas that aren't done yet; one more is `invalid`. `system` is at most 256 KB.
+- `label`: the app's own word for a task, at most 200 characters, given back in `Task`. The agent isn't told, and `task.all` doesn't have it.
+- `first`: before the app's other queued tasks, behind those that are `first` too. It changes nothing for other apps.
 - A task that was running when the daemon stopped is `failed` with `interrupted`.
 - `error.kind`: `agent_missing`, `agent_login`, `agent_limit`, `agent_failed`, `bad_answer`, `interrupted`; `unsupported` or `consent_denied` when an agent became less strict while the task waited.
 - The daemon runs the user's own command line agent, unchanged, and never reads its login.

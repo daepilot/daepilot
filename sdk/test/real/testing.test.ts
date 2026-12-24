@@ -97,7 +97,7 @@ test("agents of each kind: what they are asked, what they answer, and what they 
   for (const agent of ["claude", "copilot", "droid"]) {
     const how = { agent, loose: true };
     turns.length = 0;
-    const first = await daepilot.run("hi you", { ...how, model: "big" });
+    const first = await daepilot.run("hi you", { ...how, model: "big", label: "not for the agent" });
     assert.equal(await first.result(), "hi you");
     assert.equal(await answer(daepilot, "and", { ...how, continue: first.id }), "and");
     assert.deepEqual(await (await daepilot.run("list", { ...how, schema })).result(), ["a", "b"]);

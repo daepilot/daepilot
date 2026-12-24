@@ -364,6 +364,7 @@ export class FakeDaemon {
         if (this.draining) throw new Refusal("draining");
         const info: TaskInfo = {
           id: `t${++this.#ids}`,
+          label: params.label ?? null,
           agent: params.agent ?? "claude",
           state: "running",
           createdAt: Date.now(),

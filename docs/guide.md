@@ -255,6 +255,24 @@ try {
 - `task.cancel()` ends one. So does aborting the `signal` you gave to `run`, also while `run` is still waiting: then the task never begins, or is cancelled at once.
 - A task doesn't outlive the computer, or the daemon: it is then `failed`, with `interrupted`.
 
+With many tasks, such as the parts of a book:
+
+```ts many part
+const parts = ["one", "two", "three"];
+daepilot.onTask((task) => show(task.label, task.state));
+for (const [i, part] of parts.entries()) await daepilot.run(`Summarize: ${part}`, { label: `part ${i}` });
+
+const question = await daepilot.run("What is a lighthouse?", { first: true });
+question.onState((state) => show("question", state));
+await question.result();
+```
+
+- `label` is your own mark, at most 200 characters, that comes back in `tasks()` and `onTask`. Look there for it when `run` was cut off or your app crashed: the task may have begun, though you never got its id.
+- `first` puts a task before your app's others that wait: for what the user is looking at. It still waits for one of the four places.
+- `onTask` hears of all of your app's tasks, also of those that a phone gave. After a lost connection ask `tasks()` for what it missed.
+- Await each `run` when the order matters. Those called at once are queued in any order.
+- An app may have 200 tasks and 32 MB of prompts that aren't done; one more is `invalid`. One prompt is at most 16 MB, and an agent takes far less than that.
+
 When the daemon restarts or was updated, the connection comes back by itself. What you ask meanwhile waits, up to a minute. `daepilot.onState` tells you, if you want to show it. After the state `ended` it doesn't come back: call `connect` again when the user wants something.
 
 The user may also not want it to come back. Then the state stays `connecting`, what waits fails after a few seconds, and the `reason` of the error says what they did:

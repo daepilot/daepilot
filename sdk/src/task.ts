@@ -1,10 +1,10 @@
 import { DaepilotError } from "./error.ts";
 import type { Link } from "./link.ts";
-import { callback, quiet } from "./listeners.ts";
+import { callback, Listeners, quiet } from "./listeners.ts";
 import { check, invalid } from "./options.ts";
 import { fromWire } from "./socket.ts";
 import { cancellable } from "./sleep.ts";
-import type { TaskInfo } from "./wire.ts";
+import type { TaskInfo, TaskState } from "./wire.ts";
 
 const WAIT_MS = 60_000;
 /** The daemon refuses more than 256 slow requests of a connection at once: this many short ones, and as many waits. */
@@ -52,6 +52,13 @@ export interface RunOptions {
    * `run` waits for that; a no is `consent_denied`.
    */
   loose?: boolean;
+  /**
+   * Your own mark on it, at most 200 characters: it comes back in `TaskInfo`, so you know the task by it in `tasks()`.
+   * The agent isn't told.
+   */
+  label?: string;
+  /** Before your app's other tasks that wait, for what the user is waiting for. One that runs isn't interrupted. */
+  first?: boolean;
   /** Cancels the task when it is aborted. `run`, if it is still waiting, or else `result` fails with `cancelled`. */
   signal?: AbortSignal;
 }
@@ -63,6 +70,8 @@ const OPTIONS: Record<keyof RunOptions | "schema", true> = {
   folder: true,
   continue: true,
   loose: true,
+  label: true,
+  first: true,
   signal: true,
   schema: true,
 };
@@ -131,6 +140,8 @@ export class Task<T = string> {
   /** The answer as far as it is known. */
   #text = "";
   #readers = new Set<Reader>();
+  #state: TaskState | undefined;
+  #onState = new Listeners<[state: TaskState]>();
   #final: TaskInfo | undefined;
   #finish!: (task: TaskInfo) => void;
   /** Told by an event, maybe before its turn to wait comes. */
@@ -170,6 +181,21 @@ export class Task<T = string> {
       this.#wait().catch(() => {});
     }
     return () => void this.#readers.delete(reader);
+  }
+
+  /** How it stands, now and after each change: `queued` while others are before it, `running`, and how it ended. */
+  onState(listener: (state: TaskState) => void): () => void {
+    let told: TaskState | undefined;
+    const tell = (state: TaskState) => {
+      if (state !== told) listener((told = state));
+    };
+    const stop = this.#onState.add(tell);
+    if (this.#state) queueMicrotask(() => callback(() => tell(this.#state!)));
+    if (!this.#final) {
+      this._look();
+      this.#wait().catch(() => {});
+    }
+    return stop;
   }
 
   cancel(): Promise<void> {
@@ -222,6 +248,7 @@ export class Task<T = string> {
     const old = !hasEnded(task) && this.#text.startsWith(task.text ?? "");
     if (task.text != null && !old) this.#replace(task.text);
     this.#deliver();
+    this.#moved(task.state);
     if (!hasEnded(task)) return;
     this.#final = task;
     this.#finish(task);
@@ -230,9 +257,16 @@ export class Task<T = string> {
     if (!live.get(this.id)?.size) live.delete(this.id);
   }
 
-  /** @internal Asks for what is written so far, if somebody reads it. */
+  /** An answer may be from before the last event: it never goes back. */
+  #moved(state: TaskState): void {
+    if (state === this.#state || (state === "queued" && this.#state)) return;
+    this.#state = state;
+    this.#onState.emit(state);
+  }
+
+  /** @internal Asks how it stands, if somebody wants to know. */
   _look(): void {
-    if (this.#final || !this.#readers.size) return;
+    if (this.#final || !(this.#readers.size || this.#onState.size)) return;
     this.#lookAgain = this.#looking;
     if (this.#looking) return;
     this.#looking = true;

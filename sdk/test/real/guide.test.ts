@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { after, afterEach, beforeEach, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
-import { DaepilotError } from "../../src/index.ts";
+import { connect, DaepilotError } from "../../src/index.ts";
 import { startTestDaemon, type ScriptedAgent, type TestDaemon } from "../../src/testing.ts";
 import { blocks, code } from "../guide.ts";
 import { program, Relay, unready, until } from "./site.ts";
@@ -137,6 +137,27 @@ describe("the code in docs/guide.md, run", { skip: unready }, () => {
     assert.equal((await second.ended)[0], 0, second.err);
     assert.equal(second.out, "Once upon a time\n");
     assert.equal(turns, 1);
+  });
+
+  test("many: the question goes before the parts that wait", async () => {
+    const order: string[] = [];
+    let go = () => {};
+    const wait = new Promise<void>((done) => (go = done));
+    answers(async ({ prompt }) => {
+      order.push(prompt);
+      if (prompt.startsWith("fill")) await wait;
+      return "x";
+    });
+    const filler = await connect({ app: "filler", name: "Filler" });
+    cleanup.push(() => filler.close());
+    for (let i = 0; i < 4; i++) await filler.run(`fill ${i}`);
+    const app = start("many");
+    await until(() => app.out.includes('["question","queued"]') || app.child.exitCode !== null);
+    go();
+    assert.equal((await app.ended)[0], 0, app.err);
+    assert.equal(order[4], "What is a lighthouse?");
+    assert.match(app.out, /^\["part 0","queued"\]$/m);
+    assert.match(app.out, /^\["question","done"\]$/m);
   });
 
   test("process: a second copy of the app finds the server", async () => {

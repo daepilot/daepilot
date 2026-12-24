@@ -200,12 +200,21 @@ pub struct TaskRun {
     /// an agent that does this task only loosely will do; the user agrees to that once
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub loose: bool,
+    /// the app's own word for it, given back in `Task`; the agent isn't told
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// before the app's other tasks that wait
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub first: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Task {
     pub id: String,
+    /// what the app gave it
+    #[serde(default)]
+    pub label: Option<String>,
     pub agent: String,
     pub state: TaskState,
     pub created_at: u64,

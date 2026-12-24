@@ -62,6 +62,7 @@ export class Daepilot {
   #tasks: Tasks;
   #state: ConnectionState = "connecting";
   #onState = new Listeners<[state: ConnectionState, why?: DaepilotError]>();
+  #onTask = new Listeners<[task: TaskInfo]>();
 
   /** @internal */
   constructor(link: Link) {
@@ -88,7 +89,8 @@ export class Daepilot {
         case "process.exit":
           return this.process._exit(params);
         case "task.changed":
-          return this.#tasks.changed(params);
+          this.#tasks.changed(params);
+          return this.#onTask.emit(params.task);
         case "task.text":
           return this.#tasks.wrote(params);
         case "approval.requested":
@@ -137,6 +139,14 @@ export class Daepilot {
   /** This app's tasks, newest first. */
   tasks(): Promise<TaskInfo[]> {
     return this.#link.request("task.list", {}, ({ tasks }) => tasks);
+  }
+
+  /**
+   * Each change of state of any of this app's tasks, also of those that another copy of it or a phone gave. What
+   * changed while there was no connection isn't made up for: ask `tasks()` when it is there again.
+   */
+  onTask(listener: (task: TaskInfo) => void): () => void {
+    return this.#onTask.add(listener);
   }
 
   /** The agents daepilot knows, installed or not. */
