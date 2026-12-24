@@ -31,6 +31,12 @@ export interface TerminalSize {
   rows: number;
 }
 
+/**
+ * `exited`: by itself. `killed`: the app had it killed, or nobody was attached to it any more.
+ * `daemon`: the daemon was stopped.
+ */
+export type ProcessEnd = "exited" | "killed" | "daemon";
+
 export interface ProcessInfo {
   name: string;
   /** This run of it: a later process of the same name has another id. */
@@ -43,6 +49,8 @@ export interface ProcessInfo {
   startedAt: number;
   running: boolean;
   exitCode: number | null;
+  /** Why it ended. null: it runs. Missing: the daemon is older than this. */
+  end?: ProcessEnd | null;
   /** Nothing it started is left either; null: can't tell. */
   treeGone: boolean | null;
   attached: number;

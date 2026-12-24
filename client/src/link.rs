@@ -235,7 +235,15 @@ struct Track {
 }
 
 impl Track {
-    fn output(&self, stream: usize, at: u64, data: Vec<u8>) {
+    fn output(
+        &self,
+        Output {
+            stream,
+            at,
+            data,
+            size,
+        }: Output,
+    ) {
         let sink = &mut *lock(&self.sink);
         if stream >= sink.next.len() {
             sink.next.resize(stream.min(7) + 1, 0);
@@ -255,6 +263,7 @@ impl Track {
             stream,
             at: at + had as u64,
             data,
+            size,
         });
     }
 
@@ -761,8 +770,12 @@ impl Inner {
                     let data = B64
                         .decode(params["b64"].as_str().unwrap_or(""))
                         .unwrap_or_default();
-                    let stream = params["stream"].as_u64().unwrap_or(0) as usize;
-                    t.output(stream, params["at"].as_u64().unwrap_or(0), data);
+                    t.output(Output {
+                        stream: params["stream"].as_u64().unwrap_or(0) as usize,
+                        at: params["at"].as_u64().unwrap_or(0),
+                        data,
+                        size: serde_json::from_value(params["size"].clone()).ok(),
+                    });
                 }
             }
             "process.exit" => {
@@ -772,6 +785,7 @@ impl Inner {
                         Exit {
                             code: params["code"].as_i64(),
                             lost: false,
+                            end: serde_json::from_value(params["end"].clone()).ok(),
                         },
                     );
                 }
@@ -806,13 +820,7 @@ impl Inner {
     fn lose_all(&self) {
         let all: Vec<Arc<Track>> = lock(&self.tracks).values().cloned().collect();
         for t in all {
-            self.ended(
-                &t,
-                Exit {
-                    code: None,
-                    lost: true,
-                },
-            );
+            self.ended(&t, Exit::LOST);
         }
     }
 
@@ -889,20 +897,8 @@ impl Inner {
         match conn.call("process.open", params, START_WAIT) {
             Ok(v) if t.is(&v["process"]["id"]) => {}
             // gone from the daemon, or its name went to another
-            Ok(_) => self.ended(
-                t,
-                Exit {
-                    code: None,
-                    lost: true,
-                },
-            ),
-            Err(e) if e.kind() == Some(ErrorKind::NotFound) => self.ended(
-                t,
-                Exit {
-                    code: None,
-                    lost: true,
-                },
-            ),
+            Ok(_) => self.ended(t, Exit::LOST),
+            Err(e) if e.kind() == Some(ErrorKind::NotFound) => self.ended(t, Exit::LOST),
             // the connection went again: at the next one
             Err(_) => {}
         }

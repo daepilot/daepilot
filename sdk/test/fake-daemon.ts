@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { WebSocketServer } from "ws";
 import { VERSION } from "../src/version.ts";
-import type { AgentInfo, Approval, Choice, Grant, Invite, ProcessInfo, TaskInfo } from "../src/wire.ts";
+import type { AgentInfo, Approval, Choice, Grant, Invite, ProcessEnd, ProcessInfo, TaskInfo } from "../src/wire.ts";
 import { publicBytes, SealedEnd } from "./sealed-end.ts";
 
 class Refusal extends Error {
@@ -287,10 +287,10 @@ export class FakeDaemon {
     for (const conn of p.attached) this.#sendOutput(conn, p, stream, at);
   }
 
-  exit(name: string, code: number | null): void {
+  exit(name: string, code: number | null, end: ProcessEnd = "exited"): void {
     const p = this.process(name);
-    Object.assign(p.info, { running: false, exitCode: code });
-    for (const conn of p.attached) this.#send(conn, { method: "process.exit", params: { name, id: p.info.id, code } });
+    Object.assign(p.info, { running: false, exitCode: code, end });
+    for (const conn of p.attached) this.#send(conn, { method: "process.exit", params: { name, id: p.info.id, code, end } });
   }
 
   // --- the protocol ---
@@ -300,10 +300,11 @@ export class FakeDaemon {
   }
 
   #sendOutput(conn: Conn, p: FakeProcess, stream: number, from: number): void {
-    const { name, id, kept } = p.info;
+    const { name, id, kept, terminal } = p.info;
+    const size = terminal ?? undefined;
     for (let at = Math.max(from, kept[stream]![0]); at < kept[stream]![1]; at += 65536) {
       const b64 = p.written[stream]!.subarray(at, at + 65536).toString("base64");
-      this.#send(conn, { method: "process.output", params: { name, id, stream, at, b64 } });
+      this.#send(conn, { method: "process.output", params: { name, id, stream, at, b64, size } });
     }
   }
 
@@ -401,6 +402,7 @@ export class FakeDaemon {
           startedAt: Date.now(),
           running: true,
           exitCode: null,
+          end: null,
           treeGone: null,
           attached: 1,
           kept: params.terminal ? [[0, 0]] : [[0, 0], [0, 0]],
@@ -421,8 +423,8 @@ export class FakeDaemon {
           then(() => {
             p.info.kept.forEach((_, stream) => this.#sendOutput(conn, p, stream, params.from?.[stream] ?? 0));
             if (!p.info.running) {
-              const { name, id, exitCode } = p.info;
-              this.#send(conn, { method: "process.exit", params: { name, id, code: exitCode } });
+              const { name, id, exitCode, end } = p.info;
+              this.#send(conn, { method: "process.exit", params: { name, id, code: exitCode, end } });
             }
           });
           return { process: structuredClone(p.info) };

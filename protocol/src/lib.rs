@@ -149,12 +149,27 @@ pub struct Process {
     pub started_at: u64,
     pub running: bool,
     pub exit_code: Option<i64>,
+    /// why it ended; null = it runs, or a daemon from before this was told
+    #[serde(default)]
+    pub end: Option<End>,
     /// nothing it started is left either; null = can't tell
     pub tree_gone: Option<bool>,
     /// connections getting its output now
     pub attached: usize,
     /// per stream: the offset of the oldest byte still kept, and of the next byte
     pub kept: Vec<[u64; 2]>,
+}
+
+/// Why a process has ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum End {
+    /// by itself, or by somebody else's doing: the daemon had no part in it
+    Exited,
+    /// the app had it killed, or nobody was attached to it any more
+    Killed,
+    /// the daemon was stopped
+    Daemon,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

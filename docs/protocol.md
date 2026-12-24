@@ -153,8 +153,8 @@ An app's processes are its own. Another app's answer `not_found`, the same as on
 
 Events, to attached connections:
 
-- `process.output {name, id, stream, at, b64}`: `at` is the offset of the first byte. Sent at most every 16 ms, 64 KB at a time.
-- `process.exit {name, id, code}`: after the last output. When a name is used again, the last events of the process before may come after the answer to `start`: tell them apart by `id`.
+- `process.output {name, id, stream, at, b64, size}`: `at` is the offset of the first byte. Sent at most every 16 ms, 64 KB at a time. `size` (`{cols, rows}`, terminals only) is the size the terminal had for this piece, also when it is sent again later: who draws each piece at its size sees what was there. No piece spans two sizes.
+- `process.exit {name, id, code, end}`: after the last output. `end` says why, as in `Process`: `exited` by itself (`code` null: by a signal, on Linux and macOS), `killed` because the app asked for it or nobody was attached any more, `daemon` because the daemon was stopped. When the daemon stops, the exits come before it closes the connections; a daemon that crashed says nothing. When a name is used again, the last events of the process before may come after the answer to `start`: tell them apart by `id`.
 
 ## Tasks: `run`
 

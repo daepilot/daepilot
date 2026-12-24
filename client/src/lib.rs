@@ -20,7 +20,7 @@ pub use daepilot_protocol as protocol;
 pub use home::{DaemonInfo, binary, default_home, info as daemon_info};
 
 use daepilot_protocol::{
-    Approval, ApprovalAsk, Choice, ErrorKind, Failure, Grant, Process, ProcessStart,
+    Approval, ApprovalAsk, Choice, End, ErrorKind, Failure, Grant, Process, ProcessStart, Terminal,
 };
 use link::Inner;
 use serde::Serialize;
@@ -135,6 +135,17 @@ pub struct Output {
     /// the offset of its first byte. Past the end of the piece before: the daemon no longer had what was between.
     pub at: u64,
     pub data: Vec<u8>,
+    /// The size its terminal had. Drawn at that size, all of it reads as it did when it was written. None: no
+    /// terminal, or the daemon is older than this.
+    pub size: Option<Terminal>,
+}
+
+impl Exit {
+    pub(crate) const LOST: Exit = Exit {
+        code: None,
+        lost: true,
+        end: None,
+    };
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -143,6 +154,8 @@ pub struct Exit {
     pub code: Option<i64>,
     /// the daemon is gone, no longer knows the process, or was out of reach for `Options::lost_after`
     pub lost: bool,
+    /// why it ended. None: `lost`, or the daemon is older than this
+    pub end: Option<End>,
 }
 
 /// Where `open` starts.

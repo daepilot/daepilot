@@ -3,7 +3,7 @@ import { DaepilotError, hasKind } from "./error.ts";
 import type { Link } from "./link.ts";
 import { Listeners, quiet } from "./listeners.ts";
 import { Utf8 } from "./utf8.ts";
-import type { ProcessInfo, TerminalSize } from "./wire.ts";
+import type { ProcessEnd, ProcessInfo, TerminalSize } from "./wire.ts";
 
 /** Output that came before anyone listened: at most this much is held. */
 const HELD_BYTES = 8 * 1024 * 1024;
@@ -32,6 +32,11 @@ export interface Output {
   stream: number;
   /** Offset of the first byte. A jump: the daemon no longer had what came before. */
   at: number;
+  /**
+   * The size the terminal had. Drawn at that size, all of it reads as it did when it was written. Missing: no terminal,
+   * or the daemon is older than this.
+   */
+  size?: TerminalSize;
 }
 
 interface Piece extends Output {
@@ -48,9 +53,9 @@ export class Process {
   #next: number[];
   #held: Piece[] = [];
   #heldBytes = 0;
-  #exit: { code: number | null } | undefined;
+  #exit: { code: number | null; end: ProcessEnd | null } | undefined;
   #onOutput = new Listeners<[bytes: Uint8Array, output: Output]>();
-  #onExit = new Listeners<[code: number | null]>();
+  #onExit = new Listeners<[code: number | null, end: ProcessEnd | null]>();
 
   /** @internal */
   constructor(link: Link, live: Set<Process>, coming: Map<string, number>, info: ProcessInfo, from: number[]) {
@@ -90,8 +95,11 @@ export class Process {
     });
   }
 
-  /** After the last output, also when it ended before this call. null: ended without a code, or lost with the daemon. */
-  onExit(listener: (code: number | null) => void): () => void {
+  /**
+   * After the last output, also when it ended before this call. `code` null: ended without a code, or lost with the
+   * daemon. `end` null: lost, or the daemon is too old to say why.
+   */
+  onExit(listener: (code: number | null, end: ProcessEnd | null) => void): () => void {
     const stop = this.#onExit.add(listener);
     queueMicrotask(() => this.#deliver());
     return stop;
@@ -145,7 +153,7 @@ export class Process {
   }
 
   /** @internal */
-  _output(stream: number, at: number, bytes: Uint8Array): void {
+  _output(stream: number, at: number, bytes: Uint8Array, size?: TerminalSize): void {
     const next = this.#next[stream] ?? at;
     if (at + bytes.length <= next) return;
     if (at < next) {
@@ -153,16 +161,16 @@ export class Process {
       at = next;
     }
     this.#next[stream] = at + bytes.length;
-    this.#held.push({ stream, at, bytes });
+    this.#held.push({ stream, at, bytes, size });
     this.#heldBytes += bytes.length;
     while (this.#heldBytes > HELD_BYTES) this.#heldBytes -= this.#held.shift()!.bytes.length;
     this.#deliver();
   }
 
   /** @internal */
-  _ended(code: number | null): void {
+  _ended(code: number | null, end: ProcessEnd | null = null): void {
     if (this.#exit) return;
-    this.#exit = { code };
+    this.#exit = { code, end };
     this.#live.delete(this);
     this.#deliver();
   }
@@ -170,12 +178,12 @@ export class Process {
   #deliver(): void {
     if (this.#onOutput.size) {
       this.#heldBytes = 0;
-      for (const { bytes, stream, at } of this.#held.splice(0)) this.#onOutput.emit(bytes, { stream, at });
+      for (const { bytes, ...output } of this.#held.splice(0)) this.#onOutput.emit(bytes, output);
     }
     if (this.#exit) {
       const listeners = this.#onExit;
       this.#onExit = new Listeners();
-      listeners.emit(this.#exit.code);
+      listeners.emit(this.#exit.code, this.#exit.end);
     }
   }
 }
@@ -239,14 +247,14 @@ export class Processes {
   }
 
   /** @internal */
-  _output({ id, stream, at, b64 }: { id: string; stream: number; at: number; b64: string }): void {
+  _output({ id, stream, at, b64, size }: Output & { id: string; b64: string }): void {
     const bytes = fromBase64(b64);
-    for (const p of [...this.#live]) if (p.id === id) p._output(stream, at, bytes);
+    for (const p of [...this.#live]) if (p.id === id) p._output(stream, at, bytes, size);
   }
 
   /** @internal */
-  _exit({ id, code }: { id: string; code: number | null }): void {
-    for (const p of [...this.#live]) if (p.id === id) p._ended(code);
+  _exit({ id, code, end }: { id: string; code: number | null; end?: ProcessEnd }): void {
+    for (const p of [...this.#live]) if (p.id === id) p._ended(code, end);
   }
 
   /** @internal Connected again: goes on where the output stopped. */

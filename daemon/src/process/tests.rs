@@ -299,6 +299,15 @@ impl Daemon {
         })
     }
 
+    /// Why the process ended whose exit `conn` was sent last.
+    fn end(&self, conn: u64) -> Value {
+        let log = self.sent.log.lock().unwrap();
+        let mut exits = log
+            .iter()
+            .filter(|(c, event, _)| *c == conn && event == "process.exit");
+        exits.next_back().expect("an exit").2["end"].clone()
+    }
+
     fn grandchild(&self, conn: u64) -> u32 {
         wait_for("the grandchild", || {
             let text = self.text(conn);
@@ -565,6 +574,43 @@ fn kill_takes_everything_it_started() {
 }
 
 #[test]
+fn an_exit_says_who_ended_it() {
+    let d = Daemon::new(Times {
+        lease: Duration::from_millis(100),
+        ..LONG
+    });
+    d.start(1, "itself", "count a little", json!({}));
+    assert_eq!(d.wait_exit(1), 3);
+    // what is asked of one that has ended changes nothing
+    d.app(1, "process.kill", json!({ "name": "itself" }));
+    assert_eq!(
+        (d.end(1), &d.get("itself")["end"]),
+        (json!("exited"), &json!("exited"))
+    );
+
+    let p = d.start(1, "killed", "sleep", json!({}));
+    assert_eq!(p["end"], json!(null));
+    d.app(1, "process.kill", json!({ "name": "killed" }));
+    d.wait_exit(1);
+    assert_eq!(
+        (d.end(1), &d.get("killed")["end"]),
+        (json!("killed"), &json!("killed"))
+    );
+
+    d.start(1, "alone", "sleep", json!({}));
+    d.app(1, "process.detach", json!({ "name": "alone" }));
+    wait_for("its end", || {
+        (d.get("alone")["running"] == false).then_some(())
+    });
+    assert_eq!(d.get("alone")["end"], "killed");
+
+    d.start(1, "last", "sleep", json!({}));
+    d.all.stop();
+    // told before the daemon goes on to close the connection
+    assert_eq!(d.end(1), "daemon");
+}
+
+#[test]
 fn what_outlives_the_process_is_told_and_killed() {
     let d = Daemon::new(LONG);
     d.start(1, "a", "orphan", json!({}));
@@ -703,6 +749,61 @@ fn the_environment_and_folder_are_what_was_asked_for() {
             d.text(1)
         );
     }
+}
+
+#[test]
+fn output_says_which_size_of_the_terminal_it_was_written_for() {
+    let d = Daemon::new(LONG);
+    let size = |cols: u16, rows: u16| json!({ "cols": cols, "rows": rows });
+    d.start(1, "t", "echo", json!({ "terminal": size(80, 24) }));
+    let write = |text: &str| {
+        let b64 = B64.encode(format!("{text}\r"));
+        d.app(1, "process.write", json!({ "name": "t", "b64": b64 }));
+        d.wait_text(1, &format!("got {text}"));
+    };
+    let resize = |cols, rows| {
+        let to = json!({ "name": "t", "cols": cols, "rows": rows });
+        d.app(1, "process.resize", to);
+    };
+    write("one");
+    resize(100, 30);
+    write("two");
+    resize(60, 20);
+    write("three");
+    d.app(1, "process.kill", json!({ "name": "t" }));
+    d.wait_exit(1);
+    d.app(2, "process.open", json!({ "name": "t" }));
+    d.wait_exit(2);
+    // where each size begins, for who was there and for who comes later: in one piece each, however much there is
+    let sizes = |conn: u64| {
+        let log = d.sent.log.lock().unwrap();
+        let mut sizes: Vec<(Value, Value)> = vec![];
+        for (_, _, p) in log
+            .iter()
+            .filter(|(c, event, _)| *c == conn && event == "process.output")
+        {
+            if sizes.last().is_none_or(|(_, last)| *last != p["size"]) {
+                sizes.push((p["at"].clone(), p["size"].clone()));
+            }
+        }
+        sizes
+    };
+    let seen = sizes(1);
+    let only: Vec<_> = seen.iter().map(|(_, size)| size.clone()).collect();
+    assert_eq!(only, [size(80, 24), size(100, 30), size(60, 20)]);
+    assert_eq!(sizes(2), seen);
+    // each says where the text of its time is
+    let text = d.text(2);
+    let at = |i: usize| seen[i].0.as_u64().unwrap() as usize;
+    assert!(text.find("got one").unwrap() < at(1) && text.rfind("got two").unwrap() > at(1));
+    assert!(text.rfind("got three").unwrap() > at(2));
+
+    d.start(1, "p", "count a little", json!({}));
+    d.wait_exit(1);
+    let log = d.sent.log.lock().unwrap();
+    let piped = |p: &Value| p["name"] == "p" && p["b64"].is_string();
+    assert!(log.iter().any(|(.., p)| piped(p)));
+    assert!(!log.iter().any(|(.., p)| piped(p) && p["size"].is_object()));
 }
 
 #[test]

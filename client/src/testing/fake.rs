@@ -5,8 +5,8 @@ use crate::home;
 use crate::ws;
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use daepilot_protocol::{
-    AnsweredBy, Approval, ApprovalAsk, CLOSE_STOPPED, Choice, ErrorKind, Failure, Grant, PROTOCOL,
-    Process, ProcessStart, Terminal, proof,
+    AnsweredBy, Approval, ApprovalAsk, CLOSE_STOPPED, Choice, End, ErrorKind, Failure, Grant,
+    PROTOCOL, Process, ProcessStart, Terminal, proof,
 };
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde_json::{Value, json};
@@ -46,17 +46,21 @@ struct Running {
     input: Mutex<Option<Box<dyn Write + Send>>>,
     master: Option<Mutex<Box<dyn MasterPty + Send>>>,
     state: Mutex<Ran>,
-    killed: AtomicBool,
+    /// who has it killed
+    ending: Mutex<Option<End>>,
 }
 
 /// What changes while it runs. One lock, so that output, exit and attaching have one order.
 struct Ran {
     /// per stream: the offset of the oldest byte kept, and the bytes
     kept: Vec<(u64, Vec<u8>)>,
+    /// a terminal's sizes, and where in its output each begins
+    sizes: Vec<(u64, Terminal)>,
     attached: HashSet<u64>,
     /// since when no connection is attached
     alone: Instant,
-    ended: Option<Option<i64>>,
+    /// its code, and why
+    ended: Option<(Option<i64>, End)>,
 }
 
 struct Prompt {
@@ -136,15 +140,15 @@ impl Fake {
         s.stop.store(true, SeqCst);
         let _ = TcpStream::connect(("127.0.0.1", self.port));
         let _ = std::fs::remove_file(self.home.join("daemon.json"));
-        for p in s.peers.lock().unwrap().values() {
-            let _ = p.out.send(STOPPED.into());
-        }
         let running: Vec<_> = s.running.lock().unwrap().values().cloned().collect();
         thread::scope(|scope| {
             for r in &running {
-                scope.spawn(|| r.kill());
+                scope.spawn(|| r.kill(End::Daemon));
             }
         });
+        for p in s.peers.lock().unwrap().values() {
+            let _ = p.out.send(STOPPED.into());
+        }
         for t in self.threads {
             let _ = t.join();
         }
@@ -378,7 +382,7 @@ impl Shared {
                 Ok(json!({ "processes": mine }))
             }
             "process.write" => done(find().and_then(|r| r.write(&p["b64"]))),
-            "process.resize" => done(find().map(|r| r.resize(&p["cols"], &p["rows"]))),
+            "process.resize" => done(find().and_then(|r| r.resize(p))),
             "process.closeInput" => done(find().and_then(|r| match r.master {
                 Some(_) => Err(no(ErrorKind::Invalid)),
                 None => {
@@ -386,7 +390,7 @@ impl Shared {
                     Ok(())
                 }
             })),
-            "process.kill" => done(find().and_then(|r| match r.kill() {
+            "process.kill" => done(find().and_then(|r| match r.kill(End::Killed) {
                 true => Ok(()),
                 false => Err(no(ErrorKind::Internal)),
             })),
@@ -483,7 +487,7 @@ impl Shared {
                 s.attached.is_empty() && s.alone.elapsed() > LEASE
             };
             if alone {
-                thread::spawn(move || r.kill());
+                thread::spawn(move || r.kill(End::Killed));
             }
         }
     }
@@ -530,6 +534,7 @@ impl Shared {
         let state = |streams| {
             Mutex::new(Ran {
                 kept: vec![(0, vec![]); streams],
+                sizes: start.terminal.iter().map(|t| (0, t.clone())).collect(),
                 attached: HashSet::from([conn]),
                 alone: Instant::now(),
                 ended: None,
@@ -562,7 +567,7 @@ impl Shared {
                 input: Mutex::new(Some(input)),
                 master: Some(Mutex::new(pair.master)),
                 state: state(1),
-                killed: AtomicBool::new(false),
+                ending: Mutex::new(None),
                 start,
             });
             // the pseudo terminal's output stays open after the exit: what is on its way gets a moment
@@ -597,7 +602,7 @@ impl Shared {
                 ),
                 master: None,
                 state: state(2),
-                killed: AtomicBool::new(false),
+                ending: Mutex::new(None),
                 start,
             });
             let readers = [
@@ -661,11 +666,12 @@ impl Running {
             pid: self.pid,
             command: self.start.command.clone(),
             folder: self.start.folder.clone(),
-            terminal: self.start.terminal.clone(),
+            terminal: s.sizes.last().map(|(_, size)| size.clone()),
             keep: self.start.keep,
             started_at: now(),
             running: s.ended.is_none(),
-            exit_code: s.ended.flatten(),
+            exit_code: s.ended.and_then(|e| e.0),
+            end: s.ended.map(|e| e.1),
             tree_gone: Some(s.ended.is_some()),
             attached: s.attached.len(),
             kept: s
@@ -688,14 +694,22 @@ impl Running {
         });
         kept.drain(..over);
         *start += over as u64;
-        let params = self.piece(stream, at, data);
+        let params = self.piece(stream, at, data, s.sizes.last().map(|(_, size)| size));
         s.attached
             .iter()
             .for_each(|c| shared.event(*c, "process.output", &params));
     }
 
-    fn piece(&self, stream: usize, at: u64, data: &[u8]) -> Value {
-        json!({ "name": self.start.name, "id": self.id, "stream": stream, "at": at, "b64": B64.encode(data) })
+    fn piece(&self, stream: usize, at: u64, data: &[u8], size: Option<&Terminal>) -> Value {
+        let mut piece = json!({ "name": self.start.name, "id": self.id, "stream": stream, "at": at, "b64": B64.encode(data) });
+        if let Some(size) = size {
+            piece["size"] = json!(size);
+        }
+        piece
+    }
+
+    fn exit(&self, (code, end): (Option<i64>, End)) -> Value {
+        json!({ "name": self.start.name, "id": self.id, "code": code, "end": end })
     }
 
     fn open(&self, shared: &Shared, conn: u64, from: &Value, reply: &dyn Fn(Answer)) {
@@ -705,31 +719,28 @@ impl Running {
         wire.attached = s.attached.len();
         reply(Ok(json!({ "process": wire })));
         for (stream, (start, kept)) in s.kept.iter().enumerate() {
-            let from = from[stream].as_u64().unwrap_or(0).max(*start);
-            for (i, part) in kept[((from - start) as usize).min(kept.len())..]
-                .chunks(64 * 1024)
-                .enumerate()
-            {
-                shared.event(
-                    conn,
-                    "process.output",
-                    &self.piece(stream, from + (i * 64 * 1024) as u64, part),
-                );
+            let end = start + kept.len() as u64;
+            let mut at = from[stream].as_u64().unwrap_or(0).clamp(*start, end);
+            while at < end {
+                let next = s.sizes.partition_point(|(from, _)| *from <= at);
+                let until = s.sizes.get(next).map_or(end, |(from, _)| *from);
+                let until = until.min(at + 64 * 1024).min(end);
+                let part = &kept[(at - start) as usize..(until - start) as usize];
+                let size = next.checked_sub(1).map(|i| &s.sizes[i].1);
+                shared.event(conn, "process.output", &self.piece(stream, at, part, size));
+                at = until;
             }
         }
-        if let Some(code) = s.ended {
-            shared.event(
-                conn,
-                "process.exit",
-                &json!({ "name": self.start.name, "id": self.id, "code": code }),
-            );
+        if let Some(ended) = s.ended {
+            shared.event(conn, "process.exit", &self.exit(ended));
         }
     }
 
     fn end(&self, shared: &Shared, code: Option<i64>) {
         let mut s = self.state.lock().unwrap();
-        s.ended = Some(code);
-        let params = json!({ "name": self.start.name, "id": self.id, "code": code });
+        let ended = (code, self.ending.lock().unwrap().unwrap_or(End::Exited));
+        s.ended = Some(ended);
+        let params = self.exit(ended);
         s.attached
             .iter()
             .for_each(|c| shared.event(*c, "process.exit", &params));
@@ -754,21 +765,26 @@ impl Running {
             .map_err(Failure::internal)
     }
 
-    fn resize(&self, cols: &Value, rows: &Value) {
-        let size = |v: &Value| v.as_u64().unwrap_or(80) as u16;
-        if let Some(m) = &self.master {
-            let _ = m.lock().unwrap().resize(PtySize {
-                rows: size(rows),
-                cols: size(cols),
-                pixel_width: 0,
-                pixel_height: 0,
-            });
+    fn resize(&self, to: &Value) -> Result<(), Failure> {
+        let to: Terminal = serde_json::from_value(to.clone()).map_err(Failure::invalid)?;
+        let master = self.master.as_ref().ok_or_else(|| no(ErrorKind::Invalid))?;
+        {
+            let mut s = self.state.lock().unwrap();
+            let at = s.kept[0].0 + s.kept[0].1.len() as u64;
+            s.sizes.push((at, to.clone()));
         }
+        let _ = master.lock().unwrap().resize(PtySize {
+            rows: to.rows,
+            cols: to.cols,
+            pixel_width: 0,
+            pixel_height: 0,
+        });
+        Ok(())
     }
 
     /// Ends the process, not what that started: the tests' commands start nothing. Whether it's gone.
-    fn kill(&self) -> bool {
-        self.killed.store(true, SeqCst);
+    fn kill(&self, why: End) -> bool {
+        *self.ending.lock().unwrap() = Some(why);
         let began = Instant::now();
         while self.runs() && began.elapsed() < Duration::from_secs(5) {
             thread::sleep(Duration::from_millis(10));
@@ -782,7 +798,7 @@ impl Running {
             if let Some(status) = child.try_wait().ok()? {
                 return Some(status.exit_code() as i32 as i64);
             }
-            if self.killed.load(SeqCst) {
+            if self.ending.lock().unwrap().is_some() {
                 let _ = child.kill();
             }
             thread::sleep(Duration::from_millis(5));

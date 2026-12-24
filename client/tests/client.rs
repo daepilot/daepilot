@@ -1,6 +1,6 @@
 //! The client against a daemon: the fake, or a real one (`DAEPILOT_BIN=… cargo test -p daepilot-client`).
 
-use daepilot_client::protocol::{ApprovalAsk, Choice, ErrorKind, ProcessStart, Terminal};
+use daepilot_client::protocol::{ApprovalAsk, Choice, End, ErrorKind, ProcessStart, Terminal};
 use daepilot_client::testing::{TestDaemon, refused, wait};
 use daepilot_client::{Client, Error, Exit, From, Link, OnExit, OnOutput, Options, Output};
 use serde_json::{Value, json};
@@ -164,7 +164,8 @@ fn a_piped_process_gets_its_input_and_both_streams_arrive_apart() {
         heard.exit(),
         Exit {
             code: Some(4),
-            lost: false
+            lost: false,
+            end: Some(End::Exited),
         }
     );
     assert!(
@@ -261,7 +262,8 @@ fn output_goes_on_after_a_drop_with_nothing_lost_and_nothing_twice() {
         heard.exit(),
         Exit {
             code: Some(0),
-            lost: false
+            lost: false,
+            end: Some(End::Exited),
         }
     );
     let text = heard.text(0);
@@ -273,8 +275,70 @@ fn output_goes_on_after_a_drop_with_nothing_lost_and_nothing_twice() {
     t.write(b"er-the-drop\r").unwrap();
     assert!(term.says("after-the-drop"), "{:?}", term.text(0));
     t.kill().unwrap();
-    assert!(!term.exit().lost);
+    assert_eq!(term.exit().end, Some(End::Killed));
     assert!(!links.try_iter().any(|l| matches!(l, Link::Up { .. })));
+    c.close();
+}
+
+#[test]
+fn a_terminals_output_comes_with_its_size_again_too() {
+    let d = TestDaemon::start("sizes");
+    let c = d.client("app");
+    type Pieces = Vec<(Option<Terminal>, Vec<u8>)>;
+    let watch = || {
+        let seen: Arc<Mutex<Pieces>> = Arc::default();
+        let s = seen.clone();
+        let on_output: OnOutput = Box::new(move |o| {
+            let mut seen = s.lock().unwrap();
+            match seen.last_mut() {
+                Some((size, data)) if *size == o.size => data.extend(o.data),
+                _ => seen.push((o.size, o.data)),
+            }
+        });
+        (seen, on_output)
+    };
+    let (seen, o) = watch();
+    let t = c.start(&shell("t"), o, Box::new(|_| {})).unwrap();
+    let says = |word: &str| {
+        t.write(format!("echo {word}\r").as_bytes()).unwrap();
+        let said = || {
+            let seen = seen.lock().unwrap();
+            let last = seen.last().map(|(_, d)| String::from_utf8_lossy(d));
+            // typed, then said
+            last.is_some_and(|l| l.matches(word).count() > 1)
+        };
+        assert!(wait(said), "{word}");
+    };
+    says("small");
+    t.resize(120, 40).unwrap();
+    says("large");
+    let other = d.client("app");
+    let (again, o) = watch();
+    let (_, _, e) = listen();
+    other.open("t", From::Oldest, o, e).unwrap();
+    assert!(wait(|| *again.lock().unwrap() == *seen.lock().unwrap()));
+    let sizes: Vec<_> = again
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(s, _)| s.clone())
+        .collect();
+    let size = |cols, rows| Some(Terminal { cols, rows });
+    assert_eq!(sizes, [size(80, 24), size(120, 40)]);
+    t.kill().unwrap();
+    c.close();
+    other.close();
+}
+
+#[test]
+fn a_stopped_daemon_says_that_it_ended_the_process() {
+    let mut d = TestDaemon::start("stopped");
+    let c = d.client("app");
+    let (heard, o, e) = listen();
+    c.start(&echo("p"), o, e).unwrap();
+    d.stop();
+    let exit = heard.exit();
+    assert_eq!((exit.lost, exit.end), (false, Some(End::Daemon)));
     c.close();
 }
 
@@ -322,7 +386,8 @@ fn what_ended_meanwhile_is_told_after_a_drop() {
         ended.exit(),
         Exit {
             code: Some(7),
-            lost: false
+            lost: false,
+            end: Some(End::Exited),
         }
     );
     assert!(ended.text(0).contains("got last"));
@@ -330,7 +395,8 @@ fn what_ended_meanwhile_is_told_after_a_drop() {
         gone.exit(),
         Exit {
             code: None,
-            lost: true
+            lost: true,
+            end: None,
         }
     );
     c.close();
@@ -484,7 +550,8 @@ fn processes_count_as_ended_when_the_daemon_is_out_of_reach_too_long() {
         heard.exit(),
         Exit {
             code: None,
-            lost: true
+            lost: true,
+            end: None,
         }
     );
     // the daemon still has it: it can be taken up again
@@ -499,7 +566,8 @@ fn processes_count_as_ended_when_the_daemon_is_out_of_reach_too_long() {
         heard.exit(),
         Exit {
             code: Some(7),
-            lost: false
+            lost: false,
+            end: Some(End::Exited),
         }
     );
     c.close();

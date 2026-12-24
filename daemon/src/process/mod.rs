@@ -9,7 +9,7 @@ mod tree;
 
 use crate::module::{Caller, Ctx, Method, Module};
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
-use daepilot_protocol::{ErrorKind, Failure, Grant, Process, ProcessStart, Terminal};
+use daepilot_protocol::{End, ErrorKind, Failure, Grant, Process, ProcessStart, Terminal};
 use proc::{Proc, Times};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -21,6 +21,8 @@ use std::time::Duration;
 
 /// How long a killed tree may take to be gone.
 const KILL_MAX: Duration = Duration::from_secs(5);
+/// How long the daemon waits, when it stops, for the apps to hear how their processes ended.
+const TELL_MAX: Duration = Duration::from_secs(1);
 /// What an app's ended processes may hold together: the oldest go first.
 const ENDED_MAX: usize = 64 * 1024 * 1024;
 
@@ -125,7 +127,7 @@ impl Processes {
         let wanted = t.starting.remove(&key);
         let proc = started?;
         if !wanted {
-            proc.end_tree();
+            proc.end_tree(End::Killed);
             return Err(Failure::new(
                 ErrorKind::Draining,
                 "the app or the daemon is stopping",
@@ -246,7 +248,7 @@ impl Module for Processes {
             "process.closeInput" => named(params)?.close_input()?,
             "process.kill" => {
                 let proc = named(params)?;
-                if !proc.kill(KILL_MAX) {
+                if !proc.kill(End::Killed, KILL_MAX) {
                     return Err(Failure::internal(format!(
                         "{} was killed but hasn't ended yet",
                         proc.name
@@ -290,7 +292,7 @@ impl Module for Processes {
             .starting
             .retain(|(a, _)| a != app);
         for p in self.of(app) {
-            p.end_tree();
+            p.end_tree(End::Killed);
             self.forget(&p);
         }
     }
@@ -309,9 +311,12 @@ impl Module for Processes {
         };
         thread::scope(|s| {
             for p in all.values() {
-                s.spawn(|| p.kill(KILL_MAX));
+                s.spawn(|| {
+                    p.kill(End::Daemon, KILL_MAX);
+                    p.forget();
+                    p.told(TELL_MAX);
+                });
             }
         });
-        all.values().for_each(|p| p.forget());
     }
 }

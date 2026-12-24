@@ -63,6 +63,27 @@ test("start, write, resize, output, exit", async () => {
   assert.deepEqual(await daepilot.process.list(), []);
 });
 
+test("an exit says why", async () => {
+  const p = await shell();
+  const told: unknown[] = [];
+  p.onExit((code, end) => told.push(code, end));
+  daemon.exit("shell", 1, "killed");
+  await waitFor(() => told.length > 0);
+  assert.deepEqual(told, [1, "killed"]);
+  assert.equal((await daepilot.process.get("shell")).end, "killed");
+});
+
+test("output says the size of its terminal", async () => {
+  const p = await shell();
+  const sizes: unknown[] = [];
+  daemon.output("shell", "small");
+  await p.resize(100, 30);
+  daemon.output("shell", "large");
+  p.onOutput((_, { size }) => sizes.push(size));
+  await waitFor(() => sizes.length === 2);
+  assert.deepEqual(sizes, [terminal, { cols: 100, rows: 30 }]);
+});
+
 test("a name in use", async () => {
   await shell();
   await assert.rejects(shell(), { kind: "exists" });
