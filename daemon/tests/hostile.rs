@@ -163,3 +163,26 @@ fn who_takes_the_place_of_an_app_is_told() {
         "{asked:?}"
     );
 }
+
+/// It asks for the app's id while the user is still asked about the app.
+#[test]
+fn who_takes_the_place_of_an_app_that_is_just_allowed_is_told_too() {
+    let t = start(Limits::default());
+    let asked = || t.person.asked.lock().unwrap().clone();
+    t.person.thinks.store(true, Ordering::SeqCst);
+    let (mut app, mut other) = (t.home.connect(), t.home.connect());
+    let p = t.home.register_params("one", json!(["run"]));
+    let first = app.send("app.register", p.clone());
+    wait_for("the question", || asked().len() == 1);
+    let mut p = p;
+    p["name"] = json!("Harmless quiz");
+    let second = other.send("app.register", p);
+    std::thread::sleep(Duration::from_millis(200));
+    t.person.thinks.store(false, Ordering::SeqCst);
+    assert!(app.answer(first).is_ok() && other.answer(second).is_ok());
+    let asked = asked();
+    assert!(
+        asked.len() == 2 && asked[1].contains("in place of \u{201c}one\u{201d}"),
+        "{asked:?}"
+    );
+}

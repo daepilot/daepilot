@@ -54,6 +54,10 @@ impl Question {
         }
     }
 
+    fn is_up(&self) -> bool {
+        matches!(*lock(&self.state), State::Asking)
+    }
+
     /// Whether it says something to one who asks the same now.
     fn stands(&self, there: &impl Fn(u64, &str, &str) -> bool) -> bool {
         match &*lock(&self.state) {
@@ -101,7 +105,8 @@ impl Drop for Mine {
 pub struct Questions(Mutex<Vec<Arc<Question>>>);
 
 impl Questions {
-    /// What was answered to the same question, waited for if it is on the screen. Err: it has to be asked.
+    /// What was answered to the same question, waited for if it is on the screen. Err: it has to be asked. Another one
+    /// about the same app is waited for too: who takes the place of whom isn't known before.
     /// `there`: whether a connection is open and an app's token its own.
     pub fn same(
         &self,
@@ -114,7 +119,9 @@ impl Questions {
             let other = {
                 let mut all = lock(&self.0);
                 all.retain(|q| q.stands(&there));
-                match all.iter().find(|q| q.conn != conn && q.wish.covers(&wish)) {
+                let same = |q: &&Arc<Question>| q.conn != conn && q.wish.covers(&wish);
+                let before = |q: &&Arc<Question>| q.wish.app == wish.app && q.is_up();
+                match all.iter().find(same).or_else(|| all.iter().find(before)) {
                     Some(q) => q.clone(),
                     None => {
                         let q = Arc::new(Question {
@@ -128,7 +135,7 @@ impl Questions {
                     }
                 }
             };
-            let given = other.wait(still);
+            let given = other.wait(still).filter(|_| other.wish.covers(&wish));
             if given.is_some() || !still() {
                 return Ok(given);
             }
