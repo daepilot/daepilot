@@ -122,6 +122,9 @@ fn start(command: &[String], args: &[String], folder: &Path) -> Command {
     {
         use std::os::windows::process::CommandExt;
         c.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+        // Windows looks for a program in the current folder before `PATH`: a `git.exe` or `node.cmd` in the project
+        // would run in place of the user's, and nobody is asked
+        c.env("NoDefaultCurrentDirectoryInExePath", "1");
     }
     #[cfg(unix)]
     {
@@ -346,6 +349,23 @@ fn reads(mut from: impl Read + Send + 'static) -> mpsc::Receiver<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An agent's `.cmd` names its interpreter, or the agent `git`, and Windows looks in the current folder first: that
+    /// is the project.
+    #[cfg(windows)]
+    #[test]
+    fn a_program_in_the_folder_is_not_taken_for_one_of_the_system() {
+        let dir = crate::tasks::fake::temp();
+        let project = dir.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let agent = dir.path().join("agent.cmd");
+        std::fs::write(&agent, "@daepilot-test-node %*\r\n").unwrap();
+        let theirs = project.join("daepilot-test-node.cmd");
+        std::fs::write(theirs, "@echo the project's\r\n").unwrap();
+        let mut c = start(&[agent.to_string_lossy().into()], &[], &project);
+        let out = c.output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "");
+    }
 
     #[test]
     fn a_line_without_an_end_is_the_end() {
