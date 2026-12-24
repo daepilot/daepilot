@@ -26,6 +26,8 @@ use link::Inner;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -114,6 +116,13 @@ impl Options {
             check: None,
         }
     }
+}
+
+/// The environment of this app, for `ProcessStart::base_env`: a process then has what it would have if the app had
+/// started it by itself. Names and values that aren't Unicode are left out.
+pub fn own_env() -> BTreeMap<String, String> {
+    let text = |(k, v): (OsString, OsString)| Some((k.into_string().ok()?, v.into_string().ok()?));
+    std::env::vars_os().filter_map(text).collect()
 }
 
 /// What the connection is doing. Told on the thread that keeps it: until the callback returns, no reconnect.

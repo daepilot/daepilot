@@ -1,7 +1,7 @@
 //! Starting a process with pipes or in a pseudo terminal, contained as one tree.
 
 use super::tree::Tree;
-use daepilot_protocol::{Failure, ProcessStart, Terminal};
+use daepilot_protocol::{CMD_QUOTE, Failure, ProcessStart, Terminal, is_env_name, line_for_cmd};
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::ffi::OsString;
 use std::io::{Read, Write};
@@ -47,22 +47,27 @@ pub fn start(req: &ProcessStart) -> Result<Started, Failure> {
     if req.command.iter().any(nul) || req.folder.iter().any(nul) {
         return Err(Failure::invalid("command and folder can't hold a NUL"));
     }
-    let names = req
+    let mut names = req
         .env
         .keys()
         .chain(req.base_env.iter().flat_map(|b| b.keys()));
-    let values = req
+    let mut values = req
         .env
         .values()
         .flatten()
         .chain(req.base_env.iter().flat_map(|b| b.values()));
-    if names.clone().any(|n| n.is_empty() || n.contains('=')) || names.chain(values).any(nul) {
+    if !names.all(|n| is_env_name(n)) || values.any(nul) {
         return Err(Failure::invalid(
             "env has a name or value the system can't take",
         ));
     }
-    let env = environment(req);
+    let mut env = environment(req);
     let folder = folder(req, &env)?;
+    let mut req = req.clone();
+    if line_for_cmd(&mut req.command) {
+        env.push((CMD_QUOTE.0.into(), CMD_QUOTE.1.into()));
+    }
+    let req = &req;
     match &req.terminal {
         Some(t) => start_terminal(req, size(t)?, &folder, env),
         None => start_pipes(req, &folder, env),

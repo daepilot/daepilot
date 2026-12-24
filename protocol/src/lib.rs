@@ -113,7 +113,7 @@ pub struct Terminal {
 }
 
 /// `process.start`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProcessStart {
     /// the app's own name for it, unique among the app's running processes
@@ -133,6 +133,59 @@ pub struct ProcessStart {
     /// stays when the app's connections are gone
     #[serde(default)]
     pub keep: bool,
+}
+
+impl ProcessStart {
+    /// With plain pipes, in the user's home, with the user's environment.
+    pub fn new<S: Into<String>>(name: &str, command: impl IntoIterator<Item = S>) -> ProcessStart {
+        ProcessStart {
+            name: name.into(),
+            command: command.into_iter().map(Into::into).collect(),
+            ..ProcessStart::default()
+        }
+    }
+}
+
+/// Whether a process's environment can have a variable of this name. Windows has some that begin with `=`: `=C:` is
+/// where it is on that drive.
+#[doc(hidden)]
+pub fn is_env_name(name: &str) -> bool {
+    let name = name
+        .strip_prefix('=')
+        .filter(|_| cfg!(windows))
+        .unwrap_or(name);
+    !name.is_empty() && !name.contains(['=', '\0'])
+}
+
+/// What stands for a quote in a line for `cmd.exe`, see `line_for_cmd`: a variable of its environment, and its value.
+#[doc(hidden)]
+pub const CMD_QUOTE: (&str, &str) = ("DAEPILOT_QUOTE", "\"");
+
+/// `cmd.exe` doesn't read a command line as other programs do: in an argument quoted for those, its quotes come out
+/// wrong, and there is no right way to write them. But it puts variables in before it looks at quotes. So in the one
+/// argument after its `/c` or `/k`, a whole line, each quote becomes `CMD_QUOTE`. False: this isn't such a command.
+#[doc(hidden)]
+pub fn line_for_cmd(command: &mut [String]) -> bool {
+    let [program, options @ .., line] = command else {
+        return false;
+    };
+    let program = program.rsplit(['/', '\\']).next().unwrap_or_default();
+    let runs = |o: &String| o.eq_ignore_ascii_case("/c") || o.eq_ignore_ascii_case("/k");
+    let is = cfg!(windows)
+        && ["cmd", "cmd.exe"]
+            .iter()
+            .any(|c| program.eq_ignore_ascii_case(c))
+        && options.iter().position(runs) == options.len().checked_sub(1)
+        && !options.is_empty()
+        && line.contains('"');
+    if is {
+        *line = line.replace('"', &format!("%{}%", CMD_QUOTE.0));
+        // one at the end would be taken together with the quote around the line
+        if line.ends_with('\\') {
+            line.push(' ');
+        }
+    }
+    is
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -324,6 +377,43 @@ mod tests {
         let f = Failure::new(ErrorKind::AgentLogin, "log in first");
         assert_eq!(f.to_wire()["data"]["kind"], "agent_login");
         assert_eq!(Failure::from_wire(&f.to_wire()), f);
+    }
+
+    #[test]
+    fn names_a_system_can_take() {
+        assert!(is_env_name("PATH") && is_env_name("ProgramFiles(x86)"));
+        for no in ["", "=", "a=b", "==", "a\0"] {
+            assert!(!is_env_name(no), "{no:?}");
+        }
+        assert_eq!(is_env_name("=C:"), cfg!(windows));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_a_line_for_cmd_is_one() {
+        let line = |command: &[&str]| {
+            let mut command: Vec<String> = command.iter().map(|c| c.to_string()).collect();
+            line_for_cmd(&mut command).then(|| command.pop().unwrap())
+        };
+        let quoted = "echo %DAEPILOT_QUOTE%a b%DAEPILOT_QUOTE%";
+        for cmd in ["cmd", r"C:\Windows\System32\CMD.EXE"] {
+            assert_eq!(line(&[cmd, "/d", "/C", r#"echo "a b""#]).unwrap(), quoted);
+        }
+        assert!(
+            line(&["cmd", "/k", r#"dir "a"\"#])
+                .unwrap()
+                .ends_with("\\ ")
+        );
+        for not in [
+            &["cmd", "/c", "echo a"][..],
+            &["cmd", "/c", "echo", r#""a""#],
+            &["cmd", r#""a""#],
+            &["node", "/c", r#""a""#],
+            &["cmd"],
+            &[],
+        ] {
+            assert_eq!(line(not), None, "{not:?}");
+        }
     }
 
     #[test]

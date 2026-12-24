@@ -187,6 +187,7 @@ impl Drop for Daemon {
 const LONG: Times = Times {
     lease: Duration::from_secs(60),
     ended: Duration::from_secs(60),
+    kept: Duration::from_secs(60),
 };
 
 fn who(conn: u64, app: &str) -> Caller {
@@ -660,6 +661,55 @@ fn what_outlives_the_process_is_told_and_killed() {
     d.app(1, "process.kill", json!({ "name": "a" }));
     ended(pid);
     assert_eq!(d.get("a")["treeGone"], true);
+}
+
+#[test]
+fn a_kept_process_that_ended_can_be_read_much_longer() {
+    let d = Daemon::new(Times {
+        ended: Duration::from_millis(100),
+        kept: Duration::from_millis(1500),
+        ..LONG
+    });
+    d.start(1, "night", "count", json!({ "keep": true }));
+    d.start(1, "short", "sleep", json!({}));
+    d.app(1, "process.kill", json!({ "name": "short" }));
+    wait_for("the other to be forgotten", || {
+        let all = d.app(1, "process.list", json!({}));
+        (all["processes"].as_array().unwrap().len() == 1).then_some(())
+    });
+    let end = wait_for("only the last of it to be left", || {
+        let [start, end] = [0, 1].map(|i| d.get("night")["kept"][0][i].as_u64().unwrap());
+        (end - start == proc::KEEP_ENDED as u64).then_some(end)
+    });
+    d.app(2, "process.open", json!({ "name": "night" }));
+    assert_eq!(d.wait_exit(2), 7);
+    let ([(at, last), _], _) = d.got(2);
+    assert_eq!(at.unwrap() + last.len() as u64, end);
+    assert!(counted(LINES).ends_with(&last));
+    wait_for("its end too", || {
+        let gone = d.ask(&who(1, "app"), "process.get", json!({ "name": "night" }));
+        gone.is_err().then_some(())
+    });
+}
+
+#[cfg(windows)]
+#[test]
+fn a_line_for_cmd_is_run_as_it_is_typed() {
+    let d = Daemon::new(LONG);
+    let exe = std::env::current_exe().unwrap();
+    let line = format!(
+        r#""{}" --exact "process::tests::child" --nocapture && echo "x  &  y" 5% %A_SET%"z"&& exit 9"#,
+        exe.display()
+    );
+    for terminal in [Value::Null, json!({ "cols": 200, "rows": 24 })] {
+        let req = json!({ "name": "a", "command": ["cmd", "/d", "/c", line], "terminal": terminal,
+            "env": { CHILD: "env", "A_SET": "set" } });
+        d.app(1, "process.start", req);
+        assert_eq!(d.wait_exit(1), 9, "{}", d.text(1));
+        let text = d.text(1);
+        assert!(text.contains("A_SET=set"), "{text}");
+        assert!(text.contains(r#""x  &  y" 5% set"z""#), "{text}");
+    }
 }
 
 #[test]

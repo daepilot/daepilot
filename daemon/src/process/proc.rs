@@ -25,6 +25,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// Output kept per stream.
 pub const KEEP_TERMINAL: usize = 1024 * 1024;
 pub const KEEP_PIPE: usize = 8 * 1024 * 1024;
+pub const KEEP_ENDED: usize = 1024 * 1024;
 /// Less than `PIECE` waits this long for more, and an event carries at most `PIECE`.
 const WINDOW: Duration = Duration::from_millis(16);
 pub const PIECE: usize = 64 * 1024;
@@ -46,6 +47,9 @@ pub struct Times {
     pub lease: Duration,
     /// an ended process
     pub ended: Duration,
+    /// an ended one with `keep`, with `KEEP_ENDED` of its output after `ended`: for the app to find, not only for the
+    /// window that saw it
+    pub kept: Duration,
 }
 
 impl Default for Times {
@@ -53,6 +57,8 @@ impl Default for Times {
         Times {
             lease: Duration::from_secs(10),
             ended: Duration::from_secs(10 * 60),
+            // a weekend
+            kept: Duration::from_secs(3 * 24 * 60 * 60),
         }
     }
 }
@@ -426,7 +432,7 @@ impl Proc {
         let mut st = self.feed.lock();
         let mut until = vec![0; st.streams.len()];
         let mut last: Option<Instant> = None;
-        let mut killed = false;
+        let (mut killed, mut cut) = (false, false);
         loop {
             if st.ended.is_some() && !st.announced {
                 drop(st);
@@ -457,13 +463,22 @@ impl Proc {
                 return false;
             }
             let end = match (st.ended, st.alone) {
+                (Some(e), _) if self.keep && cut => Some(e.at + times.kept),
                 (Some(e), _) => Some(e.at + times.ended),
                 (None, Some(since)) if !self.keep && !killed => Some(since + times.lease),
                 _ => None,
             };
             if end.is_some_and(|e| e <= now) {
                 if st.ended.is_some() {
-                    return true;
+                    if !self.keep || cut {
+                        return true;
+                    }
+                    cut = true;
+                    for s in &mut st.streams {
+                        s.add(&[], KEEP_ENDED, None);
+                        s.data.shrink_to_fit();
+                    }
+                    continue;
                 }
                 killed = true;
                 drop(st);

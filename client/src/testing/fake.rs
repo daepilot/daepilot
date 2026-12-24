@@ -5,8 +5,8 @@ use crate::home;
 use crate::ws;
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use daepilot_protocol::{
-    AnsweredBy, Approval, ApprovalAsk, CLOSE_STOPPED, Choice, End, ErrorKind, Failure, Grant,
-    PROTOCOL, Process, ProcessStart, Terminal, proof,
+    AnsweredBy, Approval, ApprovalAsk, CLOSE_STOPPED, CMD_QUOTE, Choice, End, ErrorKind, Failure,
+    Grant, PROTOCOL, Process, ProcessStart, Terminal, is_env_name, line_for_cmd, proof,
 };
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde_json::{Value, json};
@@ -535,11 +535,12 @@ impl Shared {
             .env
             .keys()
             .chain(start.base_env.iter().flat_map(|b| b.keys()));
-        if names.any(|n| n.is_empty() || n.contains('=')) {
+        if !names.all(|n| is_env_name(n)) {
             return Err(no(ErrorKind::Invalid));
         }
-        let program = start
-            .command
+        let mut command = start.command.clone();
+        let line = line_for_cmd(&mut command);
+        let program = command
             .first()
             .ok_or_else(|| no(ErrorKind::Invalid))?
             .clone();
@@ -550,6 +551,9 @@ impl Shared {
         for (k, v) in &start.env {
             env.retain(|name, _| !(name == k || cfg!(windows) && name.eq_ignore_ascii_case(k)));
             env.extend(v.clone().map(|v| (k.clone(), v)));
+        }
+        if line {
+            env.insert(CMD_QUOTE.0.into(), CMD_QUOTE.1.into());
         }
         let id = format!("p{}", self.id());
         let state = |streams| {
@@ -572,7 +576,7 @@ impl Shared {
                 .openpty(size)
                 .map_err(Failure::internal)?;
             let mut cmd = CommandBuilder::new(&program);
-            cmd.args(&start.command[1..]);
+            cmd.args(&command[1..]);
             cmd.env_clear();
             env.iter().for_each(|(k, v)| cmd.env(k, v));
             if let Some(f) = &start.folder {
@@ -604,7 +608,7 @@ impl Shared {
             r
         } else {
             let mut cmd = Command::new(&program);
-            cmd.args(&start.command[1..]).env_clear().envs(&env);
+            cmd.args(&command[1..]).env_clear().envs(&env);
             cmd.stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());

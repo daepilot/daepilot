@@ -2,7 +2,9 @@
 
 use daepilot_client::protocol::{ApprovalAsk, Choice, End, ErrorKind, ProcessStart, Terminal};
 use daepilot_client::testing::{TestDaemon, refused, wait};
-use daepilot_client::{Client, Error, Exit, From, Link, OnExit, OnOutput, Options, Output};
+use daepilot_client::{
+    Client, Error, Exit, From, Link, OnExit, OnOutput, Options, Output, own_env,
+};
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
@@ -352,6 +354,33 @@ fn another_window_hears_of_the_apps_processes() {
     for c in [c, other, stranger] {
         c.close();
     }
+}
+
+#[test]
+fn a_command_gets_the_apps_own_environment_and_a_line_for_cmd_its_quotes() {
+    let d = TestDaemon::start("env");
+    let c = d.client("app");
+    let (heard, o, e) = listen();
+    // on Windows with the names it keeps for itself, `=C:` and the like
+    let mut env = own_env();
+    env.insert("OWN".into(), "of the app".into());
+    let line = if cfg!(windows) {
+        r#"echo "%OWN%" && echo "two  words""#
+    } else {
+        r#"echo "\"$OWN\"" && echo '"two  words"'"#
+    };
+    let start = ProcessStart {
+        base_env: Some(env),
+        ..ProcessStart::new("p", command(line))
+    };
+    c.start(&start, o, e).unwrap();
+    assert_eq!(heard.exit().code, Some(0));
+    let said = heard.text(0);
+    assert!(
+        said.contains(r#""of the app""#) && said.contains(r#""two  words""#),
+        "{said}"
+    );
+    c.close();
 }
 
 #[test]

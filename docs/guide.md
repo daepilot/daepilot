@@ -277,10 +277,13 @@ console.log(`It ended with ${await server.ended()}.`);
 
 - `open` gives the output from before too, as far as it is kept: the last 8 MB of each stream, 1 MB of a terminal.
 - A slow reader, such as a phone on a bad network, doesn't slow a process down while another one reads faster. If it falls too far behind it misses some: `at` in `onOutput` jumps.
-- One that ended can be opened for 10 minutes more, to read its output. `start` with its name takes its place.
+- One that ended can be opened for 10 minutes more, to read its output. With `keep` it's 3 days, after 10 minutes only the last 1 MB of it, and as long as the daemon runs. `start` with its name takes its place.
 - `baseEnv: process.env` gives it your app's environment. Without it, it has the user's, as a new terminal does; what your app adds goes in `env`.
 - Without `keep` it ends soon after your app is gone.
-- `kill()` ends it and all it started.
+- `stop()` asks it to end, as Ctrl+C does, and kills what is left after 5 seconds. `kill()` ends it at once. Both take everything it started along; `kill()` on one that has ended takes what it left behind.
+- `onExit` says why it ended as well as its code: `exited`, `stopped`, `killed`, or `daemon` when the daemon was stopped. Only `exited` with a code other than 0 is a failure of the program.
+- `daepilot.process.onChange` tells every window of your app when a process starts, changes size or ends, whichever window did it.
+- To run a line as it's typed in a shell, give it to the shell as one argument: `["sh", "-c", line]`, or `["cmd.exe", "/d", "/c", line]` on Windows. Quotes in it stay as they are.
 
 With `terminal` it runs in a terminal, for a shell or anything that draws. `onOutput` gives the bytes, for a terminal emulator such as xterm.js:
 
@@ -295,7 +298,7 @@ await shell.write("exit\r");
 await shell.ended();
 ```
 
-Call `shell.resize(cols, rows)` when the window changes.
+Call `shell.resize(cols, rows)` when the window changes. Output from before was written for the size of its time: `onOutput` says it with each piece (`size`), so set the emulator to it before you write the piece, and to the size of your window at the end.
 
 ## An extension: your code while the app is closed
 
