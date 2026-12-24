@@ -296,7 +296,7 @@ impl TaskState {
     }
 }
 
-/// `task.run`.
+/// `task.run` and `task.runReadOnly`.
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskRun {
@@ -317,6 +317,10 @@ pub struct TaskRun {
     /// the folder it may work in; absent = it only answers
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder: Option<String>,
+    /// it may only read in `folder`: all else is refused, and nobody is asked. To be sent with `task.runReadOnly`,
+    /// which an older daemon doesn't know: it would pass over this
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
     /// an earlier task of this app whose conversation goes on
     #[serde(default, rename = "continue", skip_serializing_if = "Option::is_none")]
     pub continues: Option<String>,
@@ -396,6 +400,21 @@ pub struct AgentInfo {
     pub answers: Way,
     /// tasks in a folder
     pub folder: Way,
+    /// tasks that may only read in their folder; `No` from a daemon that is older than those
+    #[serde(default = "too_old")]
+    pub read_only: Way,
+    /// an ended task can be gone on from twice, each time from where it ended. False: its conversation only gets
+    /// longer, and the second to go on knows what the first did; also from a daemon from before this was told
+    #[serde(default)]
+    pub forks: bool,
+}
+
+/// How an agent does a kind of task that its daemon doesn't know.
+fn too_old() -> Way {
+    Way {
+        hold: Hold::No,
+        why: Some("This daepilot is older than such tasks.".into()),
+    }
 }
 
 /// How far an agent can be held to what a task promises (docs/protocol.md, "Tasks").
@@ -537,5 +556,16 @@ mod tests {
         let t: TaskRun =
             serde_json::from_value(json!({ "prompt": "p", "continue": "t1" })).unwrap();
         assert_eq!(t.continues.as_deref(), Some("t1"));
+    }
+
+    #[test]
+    fn an_agent_as_an_older_daemon_tells_it() {
+        let strict = json!({ "hold": "strict", "why": null });
+        let a: AgentInfo = serde_json::from_value(json!({
+            "id": "claude", "name": "Claude Code", "installed": true, "version": null, "loggedIn": null,
+            "answers": strict, "folder": strict,
+        }))
+        .unwrap();
+        assert!(!a.forks && a.read_only.hold == Hold::No && a.read_only.why.is_some());
     }
 }

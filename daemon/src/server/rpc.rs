@@ -27,7 +27,12 @@ pub const OWN: [&str; 5] = [
 ];
 const BEFORE_HELLO: [&str; 4] = ["daemon.prove", "hello", "app.register", "device.pair"];
 /// Refused while draining, as `app.register` is.
-const NEW_WORK: [&str; 3] = ["process.start", "task.run", "extension.start"];
+const NEW_WORK: [&str; 4] = [
+    "process.start",
+    "task.run",
+    "task.runReadOnly",
+    "extension.start",
+];
 /// They ask the person, do who knows what, or end what kept the daemon from its update: nobody can just call them again,
 /// so that waits until they are answered. For new work too.
 const NOT_TWICE: [&str; 6] = [

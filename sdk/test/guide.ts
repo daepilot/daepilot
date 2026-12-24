@@ -24,6 +24,7 @@ const AROUND: Record<string, [before: string, after: string]> = {
     const task = await daepilot.run("Write", { folder: "." });
     console.log(await task.result());${CLOSE}`,
   ],
+  "read-only": [CONNECTED, CLOSE],
   errors: [
     CONNECTED,
     `for (const kind of ["agent_login", "agent_limit", "agent_failed"]) {

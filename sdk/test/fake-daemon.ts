@@ -57,6 +57,8 @@ const AGENT: AgentInfo = {
   loggedIn: null,
   answers: { hold: "strict", why: null },
   folder: { hold: "loose", why: "It does as it likes." },
+  readOnly: { hold: "no", why: "It writes as it likes." },
+  forks: true,
 };
 const NEEDS: [prefix: string, grant: Grant][] = [
   ["process.", "process"],
@@ -87,6 +89,8 @@ export class FakeDaemon {
   startFails: string | undefined;
   /** The next requests of these methods get this answer. */
   canned = new Map<string, unknown>();
+  /** Methods it is too old for. */
+  unknown = new Set<string>();
   tasks = new Map<string, { app: string; info: TaskInfo; waiting: Set<() => void> }>();
   processes: FakeProcess[] = [];
   extensionToken = "extension-token";
@@ -318,7 +322,7 @@ export class FakeDaemon {
     if (this.cutOn.delete(method)) return conn.ws.terminate();
     if (!this.#server) return;
     let after = () => {};
-    const slow = ["task.run", "task.get", "approval.wait"].includes(method);
+    const slow = ["task.run", "task.runReadOnly", "task.get", "approval.wait"].includes(method);
     if (slow) conn.slow++;
     try {
       if (slow && conn.slow > 256) throw new Refusal("invalid", "too many requests at once");
@@ -355,6 +359,7 @@ export class FakeDaemon {
     if (method === "hello") return this.#hello(conn, params);
     if (conn.app === undefined) throw new Refusal("unauthorized");
     const app = conn.app;
+    if (this.unknown.has(method)) throw new Refusal("unknown_method", `no method ${method}`);
     if (this.canned.has(method)) return this.canned.get(method);
     const need = NEEDS.find(([prefix]) => method.startsWith(prefix))?.[1];
     if (need && !conn.grants.includes(need) && !app.startsWith("ext:")) throw new Refusal("forbidden", `needs ${need}`);
@@ -364,6 +369,7 @@ export class FakeDaemon {
         return { version: VERSION, protocol: 1, pid: 1, startedAt: 0, connections: this.#conns.size, busy: 0, draining: false };
       case "agent.list":
         return { agents: [AGENT] };
+      case "task.runReadOnly":
       case "task.run": {
         if (this.draining) throw new Refusal("draining");
         const info: TaskInfo = {

@@ -43,8 +43,9 @@ const PATIENCE_NONE: Duration = Duration::from_secs(2);
 /// The first wait before asking a daemon again that makes room, doubled each time.
 const ROOM_WAIT: Duration = Duration::from_millis(50);
 /// What starts a daemon that the user stopped, and asks the user again who removed the app.
-const NEW: [&str; 9] = [
+const NEW: [&str; 10] = [
     "task.run",
+    "task.runReadOnly",
     "process.start",
     "approval.ask",
     "extension.install",

@@ -12,10 +12,14 @@
 //!   (tried with names; that `.*` fits the ones it may get later is what its documentation says). But since 1.5.25 a
 //!   hook that fails or takes too long lets the tool through, and what it did is known only afterwards: not strict
 //!
+//! For a task that may only read, these three are given only what reads, and whatever else they ask for is refused. If
+//! they do it all the same, by what they say of it, the task ends. That was tried with stand-ins only, not with the
+//! programs.
+//!
 //! Droid 1.28.0 isn't logged in here and the others aren't installed. What they do is known only from their
 //! documentation and from Maestro, which drives them, so nothing is promised for them.
 
-use super::agent::{Agent, Answer, Held, Job, Run, converse, failure};
+use super::agent::{Agent, Answer, Held, Job, Run, Work, converse, failure};
 use super::child::Child;
 use super::rpc::{Peer, Question, Rpc, words};
 use super::{claude, find, store};
@@ -24,7 +28,7 @@ use daepilot_protocol::{ErrorKind, Failure};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -46,6 +50,10 @@ pub struct Acp {
     pub oldest: &'static str,
     pub answers: Held,
     pub folder: Held,
+    /// why it does no task that may only read; None: it is held to one as to any in a folder
+    pub not_read_only: Option<&'static str>,
+    /// a conversation can be gone on from twice: it is in a folder of the task's own, which is copied
+    pub forks: bool,
     pub login: Login,
     pub set_up: fn(&Job) -> io::Result<Setup>,
     /// the modes in which it asks before it does something. Not empty: it must be in one
@@ -84,6 +92,8 @@ pub struct Setup {
 const ALL: &[&str] = &[
     "read", "search", "edit", "delete", "move", "execute", "fetch",
 ];
+/// What it may do that may only read. (`think` does nothing at all.)
+const READS: &[&str] = &["read", "search", "think"];
 
 const UNKNOWN: Held = Held::Loose(
     "It keeps your own settings for it, with their instructions, hooks and MCP servers, and may read files anywhere and run commands without asking.",
@@ -108,6 +118,8 @@ const fn unknown(
         oldest,
         answers: UNKNOWN,
         folder: UNKNOWN,
+        not_read_only: Some("It may run commands without asking."),
+        forks: false,
         login,
         set_up,
         modes,
@@ -130,6 +142,8 @@ pub fn agents() -> Vec<Acp> {
                 "It runs plugins that are in the folder or in the repository around it (.opencode), and follows AGENTS.md files there, without asking.",
                 "폴더나 그 폴더가 든 저장소에 있는 플러그인(.opencode)을 묻지 않고 실행하고, 거기 있는 AGENTS.md 지침을 따라요.",
             ),
+            not_read_only: None,
+            forks: true,
             login: Login {
                 files: &[".local/share/opencode/auth.json"],
                 env: &[],
@@ -152,6 +166,8 @@ pub fn agents() -> Vec<Acp> {
                 "It runs the hooks that are set up in the folder (.github/hooks) and commands it takes for read-only, and follows instruction files there, without asking.",
                 "폴더에 설정된 훅(.github/hooks)과 스스로 읽기 전용이라고 판단한 명령을 묻지 않고 실행하고, 거기 있는 지침 파일을 따라요.",
             ),
+            not_read_only: None,
+            forks: true,
             login: Login {
                 files: &[
                     "AppData/Roaming/GitHub CLI/hosts.yml",
@@ -185,6 +201,8 @@ pub fn agents() -> Vec<Acp> {
                 "It follows the instructions, hooks and plugins that are in the folder (AGENTS.md, GEMINI.md, .agents) without asking. Only a hook makes it ask: if that fails, it can read a file or run a command before it is ended.",
                 "폴더에 있는 지침, 훅, 플러그인(AGENTS.md, GEMINI.md, .agents)을 묻지 않고 따르고 실행해요. 묻게 하는 것도 훅 하나라서, 훅이 실패하면 종료되기 전에 파일을 읽거나 명령을 실행할 수 있어요.",
             ),
+            not_read_only: None,
+            forks: true,
             login: Login {
                 files: &[],
                 env: &[],
@@ -242,6 +260,7 @@ pub fn agents() -> Vec<Acp> {
                 "It keeps your own settings for it, with their instructions and hooks, and may change files and run commands without asking, in the folder and elsewhere.",
                 "내가 해 둔 설정(지침, 훅)을 그대로 쓰고, 폴더 안팎에서 묻지 않고 파일을 바꾸거나 명령을 실행할 수 있어요.",
             ),
+            not_read_only: Some("It may change files and run commands without asking."),
             ..unknown(
                 ["droid", "Factory Droid", "droid"],
                 &["bin"],
@@ -302,8 +321,12 @@ fn opencode(job: &Job) -> io::Result<Setup> {
         "agent": { "title": { "disable": true } },
     });
     if job.folder.is_some() {
-        let tools = ["read", "glob", "grep", "list", "edit", "bash"];
-        for tool in tools.iter().chain(&["external_directory"]) {
+        let reads = ["read", "glob", "grep", "list"];
+        let more: &[&str] = match job.read_only {
+            true => &[],
+            false => &["edit", "bash", "external_directory"],
+        };
+        for tool in reads.iter().chain(more) {
             rules[*tool] = json!("ask");
         }
     } else {
@@ -344,9 +367,10 @@ fn copilot(job: &Job) -> io::Result<Setup> {
         "--acp --stdio --no-custom-instructions --disable-builtin-mcps --no-auto-update --disallow-temp-dir --no-color",
     );
     let shell = if cfg!(windows) { "powershell" } else { "bash" };
-    let tools: &[&str] = match job.folder {
-        Some(_) => &["view", "grep", "glob", "create", "edit", shell],
-        None => &["none"],
+    let tools: &[&str] = match job.work() {
+        Work::Answers => &["none"],
+        Work::ReadOnly => &["view", "grep", "glob"],
+        Work::Folder => &["view", "grep", "glob", "create", "edit", shell],
     };
     let tools = tools.iter().map(|t| format!("--available-tools={t}"));
     s.args.extend(tools);
@@ -386,13 +410,20 @@ fn antigravity(job: &Job) -> io::Result<Setup> {
         };
         json!({ "matcher": tools, "hooks": [{ "type": "command", "command": command }] })
     };
-    let asked = "read_file|run_command|write_file|edit_file|search_web|manage_task";
+    let reads = "read_file";
+    let more = "run_command|write_file|edit_file|search_web|manage_task";
     let never = "send_message|schedule|invoke_subagent|define_subagent|manage_subagents|run_workflow|swarm|ask_question";
-    let hooks = if job.folder.is_some() {
-        json!([hook(asked, "force_ask"), hook(never, "deny")])
-    } else {
+    let hooks = match job.work() {
         // (`*` is said to fit every tool, but it also has an error for it; one that is wrong would let all through)
-        json!([hook(&format!("{asked}|{never}|.*"), "deny")])
+        Work::Answers => json!([hook(&format!("{reads}|{more}|{never}|.*"), "deny")]),
+        Work::ReadOnly => json!([
+            hook(reads, "force_ask"),
+            hook(&format!("{more}|{never}"), "deny")
+        ]),
+        Work::Folder => json!([
+            hook(&format!("{reads}|{more}"), "force_ask"),
+            hook(never, "deny")
+        ]),
     };
     let config = own.join("config");
     safe::create_dir(&config)?;
@@ -434,8 +465,16 @@ impl Agent for Acp {
         find::command(self.bin, self.dirs)
     }
 
-    fn held(&self, folder: bool) -> Held {
-        if folder { self.folder } else { self.answers }
+    fn held(&self, work: Work) -> Held {
+        match (work, self.not_read_only) {
+            (Work::Answers, _) => self.answers,
+            (Work::ReadOnly, Some(why)) => Held::No(why),
+            _ => self.folder,
+        }
+    }
+
+    fn forks(&self) -> bool {
+        self.forks
     }
 
     fn oldest(&self) -> &'static str {
@@ -821,12 +860,18 @@ impl Heard<'_> {
     /// A tool has done something. Without a yes that is the end, unless it is known to happen.
     fn used(&mut self, rpc: &Rpc, u: &Value) -> Result<(), Failure> {
         let tool = self.tool(u);
-        let held = self.agent.held(self.job.folder.is_some());
+        let held = self.agent.held(self.job.work());
         let kind = tool["kind"].as_str().unwrap_or("other");
+        let id = u["toolCallId"].as_str().unwrap_or("");
+        // a yes was only ever for reading there: this is something else, or was refused
+        if self.job.read_only && (!READS.contains(&kind) || rpc.refused(id)) {
+            let words = format!("used a tool ({}) that it may not", tool_name(&tool));
+            return self.end(words);
+        }
         // it was kept from it, or asks before it
         let asks = self.agent.asks;
         let known = asks.contains(&kind) || self.job.folder.is_none() && !asks.is_empty();
-        if rpc.agreed(u["toolCallId"].as_str().unwrap_or("")) || held != Held::Strict && !known {
+        if rpc.agreed(id) || held != Held::Strict && !known {
             return Ok(());
         }
         self.end(format!("used a tool ({}) without asking", tool_name(&tool)))
@@ -944,16 +989,16 @@ impl Peer for Heard<'_> {
             yes: yes.unwrap_or_default(),
             no,
         };
+        let inside = |f: &PathBuf| self.agent.reads && reads_inside(&call, f, &self.job.home);
         match folder {
             None => rpc.answer(q, false),
+            Some(f) if self.job.read_only => rpc.answer(q, !part && inside(f)),
             Some(_) if part => {
                 let mut all = given(&first);
                 all["asks"] = given(ask);
                 rpc.put(q, tool_name(&first), all);
             }
-            Some(f) if self.agent.reads && reads_inside(&call, f, &self.job.home) => {
-                rpc.answer(q, true)
-            }
+            Some(f) if inside(f) => rpc.answer(q, true),
             Some(_) => rpc.put(q, tool_name(&call), given(&call)),
         }
         Ok(())

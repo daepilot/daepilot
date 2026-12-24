@@ -1,4 +1,4 @@
-import { DaepilotError } from "./error.ts";
+import { DaepilotError, hasKind } from "./error.ts";
 import type { Link } from "./link.ts";
 import { callback, Listeners, quiet } from "./listeners.ts";
 import { check, invalid } from "./options.ts";
@@ -45,6 +45,11 @@ export interface RunOptions {
   model?: string;
   /** The folder it may work in (needs the `folder` grant). Without it, it only answers. */
   folder?: string;
+  /**
+   * It may only read in `folder`: whatever else the agent wants is refused, and nobody is asked. How far each agent can
+   * be held to that says `readOnly` in `AgentInfo`. A daemon that is too old for it runs nothing: `unknown_method`.
+   */
+  readOnly?: boolean;
   /** The id of an earlier task whose conversation goes on. */
   continue?: string;
   /**
@@ -68,6 +73,7 @@ const OPTIONS: Record<keyof RunOptions | "schema", true> = {
   agent: true,
   model: true,
   folder: true,
+  readOnly: true,
   continue: true,
   loose: true,
   label: true,
@@ -359,7 +365,14 @@ export class Tasks {
       if (signal) mine._endsWith(signal);
       return mine;
     };
-    return cancellable(signal, () => asks.take(() => link.request("task.run", params, take, signal)));
+    // A method of its own: an older daemon would pass over the option, and let the agent write.
+    const method = options.readOnly ? "task.runReadOnly" : "task.run";
+    try {
+      return await cancellable(signal, () => asks.take(() => link.request(method, params, take, signal)));
+    } catch (error) {
+      if (!options.readOnly || !hasKind(error, "unknown_method")) throw error;
+      throw new DaepilotError("unknown_method", "run: the daepilot that runs is older than `readOnly`, so the task wasn't started");
+    }
   }
 
   get(id: string, schema?: AnySchema): Task<any> {

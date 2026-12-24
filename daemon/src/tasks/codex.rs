@@ -8,9 +8,10 @@
 //! - in a folder `untrusted` asks before each command, reading ones too, but not before typing into one that runs: so
 //!   none gets a terminal, and without one its input is closed. And the user's own rules (`rules/*.rules`) let
 //!   commands through, and outside Windows so does Codex for those it takes for harmless
+//! - it reads with commands, and nothing tells one that only reads from another: so it does no task that may only read
 
 use super::agent::{
-    ASKED, Agent, Answer, Held, Job, Run, Silence, converse, failure as meaning_of,
+    ASKED, Agent, Answer, Held, Job, Run, Silence, Work, converse, failure as meaning_of,
 };
 use super::child::{self, Child};
 use super::find;
@@ -85,8 +86,13 @@ impl Agent for Codex {
         find::command("codex", &["AppData/Local/OpenAI/Codex/bin/*"])
     }
 
-    fn held(&self, folder: bool) -> Held {
-        if folder {
+    fn held(&self, work: Work) -> Held {
+        if work == Work::ReadOnly {
+            return Held::No(
+                "It reads by running commands, and what a command does besides can't be told.",
+            );
+        }
+        if work == Work::Folder {
             return Held::Loose(
                 "It runs commands that your own rules for Codex let through, and on macOS and Linux those it takes for harmless, and follows your own AGENTS.md for Codex, without asking.",
                 "내가 Codex 규칙으로 허용해 둔 명령(macOS와 Linux에서는 스스로 해가 없다고 판단한 명령도)을 묻지 않고 실행하고, 내 Codex용 AGENTS.md 지침을 따라요.",
@@ -128,7 +134,7 @@ impl Agent for Codex {
             job,
             rpc: Rpc::new(child, run),
             heard: Heard {
-                strict: self.held(job.folder.is_some()) == Held::Strict,
+                strict: self.held(job.work()) == Held::Strict,
                 in_folder: job.folder.is_some(),
                 run: run.clone(),
                 thread: String::new(),
@@ -506,11 +512,11 @@ mod tests {
     fn the_users_own_instructions_loosen_it() {
         let dir = crate::tasks::fake::temp();
         let codex = Codex(Some(dir.path().into()));
-        assert_eq!(codex.held(false), Held::Strict);
+        assert_eq!(codex.held(Work::Answers), Held::Strict);
         std::fs::write(dir.path().join("AGENTS.md"), "").unwrap();
-        assert_eq!(codex.held(false), Held::Strict);
+        assert_eq!(codex.held(Work::Answers), Held::Strict);
         std::fs::write(dir.path().join("AGENTS.override.md"), "Be brief.").unwrap();
-        assert!(matches!(codex.held(false), Held::Loose(..)));
-        assert!(matches!(codex.held(true), Held::Loose(..)));
+        assert!(matches!(codex.held(Work::Answers), Held::Loose(..)));
+        assert!(matches!(codex.held(Work::Folder), Held::Loose(..)));
     }
 }

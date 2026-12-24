@@ -6,16 +6,22 @@ import { Socket } from "./socket.ts";
 
 /** The daemon is gone or has started another copy of the extension: this one can't come back. */
 const GIVE_UP_MS = 30_000;
+/** How long a call waits for `onCall`: a little less than the daemon waits for the answer, which can't say why. */
+const HANDLER_MS = 55_000;
 
 export interface ExtensionOptions {
   /** The daemon is gone for good. Default: the process exits, because the daemon starts a new one. */
   onLost?: () => void;
 }
 
+type Handler = (method: string, params: any, app: string) => unknown;
+
 /** What an extension has: the same as an app, and events for the app that installed it. */
 export class Extension extends Daepilot {
   #link: Link;
-  #handler: ((method: string, params: any, app: string) => unknown) | undefined;
+  #handler: Handler | undefined;
+  #given!: () => void;
+  #isGiven = new Promise<void>((given) => (this.#given = given));
   #finish: ((ms: number) => unknown) | undefined;
   #ready!: () => void;
   #isReady = new Promise<void>((ready) => (this.#ready = ready));
@@ -25,20 +31,32 @@ export class Extension extends Daepilot {
     super(link);
     this.#link = link;
     link.onRequest = async (method, params) => {
+      if (method === "extension.invoke") return (await this.#handles())(params.method, params.params, params.app);
       await this.#isReady;
-      if (method === "extension.stopping" && this.#finish) {
-        await this.#finish(params.ms);
-        return {};
-      }
-      if (method !== "extension.invoke" || !this.#handler) throw new DaepilotError("unknown_method", method);
-      return this.#handler(params.method, params.params, params.app);
+      if (method !== "extension.stopping" || !this.#finish) throw new DaepilotError("unknown_method", method);
+      await this.#finish(params.ms);
+      return {};
     };
   }
 
-  /** Answers what the app asks with `extensions.call`. To be set right after `extension()`: what came before waits. */
-  onCall(handler: (method: string, params: any, app: string) => unknown): void {
+  async #handles(): Promise<Handler> {
+    if (!this.#handler) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const late = new Promise<void>((done) => (timer = setTimeout(done, HANDLER_MS).unref()));
+      await Promise.race([this.#isGiven, late]);
+      clearTimeout(timer);
+    }
+    if (!this.#handler) throw new DaepilotError("timeout", "the extension takes no calls: it hasn't set `onCall`");
+    return this.#handler;
+  }
+
+  /**
+   * Answers what the app asks with `extensions.call`. What came before waits for it, up to a minute, so the extension can
+   * open what it needs first. A call to one that never sets it fails then, with `timeout`.
+   */
+  onCall(handler: Handler): void {
     this.#handler = handler;
-    this.#ready();
+    this.#given();
   }
 
   /**
@@ -61,7 +79,7 @@ export class Extension extends Daepilot {
     return this.#link.request("extension.emit", { event, params }, () => {});
   }
 
-  /** @internal After this, nobody waits for a handler. */
+  /** @internal After this, it has said what it does when it is ended, if anything. */
   _started(): void {
     setImmediate(this.#ready);
   }

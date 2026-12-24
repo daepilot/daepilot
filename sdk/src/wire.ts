@@ -84,6 +84,13 @@ export interface AgentInfo {
   answers: AgentWay;
   /** Tasks in a folder. */
   folder: AgentWay;
+  /** Tasks in a folder with `readOnly`. `no` with a daemon that is older than those. */
+  readOnly: AgentWay;
+  /**
+   * You can go on from the same task twice, for two different ways. false: its conversation only gets longer, and the
+   * second way knows what was said in the first. Also with a daemon that is too old to say it.
+   */
+  forks: boolean;
 }
 
 /** How far an agent can be held to what a task promises. */

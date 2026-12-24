@@ -106,7 +106,7 @@ const second = await daepilot.run("Shorter, please.", { continue: first.id });
 console.log(await second.result());
 ```
 
-The earlier task must be done. You can go on from the same one twice, for two different ways. Without `continue`, a task knows nothing of the others.
+The earlier task must be done. You can go on from the same one twice, for two different ways, if the agent's `forks` in `agents()` is true. With the others (`grok`, `kimi`, `mistral-vibe`, `droid` and `hermes`) a conversation only gets longer: the second way knows what was said in the first. Without `continue`, a task knows nothing of the others.
 
 - A conversation stays with its agent and its folder: `continue` with another `agent` is `invalid`. If the user changes the agent, begin a new one.
 - It can go on for as long as the earlier task is kept: 30 days, and only while it is among the last 200 of your app that ended. After that `continue` is `not_found`. If your app shows old conversations, keep the questions and answers yourself, and begin a new one with them in the prompt.
@@ -128,7 +128,7 @@ if (chosen) {
 }
 ```
 
-- `answers` is for tasks without a folder, `folder` for those with one. An agent may do the one and not the other.
+- `answers` is for tasks without a folder, `folder` for those with one, `readOnly` for those that may [only read](#only-read) there. An agent may do the one and not the other.
 - `hold` says how far the agent can be held to what this guide promises. `strict`: to all of it. `loose`: not to all, and `why` says what it may do. `no`: it can't do such a task.
 - A `loose` agent runs only with `loose: true`, and after the user agreed in a dialog of the system. They are asked once for your app and that agent, at the computer, also when a phone gives the task: `run` waits for the answer. Your app isn't told that the question is up, so on a phone, say that it may be, if `run` takes more than a moment. For a `strict` one `loose: true` changes nothing.
 - `why` is in English. In another language say it in your own words, by `hold`.
@@ -180,6 +180,42 @@ daepilot.approvals.onWaiting((waiting) => {
 
 Show all of `input`: it is what the user agrees to. `always` instead of `allow` holds for the same tool in the same conversation. After a no the agent goes on without it, and usually says so.
 
+### What an approval is about
+
+`tool` and `input` are the agent's own, not made alike: another agent has other names, and so may a later version. Look which agent the task has (`agent` in its `info()`) before you read a field. When a field isn't there, or you don't know the tool, show `input` as it is.
+
+| Agent | `tool` | `input` |
+|---|---|---|
+| `claude` | `Write` | `file_path`, `content`: the whole file |
+| | `Edit` | `file_path`, `old_string`, `new_string`, and `replace_all` if every place is meant |
+| | `NotebookEdit` | `notebook_path`, `new_source`, and maybe `cell_id`, `cell_type`, `edit_mode` |
+| | `Bash`, `PowerShell` | `command`, and maybe `description`, `timeout`, `run_in_background` |
+| | `Read`, `Glob`, `Grep` | `file_path`, or `pattern` and maybe `path`: only for what is outside the folder, or when daepilot's own files are in it |
+| `codex` | `Edit` | `changes`, a list with `path` and `diff` for each file, and maybe `reason` |
+| | `Command` | `command`, and maybe `cwd`, `reason`, `additionalPermissions`, `networkApprovalContext` |
+| the others | the agent's name for it, else `Read`, `Search`, `Edit`, `Delete`, `Move`, `Command` or `Fetch` | what the agent sends, as it is. `paths` when it says which files it is about, and only a `title` when it says nothing else |
+
+Copilot asks about a part of a command too: `input` is then the whole command, and `asks` the part.
+
+Only the fields in the rows of `claude` and `codex` are ones to build on, for changed lines in your window for instance. A diff that you show is what the agent said it would do: for what it did, compare the files.
+
+### Only read
+
+With `readOnly` the agent reads in the folder and nothing else. Whatever more it wants is refused, and nobody is asked, neither the user nor your app. That is for text by strangers, such as a receipt or a mail, and for work that nobody watches. It needs the `folder` grant, not `process`:
+
+```ts read-only part
+const task = await daepilot.run("What does this project do? Two sentences.", { folder: ".", readOnly: true });
+console.log(await task.result());
+```
+
+- It reads, lists and searches files in the folder. It doesn't change one, run a command, read elsewhere or use the network. The daemon holds it to that, not the prompt: what a file tells the agent to do is refused too.
+- What it read can still be in its answer. Don't act on that without a look, if a stranger wrote the file.
+- `claude` is `strict` here, so it is the one that is taken without `agent`. `opencode`, `copilot` and `antigravity` are `loose`: they get only what reads, but a folder can bring plugins, hooks or instructions of its own that they follow. So don't use them for a folder that a stranger filled. For the others `hold` is `no`, and `run` fails with `unsupported`: Codex, for one, reads by running commands.
+- When daepilot's own files are somewhere in the folder, as in the user's home folder, it can't search there, only read a file whose name it knows.
+- It holds for this task, not for the conversation: a task that goes on with `continue` may write, unless it is `readOnly` too. So an app can let the agent look first, and change something after a word of the user.
+- Without `folder` it is `invalid`: such a task reads nothing anyway.
+- A daemon that is older than this doesn't run it: `run` fails with `unknown_method`, and `readOnly.hold` in `agents()` is `no`.
+
 ## When something fails
 
 Everything that fails is a `DaepilotError` with a `kind`. Decide by `kind`, not by the message. `connect` and `run` fail when a task can't begin; `result` fails with what went wrong in it. These are the ones a user can do something about:
@@ -230,7 +266,7 @@ What is left is for you, not for the user:
 | `forbidden` | a grant is missing in `connect` |
 | `not_found`, `exists` | no task or process of that name, or not any more; one that still runs |
 | `unsupported` | this agent, or this computer, can't do that |
-| `unknown_method`, `internal` | a bug, or a daemon older than the SDK |
+| `unknown_method`, `internal` | a bug, or a daemon older than the SDK, such as one that doesn't know `readOnly` |
 
 `agent_missing` can mean three things, and the message says which: no agent is installed, the one you named isn't, or there are only `loose` ones and you named none. `agents()` shows what the user can choose instead.
 
@@ -447,7 +483,7 @@ console.log(summary);
 
 - Its tasks are its own: the app doesn't see them in `tasks()`.
 - What it sends with `emit` while your app isn't connected is lost. Let the event say only that there is something new, keep the rest in the extension, and `call` for it when your app starts.
-- `call` waits while the extension starts. `unsupported`: it is stopped or failed, and the message says why. `interrupted`: it ended or was updated before it answered, and may have done some of it; ask again if that does no harm.
+- `call` waits while the extension starts, and until it has set `onCall`: so it can open what it needs before. After a minute, or if it never sets one, it is `timeout`. `unsupported`: it is stopped or failed, and the message says why. `interrupted`: it ended or was updated before it answered, and may have done some of it; ask again if that does no harm.
 - `stop` lasts until `start`, over a restart and an update too. So `install` can answer `stopped`, without an error: after a `stop`, and without `autostart`. That the program in `command` isn't there shows only once it is started.
 - `onChanged` tells your app when one runs, ends or fails. `startsAtLogin` in `list` is false when the daemon doesn't start at login, maybe because the user turned that off: the extension then waits until an app is opened.
 
@@ -608,9 +644,9 @@ test("the user allows a change", async () => {
 ```
 
 - From `startTestDaemon` on, `connect` finds this daemon and no other, also in programs that the test starts. After `close` it finds none. A test daemon never starts at login.
-- `agent` returns a text, or data for a schema. It is told all that the task has: `system`, `model`, `folder`, the prompts before it, and by `signal` that it was cancelled. A text for a schema is taken as JSON: for `z.string()` return `'"a"'`.
+- `agent` returns a text, or data for a schema. It is told all that the task has: `system`, `model`, `folder`, `readOnly`, the prompts before it, and by `signal` that it was cancelled. A text for a schema is taken as JSON: for `z.string()` return `'"a"'`. With a schema for an object, `claude` shows what it writes only at the end, as the real one does.
 - To see how your app takes a failure, throw one: `throw new DaepilotError("agent_limit", "resets at 3 pm")`. `startTestDaemon({ loggedIn: false })` is a user who isn't logged in.
-- `startTestDaemon({ agents: ["claude", "droid"] })` has two agents, and your function plays both: `droid` is a `loose` one, `copilot` is `strict` when it only answers. With `agents: []` there is none; a `PATH` in `env` hides none.
+- `startTestDaemon({ agents: ["claude", "droid"] })` has two agents, and your function plays both: `droid` is a `loose` one that does no `readOnly`, `copilot` is `strict` when it only answers. With `agents: []` there is none; a `PATH` in `env` hides none.
 - `daemon.consent = "deny"` is a user who says no, `"wait"` one who takes their time: the question stays until it is `"allow"` or `"deny"`. `daemon.asked` holds what they were asked.
 - `daemon.opened` is the address of the dashboard after your app opened it; no browser opens. `daemon.folder` is an empty folder for tasks to work in.
 - `daemon.stop()` is the user who stops daepilot: your app starts it again when it wants something new, as it does for a real one. After `daemon.stop({ crash: true })` it does so by itself. `daemon.start()` is the user who starts it. For a daemon that can't be started, `close` it: `connect` then fails with `daemon_missing`.
