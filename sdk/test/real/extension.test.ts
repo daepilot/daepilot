@@ -168,7 +168,8 @@ describe("extensions of the real daemon", { skip: unready }, () => {
     await extensions.install(await make('(await extension()).onCall((method) => (method === "end" ? process.exit(1) : "ok"));'));
     await assert.rejects(extensions.call("one", "end"), { kind: "interrupted" });
     assert.equal(await extensions.call("one", "x"), "ok");
-    assert.deepEqual(states, ["stopped", "starting", "running", "starting", "starting: it ended (exit code: 1)", "running"]);
+    const code = process.platform === "win32" ? "exit code" : "exit status";
+    assert.deepEqual(states, ["stopped", "starting", "running", "starting", `starting: it ended (${code}: 1)`, "running"]);
     await daemon.stop();
     const call = extensions.call("one", "x");
     await daemon.start();

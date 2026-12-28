@@ -6,7 +6,7 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { createServer, type AddressInfo, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
@@ -127,7 +127,8 @@ export class TestDaemon {
   readonly home: string;
   /** An empty one for tasks to work in, gone after `close`. */
   readonly folder: string;
-  #root = mkdtempSync(join(tmpdir(), "daepilot-test-"));
+  // As the agent is told it: the folder for temporary files can be a link (macOS) or a short name (Windows).
+  #root = realpathSync.native(mkdtempSync(join(tmpdir(), "daepilot-test-")));
   #program: string;
   #env: NodeJS.ProcessEnv;
   #consent: Consent = "allow";
