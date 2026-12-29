@@ -98,6 +98,22 @@ test("a package for each program, and the SDK that brings them", () => {
   assert.ok(existsSync(join(repo, "out/sdk/dist/index.js")));
 });
 
+test("`daepilot` is the SDK of the same version by another name", () => {
+  putPrograms();
+  assert.equal(run("version.mjs", "7.8.9").status, 0);
+  const made = run("npm.mjs", programs, join(repo, "out"), "--partial");
+  assert.equal(made.status, 0, made.stderr);
+  const its = manifest("daepilot");
+  assert.deepEqual([its.name, its.version, its.private], ["daepilot", "7.8.9", true]);
+  assert.deepEqual(its.dependencies, { "@daepilot/sdk": "7.8.9" });
+  assert.deepEqual(Object.keys(its.exports), Object.keys(manifest("sdk").exports));
+  for (const file of Object.values(its.exports).flatMap((entry) => Object.values(entry))) {
+    assert.ok(existsSync(join(repo, "out/daepilot", file)), file);
+    assert.ok(its.files.includes(file.slice(2)), file);
+  }
+  assert.match(readFileSync(join(repo, "out/daepilot/README.md"), "utf8"), /official name of this package is \[`@daepilot\/sdk`\]/);
+});
+
 test("a missing program is an error", () => {
   putPrograms();
   rmSync(join(programs, process.platform === "linux" ? "daepilot-darwin-x64" : "daepilot-linux-x64"));
@@ -120,7 +136,7 @@ test("nothing to publish without a licence", () => {
   assert.equal(make().status, 1);
   writeFileSync(join(repo, "LICENSE"), "the text");
   assert.equal(make().status, 0);
-  for (const name of ["sdk", "bin-win32-arm64"]) {
+  for (const name of ["sdk", "bin-win32-arm64", "daepilot"]) {
     assert.equal(manifest(name).license, "TEST");
     assert.equal(manifest(name).private, undefined);
     assert.equal(readFileSync(join(repo, "out", name, "LICENSE"), "utf8"), "the text");

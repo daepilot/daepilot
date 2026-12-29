@@ -1,4 +1,5 @@
-// Makes the npm packages: the SDK, and one for each computer's daepilot program, which npm picks from by itself.
+// Makes the npm packages: the SDK, one for each computer's daepilot program, which npm picks from by itself, and
+// `daepilot`, the SDK by a shorter name.
 //
 //   node scripts/npm.mjs <programs> <out> [--partial]
 //
@@ -81,4 +82,33 @@ for (const target of targets) {
 const optionalDependencies = Object.fromEntries(targets.map((target) => [`@daepilot/bin-${target}`, version]));
 write("sdk", { ...sdk, optionalDependencies }, (folder) => {
   cpSync(join(root, "sdk/dist"), join(folder, "dist"), { recursive: true });
+});
+
+// What `@daepilot/sdk` is for whoever asks, Node, a bundler for a page or TypeScript, is decided there: so there is no
+// entry for browsers here.
+const entries = Object.keys(sdk.exports).map((entry) => [entry, entry === "." ? "index" : entry.slice(2)]);
+const alias = {
+  name: "daepilot",
+  version,
+  private: isPrivate,
+  description: "Another name for @daepilot/sdk.",
+  license,
+  type: "module",
+  exports: Object.fromEntries(entries.map(([entry, file]) => [entry, { types: `./${file}.d.ts`, default: `./${file}.js` }])),
+  sideEffects: false,
+  files: entries.flatMap(([, file]) => [`${file}.js`, `${file}.d.ts`]),
+  engines: sdk.engines,
+  dependencies: { [sdk.name]: version },
+};
+write("daepilot", alias, (folder) => {
+  for (const [entry, file] of entries) {
+    const all = `export * from "${sdk.name}${entry.slice(1)}";\n`;
+    writeFileSync(join(folder, `${file}.js`), all);
+    writeFileSync(join(folder, `${file}.d.ts`), all);
+  }
+  const readme = `# daepilot
+
+The official name of this package is [\`${sdk.name}\`](https://www.npmjs.com/package/${sdk.name}). This one only exports it again, in the same version.
+`;
+  writeFileSync(join(folder, "README.md"), readme);
 });

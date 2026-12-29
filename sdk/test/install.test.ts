@@ -1,15 +1,17 @@
 // The whole way for an app that only has the packages, with the real daemon (`cargo build` first) in temporary homes.
 
 import assert from "node:assert/strict";
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { execFileSync, execSync, spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
+import { runInNewContext } from "node:vm";
 import { afterEach, beforeEach, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
+import ts from "typescript";
 import { VERSION } from "../src/index.ts";
 import { waitFor } from "./fake-daemon.ts";
 import { code } from "./guide.ts";
@@ -155,6 +157,95 @@ test("nothing installed: the package's program is, starts and is connected to", 
   assert.equal(await one.does(`daepilot.process.start(${forever}).then((p) => p.name)`), "a");
   assert.equal((await two.does("daepilot.status()")).version, newer);
   assert.equal(starts(), 4);
+});
+
+test("`daepilot`, installed by npm into an empty folder, is the SDK", options, async () => {
+  make("made");
+  const app = join(folder, "app");
+  const packed = join(app, "packed");
+  mkdirSync(packed, { recursive: true });
+  const npm = (...args: string[]) => {
+    const quiet = ["--offline", "--ignore-scripts", "--no-audit", "--no-fund", "--loglevel=error"];
+    const its = { ...process.env, npm_config_cache: join(folder, "npm-cache"), npm_config_update_notifier: "false" };
+    // In a shell, as Windows needs one for npm.
+    execSync(["npm", ...args, ...quiet].join(" "), { cwd: app, env: its, stdio: ["ignore", "ignore", "inherit"] });
+  };
+  // Where the registry would be: what the SDK needs is packed too, from what this repository installed.
+  const from = join(app, "from");
+  const [made, noble] = [join(folder, "made", "node_modules", "@daepilot"), join(root, "sdk", "node_modules", "@noble")];
+  cpSync(join(folder, "made-packages", "daepilot"), join(from, "daepilot"), { recursive: true });
+  for (const name of ["sdk", `bin-${target}`]) cpSync(join(made, name), join(from, name), { recursive: true });
+  for (const name of ["ciphers", "curves", "hashes"]) cpSync(join(noble, name), join(from, name), { recursive: true });
+  npm("pack", ...readdirSync(from).map((name) => `./from/${name}`), "--pack-destination", "packed");
+  rmSync(from, { recursive: true });
+  writeFileSync(join(app, "package.json"), '{ "type": "module" }');
+  npm("install", ...readdirSync(packed).map((file) => `./packed/${file}`));
+  // One SDK, not another one inside of `daepilot`.
+  assert.ok(!existsSync(join(app, "node_modules", "daepilot", "node_modules")));
+
+  writeFileSync(
+    join(app, "main.mjs"),
+    `import { connect } from "daepilot";
+     const daepilot = await connect({ app: "short", name: "Short" });
+     console.log((await daepilot.status()).version);
+     await daepilot.close();
+     for (const entry of ["", "/device", "/testing"]) {
+       const [short, sdk] = await Promise.all([import("daepilot" + entry), import("@daepilot/sdk" + entry)]);
+       const names = Object.keys(sdk);
+       console.log(names.length > 0 && names.join() === Object.keys(short).join() && names.every((name) => short[name] === sdk[name]));
+     }`,
+  );
+  const said = execFileSync(process.execPath, ["main.mjs"], { cwd: app, env, encoding: "utf8" });
+  assert.deepEqual(said.trim().split("\n"), [VERSION, "true", "true", "true"]);
+
+  // The types: right, wrong, and all names of them.
+  const main = join(app, "main.ts");
+  writeFileSync(
+    main,
+    `import { connect, type Daepilot, type RunOptions } from "daepilot";
+     import { pair } from "daepilot/device";
+     import { startTestDaemon, type TestDaemon } from "daepilot/testing";
+     import * as sdk from "@daepilot/sdk";
+     const how: RunOptions = { readOnly: true };
+     const daepilot: Daepilot = await connect({ app: "short", name: "Short" });
+     export const text: string = await (await daepilot.run("hi", how)).result();
+     export const same: typeof connect = sdk.connect;
+     export const daemon: TestDaemon = await startTestDaemon();
+     // @ts-expect-error: the app has no name
+     await connect({ app: "short" });
+     // @ts-expect-error: not an invitation
+     await pair(1, { name: "x" });`,
+  );
+  for (const [module, moduleResolution] of [
+    [ts.ModuleKind.NodeNext, ts.ModuleResolutionKind.NodeNext],
+    [ts.ModuleKind.ESNext, ts.ModuleResolutionKind.Bundler],
+  ] as const) {
+    const typeRoots = [join(root, "sdk", "node_modules", "@types")];
+    const how = { module, moduleResolution, target: ts.ScriptTarget.ES2023, strict: true, noEmit: true, typeRoots, types: ["node"] };
+    const program = ts.createProgram([main], how);
+    const wrong = ts.getPreEmitDiagnostics(program).map(({ messageText }) => ts.flattenDiagnosticMessageText(messageText, "\n"));
+    assert.deepEqual(wrong, []);
+    const checker = program.getTypeChecker();
+    const names = (entry: string) => {
+      const { resolvedModule } = ts.resolveModuleName(entry, main, how, ts.sys, undefined, undefined, ts.ModuleKind.ESNext);
+      const file = program.getSourceFile(resolvedModule!.resolvedFileName)!;
+      return checker.getExportsOfModule(checker.getSymbolAtLocation(file)!).map((its) => its.name).sort();
+    };
+    for (const entry of ["", "/device", "/testing"]) {
+      assert.deepEqual(names(`daepilot${entry}`), names(`@daepilot/sdk${entry}`));
+    }
+    assert.ok(names("daepilot").includes("AgentInfo"));
+  }
+
+  // In a page.
+  const page = async (code: string) => {
+    const stdin = { contents: code, resolveDir: app };
+    const { outputFiles } = await build({ stdin, bundle: true, write: false, platform: "browser", format: "iife", globalName: "sdk", logLevel: "silent" });
+    return outputFiles[0]!.text;
+  };
+  const failed = runInNewContext(`${await page('export * from "daepilot"')}; sdk.connect({}).catch((error) => error)`);
+  assert.match((await failed).message, /doesn't work in a browser/);
+  assert.match(await page('export * from "daepilot/device"'), /pair/);
 });
 
 test("two apps of different versions that start at the same moment", options, async () => {
