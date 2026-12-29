@@ -18,7 +18,7 @@ let programs;
 
 beforeEach(() => {
   repo = mkdtempSync(join(tmpdir(), "daepilot-scripts-"));
-  const files = ["Cargo.toml", "Cargo.lock", "sdk/package.json", "sdk/package-lock.json", "sdk/src/version.ts"];
+  const files = ["Cargo.toml", "Cargo.lock", "sdk/package.json", "sdk/package-lock.json", "sdk/src/version.ts", "daemon/THIRD-PARTY.txt"];
   const scripts = ["scripts/version.mjs", "scripts/npm.mjs"];
   for (const file of [...files, ...scripts, ...members.map((m) => `${m}/Cargo.toml`)]) {
     cpSync(join(root, file), join(repo, file));
@@ -89,6 +89,9 @@ test("a package for each program, and the SDK that brings them", () => {
     const its = manifest(`bin-${os}-${cpu}`);
     assert.deepEqual([its.name, its.version, its.os, its.cpu, its.private], [name, version, [os], [cpu], true]);
     assert.equal(dependency, version);
+    // the licences of what is in the program go with it
+    assert.ok(its.files.includes("THIRD-PARTY.txt"));
+    assert.match(readFileSync(join(repo, "out", `bin-${os}-${cpu}`, "THIRD-PARTY.txt"), "utf8"), /^ring [\d.]+: /m);
     const program = os === "win32" ? "daepilot.exe" : "daepilot";
     assert.match(readFileSync(join(repo, "out", `bin-${os}-${cpu}`, "bin", program), "utf8"), new RegExp(`^${os}-${cpu}`));
   }

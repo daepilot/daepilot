@@ -69,7 +69,7 @@ for (const target of targets) {
     cpu: [cpu],
     // Built against glibc.
     libc: os === "linux" ? ["glibc"] : undefined,
-    files: ["bin"],
+    files: ["bin", "THIRD-PARTY.txt"],
   };
   write(`bin-${target}`, manifest, (folder) => {
     mkdirSync(join(folder, "bin"));
@@ -77,6 +77,7 @@ for (const target of targets) {
     copyFileSync(programOf(target), program);
     // Artifacts lose it on their way.
     chmodSync(program, 0o755);
+    copyFileSync(join(root, "daemon/THIRD-PARTY.txt"), join(folder, "THIRD-PARTY.txt"));
   });
 }
 const optionalDependencies = Object.fromEntries(targets.map((target) => [`@daepilot/bin-${target}`, version]));
