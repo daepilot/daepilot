@@ -127,14 +127,18 @@ test("nothing to publish without a licence", () => {
   putPrograms();
   edit("sdk/package.json", (text) => text.replace(/ {2}"private": true,\r?\n/, ""));
   const make = () => run("npm.mjs", programs, join(repo, "out"), "--partial");
-  const { status, stderr } = make();
-  assert.equal(status, 1);
-  assert.match(stderr, /without a licence/);
-  assert.ok(!existsSync(join(repo, "out")));
-
-  edit("sdk/package.json", (text) => text.replace('"type":', '"license": "TEST",\n  "type":'));
-  assert.equal(make().status, 1);
+  const refused = () => {
+    const { status, stderr } = make();
+    assert.equal(status, 1);
+    assert.match(stderr, /without a licence/);
+    assert.ok(!existsSync(join(repo, "out")));
+  };
+  // its name without its text, and its text without its name
+  refused();
   writeFileSync(join(repo, "LICENSE"), "the text");
+  edit("sdk/package.json", (text) => text.replace(/ {2}"license": "[^"]*",\r?\n/, ""));
+  refused();
+  edit("sdk/package.json", (text) => text.replace('"type":', '"license": "TEST",\n  "type":'));
   assert.equal(make().status, 0);
   for (const name of ["sdk", "bin-win32-arm64", "daepilot"]) {
     assert.equal(manifest(name).license, "TEST");
