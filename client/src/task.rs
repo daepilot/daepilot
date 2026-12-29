@@ -7,7 +7,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -47,7 +47,9 @@ impl Task {
 
     /// Hears the answer as it is written: all of it so far, and what is new in it since the last time. An agent starts
     /// its answer over when it has used a tool: all of it is then new. Called on the reading thread, as output is.
+    /// What there is by then is told before `wait` and `result` give the task's end.
     pub fn on_text(&self, f: impl FnMut(&str, &str) + Send + 'static) {
+        self.known.unheard.fetch_add(1, Ordering::SeqCst);
         lock(&self.known.joining).push(Reader {
             read: Box::new(f),
             at: 0,
@@ -76,15 +78,23 @@ impl Task {
             end = lock(&self.known.end);
         }
         loop {
+            let left = until.saturating_duration_since(Instant::now());
             match &*end {
-                Some(Ok(task)) => return Ok(Some(task.clone())),
+                // who asked for its text after its end gets that first, if it can come and this isn't who tells it
+                Some(Ok(task))
+                    if left.is_zero()
+                        || self.known.unheard.load(Ordering::SeqCst) == 0
+                        || self.inner.conn().is_none()
+                        || may_wait("").is_err() =>
+                {
+                    return Ok(Some(task.clone()));
+                }
                 Some(Err(why)) => return Err(Error::Refused(why.clone())),
-                None => {}
+                _ => {}
             }
             if let Some(why) = self.inner.hopeless() {
                 return Err(why);
             }
-            let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return Ok(None);
             }
@@ -225,6 +235,8 @@ pub struct Known {
     written: Mutex<Written>,
     /// who wants to read: joins the others when they are told next, so that one may ask for it from within
     joining: Mutex<Vec<Reader>>,
+    /// how many of those haven't been told yet what there is
+    unheard: AtomicUsize,
     /// how it stands is being asked: the answer tells all that was missed
     looking: AtomicBool,
     /// how it ended, or why the daemon doesn't say
@@ -232,11 +244,29 @@ pub struct Known {
     ended: Condvar,
 }
 
+/// Those who joined have heard what there is, also when one of them panicked over it.
+struct Heard<'a>(&'a AtomicUsize, usize);
+
+impl Drop for Heard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(self.1, Ordering::SeqCst);
+    }
+}
+
 impl Known {
+    /// Changes what is known of the answer and tells it to all who read, those who joined meanwhile too.
+    fn hear<T>(&self, change: impl FnOnce(&mut Written) -> T) -> T {
+        let mut w = lock(&self.written);
+        let mut joined = std::mem::take(&mut *lock(&self.joining));
+        let _heard = Heard(&self.unheard, joined.len());
+        w.readers.append(&mut joined);
+        let changed = change(&mut w);
+        w.tell();
+        changed
+    }
+
     fn told(&self, all: &Tasks, task: &protocol::Task) {
-        {
-            let mut w = lock(&self.written);
-            w.readers.append(&mut lock(&self.joining));
+        self.hear(|w| {
             if let Some(text) = &task.text {
                 // from just before the last piece that came: nothing new
                 let old = !task.state.ended() && w.text.starts_with(text.as_str());
@@ -244,15 +274,20 @@ impl Known {
                     w.replace(text);
                 }
             }
-            w.tell();
-        }
+        });
         if task.state.ended() {
             self.over(all, Ok(task.clone()));
         }
     }
 
     fn over(&self, all: &Tasks, end: Result<protocol::Task, Failure>) {
-        *lock(&self.end) = Some(end);
+        {
+            let mut known = lock(&self.end);
+            // an end that is known stays, also when the daemon has forgotten the task since
+            if end.is_ok() || !matches!(&*known, Some(Ok(_))) {
+                *known = Some(end);
+            }
+        }
         self.ended.notify_all();
         let mut all = lock(&all.0);
         if let Some(same) = all.get_mut(&self.id) {
@@ -264,11 +299,7 @@ impl Known {
     }
 
     fn wrote(&self, at: u64, text: &str) -> bool {
-        let mut w = lock(&self.written);
-        w.readers.append(&mut lock(&self.joining));
-        let fits = w.add(at, text);
-        w.tell();
-        fits
+        self.hear(|w| w.add(at, text))
     }
 }
 
@@ -284,6 +315,7 @@ impl Tasks {
                 id: id.into(),
                 written: Mutex::default(),
                 joining: Mutex::default(),
+                unheard: AtomicUsize::new(0),
                 looking: AtomicBool::new(false),
                 end: Mutex::default(),
                 ended: Condvar::new(),
@@ -322,7 +354,11 @@ impl Tasks {
             match answer.map(One::deserialize) {
                 Ok(Ok(one)) => of.told(&all, &one.task),
                 // no such task, or the app may not have any. A daemon that restarts says so at the next connection
-                Err(why) if why.kind != ErrorKind::Draining => of.over(&all, Err(why)),
+                Err(why) if why.kind != ErrorKind::Draining => {
+                    // (what is known already is all there will be)
+                    of.hear(|_| {});
+                    of.over(&all, Err(why));
+                }
                 _ => {}
             }
         });

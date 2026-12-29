@@ -68,6 +68,55 @@ fn a_task_is_given_and_its_answer_comes_as_it_is_written() {
     assert_eq!(c.tasks().unwrap(), [info]);
 }
 
+/// A quick task can be over before the app gets to say that it wants to read.
+#[test]
+fn who_reads_after_the_end_hears_the_answer_before_the_result() {
+    let d = TestDaemon::start("late");
+    d.agent(|turn| {
+        turn.say("one ");
+        turn.say("two");
+        Ok(Value::Null)
+    });
+    let c = d.client("app");
+    for _ in 0..20 {
+        let task = c.run("count").unwrap();
+        assert_eq!(task.result().unwrap(), "one two");
+        let told = [read(&task), read(&task)];
+        assert_eq!(task.result().unwrap(), "one two");
+        for told in told {
+            assert_eq!(
+                *told.lock().unwrap(),
+                [("one two".into(), "one two".into())]
+            );
+        }
+    }
+    // its end is known, whether there is a connection to hear the text from or not
+    let task = c.run("count").unwrap();
+    task.result().unwrap();
+    c.offline(true);
+    let told = read(&task);
+    assert_eq!(task.result().unwrap(), "one two");
+    c.offline(false);
+    assert!(wait(|| !told.lock().unwrap().is_empty()));
+}
+
+/// Who is told waits for nobody, itself included.
+#[test]
+fn an_end_that_is_known_can_be_asked_for_in_a_callback() {
+    let d = TestDaemon::start("callback-end");
+    let c = d.client("app");
+    d.agent(|turn| {
+        turn.say("hi");
+        Ok(Value::Null)
+    });
+    let task = c.run("x").unwrap();
+    task.result().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let same = task.clone();
+    task.on_text(move |_, _| drop(tx.send(same.result().unwrap())));
+    assert_eq!(rx.recv_timeout(SOON).unwrap(), "hi");
+}
+
 #[test]
 fn an_answer_is_data_that_matches_its_schema() {
     #[derive(Debug, PartialEq, Deserialize)]
