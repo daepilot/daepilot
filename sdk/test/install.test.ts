@@ -1,11 +1,11 @@
 // The whole way for an app that only has the packages, with the real daemon (`cargo build` first) in temporary homes.
 
 import assert from "node:assert/strict";
-import { execFileSync, execSync, spawn, type ChildProcess } from "node:child_process";
+import { execFileSync, execSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { runInNewContext } from "node:vm";
 import { afterEach, beforeEach, test } from "node:test";
@@ -197,6 +197,27 @@ test("`daepilot`, installed by npm into an empty folder, is the SDK", options, a
   );
   const said = execFileSync(process.execPath, ["main.mjs"], { cwd: app, env, encoding: "utf8" });
   assert.deepEqual(said.trim().split("\n"), [VERSION, "true", "true", "true"]);
+
+  // Its command, as npx runs it: what only looks installs nothing, and what starts a daemon starts the installed one.
+  const bin = join(app, "node_modules", ".bin");
+  const daepilot = (home: string, ...args: string[]) => {
+    const its = { ...env, DAEPILOT_HOME: home, PATH: [bin, dirname(process.execPath), process.env.PATH].join(delimiter) };
+    const { status, stdout, stderr } = spawnSync(`daepilot ${args.join(" ")}`, { cwd: app, env: its, encoding: "utf8", shell: true, timeout: 60_000 });
+    return { status, said: (stdout + stderr).trim() };
+  };
+  const fresh = join(folder, "fresh");
+  assert.deepEqual(daepilot(fresh, "--version"), { status: 0, said: `daepilot ${VERSION}` });
+  assert.deepEqual(daepilot(fresh, "status"), { status: 1, said: "the daemon isn't running" });
+  assert.ok(!existsSync(join(fresh, "bin")));
+  try {
+    const { status, said } = daepilot(fresh, "open", "--url");
+    assert.equal(status, 0, said);
+    assert.match(said, /^http:\/\/127\.0\.0\.1:\d+\/#/);
+    assert.ok(existsSync(join(fresh, "bin", exe)));
+    assert.match(daepilot(fresh, "status").said, new RegExp(VERSION));
+  } finally {
+    assert.equal(daepilot(fresh, "daemon", "stop").status, 0);
+  }
 
   // The types: right, wrong, and all names of them.
   const main = join(app, "main.ts");

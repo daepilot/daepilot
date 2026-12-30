@@ -598,7 +598,7 @@ await daepilot.openDashboard();
 
 It shows no prompts and no answers, and the time only of `run`, not of what your app does with `process`.
 
-The same is in the terminal, with the program in `~/.daepilot/bin`:
+The same is in the terminal, with `npx daepilot …` or the program in `~/.daepilot/bin`:
 
 ```sh
 daepilot status            # what runs, for which app; --watch keeps it up to date

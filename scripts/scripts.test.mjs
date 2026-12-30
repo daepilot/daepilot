@@ -114,6 +114,8 @@ test("`daepilot` is the SDK of the same version by another name", () => {
     assert.ok(existsSync(join(repo, "out/daepilot", file)), file);
     assert.ok(its.files.includes(file.slice(2)), file);
   }
+  assert.deepEqual([its.bin, manifest("sdk").bin], [{ daepilot: "cli.js" }, { daepilot: "dist/cli.js" }]);
+  assert.ok(existsSync(join(repo, "out/daepilot/cli.js")) && its.files.includes("cli.js"));
   assert.match(readFileSync(join(repo, "out/daepilot/README.md"), "utf8"), /official name of this package is \[`@daepilot\/sdk`\]/);
 });
 

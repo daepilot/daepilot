@@ -18,6 +18,9 @@
       "default": "./dist/testing.js"
     }
   },
+  "bin": {
+    "daepilot": "dist/cli.js"
+  },
   "sideEffects": false,
   "files": ["dist"],
   "engines": {
