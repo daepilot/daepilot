@@ -1,8 +1,10 @@
-import { resolve } from "node:path";
+import { fromBase64, toBase64 } from "./bytes.ts";
 import { DaepilotError, hasKind } from "./error.ts";
 import type { Link } from "./link.ts";
 import { Listeners, quiet } from "./listeners.ts";
-import type { ProcessInfo, TerminalSize } from "./wire.ts";
+import { check } from "./options.ts";
+import { Utf8 } from "./utf8.ts";
+import type { ProcessEnd, ProcessInfo, TerminalSize } from "./wire.ts";
 
 /** Output that came before anyone listened: at most this much is held. */
 const HELD_BYTES = 8 * 1024 * 1024;
@@ -15,19 +17,37 @@ export interface StartOptions {
   folder?: string;
   /** Changes to the environment: a value sets, null removes. */
   env?: Record<string, string | null>;
-  /** The whole environment to start from. Without it: the daemon's. */
-  baseEnv?: Record<string, string>;
+  /**
+   * The whole environment to start from, `process.env` for the app's own. Without it: the user's, as a
+   * new terminal has it.
+   */
+  baseEnv?: Record<string, string | undefined>;
   /** In a terminal of this size. Without it: plain pipes. */
   terminal?: TerminalSize;
   /** Stays when the app is gone. */
   keep?: boolean;
 }
 
+const OPTIONS: Record<keyof StartOptions, true> = {
+  name: true,
+  command: true,
+  folder: true,
+  env: true,
+  baseEnv: true,
+  terminal: true,
+  keep: true,
+};
+
 export interface Output {
   /** 0: the terminal, or stdout. 1: stderr. */
   stream: number;
   /** Offset of the first byte. A jump: the daemon no longer had what came before. */
   at: number;
+  /**
+   * The size the terminal had. Drawn at that size, all of it reads as it did when it was written. Missing: no terminal,
+   * or the daemon is older than this.
+   */
+  size?: TerminalSize;
 }
 
 interface Piece extends Output {
@@ -44,9 +64,9 @@ export class Process {
   #next: number[];
   #held: Piece[] = [];
   #heldBytes = 0;
-  #exit: { code: number | null } | undefined;
+  #exit: { code: number | null; end: ProcessEnd | null } | undefined;
   #onOutput = new Listeners<[bytes: Uint8Array, output: Output]>();
-  #onExit = new Listeners<[code: number | null]>();
+  #onExit = new Listeners<[code: number | null, end: ProcessEnd | null]>();
 
   /** @internal */
   constructor(link: Link, live: Set<Process>, coming: Map<string, number>, info: ProcessInfo, from: number[]) {
@@ -76,29 +96,37 @@ export class Process {
 
   /** The output as text, also when a character is split over two pieces. */
   onText(listener: (text: string, stream: number) => void): () => void {
-    const decoders: { decoder: TextDecoder; next: number }[] = [];
+    const decoders: { decoder: Utf8; next: number }[] = [];
     return this.onOutput((bytes, { stream, at }) => {
       let state = decoders[stream];
-      if (state?.next !== at) state = decoders[stream] = { decoder: new TextDecoder(), next: at };
+      if (state?.next !== at) state = decoders[stream] = { decoder: new Utf8(), next: at };
       state.next += bytes.length;
-      const text = state.decoder.decode(bytes, { stream: true });
+      const text = state.decoder.decode(bytes, true);
       if (text) listener(text, stream);
     });
   }
 
-  /** After the last output, also when it ended before this call. null: ended without a code, or lost with the daemon. */
-  onExit(listener: (code: number | null) => void): () => void {
+  /**
+   * After the last output, also when it ended before this call. `code` null: ended without a code, or lost with the
+   * daemon. `end` null: lost, or ended because the user removed the app, or the daemon is too old to say why.
+   */
+  onExit(listener: (code: number | null, end: ProcessEnd | null) => void): () => void {
     const stop = this.#onExit.add(listener);
     queueMicrotask(() => this.#deliver());
     return stop;
   }
 
+  /** Waits for its end: the exit code, or null as in `onExit`. */
+  ended(): Promise<number | null> {
+    return new Promise((resolve) => this.onExit(resolve));
+  }
+
   /** Done when the daemon has it. After `disconnected` it may or may not have been written. */
   write(data: string | Uint8Array): Promise<void> {
-    const bytes = typeof data === "string" ? Buffer.from(data) : Buffer.from(data.buffer, data.byteOffset, data.length);
+    const bytes = typeof data === "string" ? new TextEncoder().encode(data) : data;
     const parts: Promise<void>[] = [];
     for (let i = 0; i < bytes.length; i += WRITE_BYTES) {
-      parts.push(this.#ask("process.write", { b64: bytes.toString("base64", i, Math.min(i + WRITE_BYTES, bytes.length)) }));
+      parts.push(this.#ask("process.write", { b64: toBase64(bytes.subarray(i, i + WRITE_BYTES)) }));
     }
     return quiet(Promise.all(parts).then(() => {}));
   }
@@ -111,9 +139,26 @@ export class Process {
     return this.#ask("process.closeInput");
   }
 
-  /** Ends it and everything it started. */
+  /**
+   * Asks it to end, as Ctrl+C or a closed window does, and waits until it has. What is left of it after `waitMs`
+   * (5000 unless given, 60000 at most) is killed.
+   */
+  stop(waitMs?: number): Promise<void> {
+    return this.#exit ? Promise.resolve() : this.#ask("process.stop", { waitMs });
+  }
+
+  /** Ends it and everything it started. When it has ended already: what it left behind. */
   kill(): Promise<void> {
-    return this.#exit ? Promise.resolve() : this.#ask("process.kill");
+    if (!this.#exit) return this.#ask("process.kill");
+    // Gone with its daemon, or that is too old to know by the `id` which one is meant.
+    if (!this.#exit.end) return Promise.resolve();
+    const { name, id } = this;
+    return quiet(
+      this.#link.request("process.kill", { name, id }, () => {}).catch((error) => {
+        // Forgotten, or the name is a later one's.
+        if (!hasKind(error, "not_found")) throw error;
+      }),
+    );
   }
 
   /** Stops getting its output. Without `keep` it ends when nobody is left. */
@@ -124,10 +169,10 @@ export class Process {
     return this.#ask("process.detach");
   }
 
-  /** By name, so never after its end: the name may belong to a later process. */
+  /** Never after its end: the name may belong to a later process, and an older daemon doesn't look at the `id`. */
   #ask(method: string, params: object = {}): Promise<void> {
     if (this.#exit) return quiet(Promise.reject(new DaepilotError("not_found", `${this.name} has ended`)));
-    return quiet(this.#link.request(method, { name: this.name, ...params }, () => {}));
+    return quiet(this.#link.request(method, { name: this.name, id: this.id, ...params }, () => {}));
   }
 
   /** @internal */
@@ -136,7 +181,7 @@ export class Process {
   }
 
   /** @internal */
-  _output(stream: number, at: number, bytes: Uint8Array): void {
+  _output(stream: number, at: number, bytes: Uint8Array, size?: TerminalSize): void {
     const next = this.#next[stream] ?? at;
     if (at + bytes.length <= next) return;
     if (at < next) {
@@ -144,16 +189,16 @@ export class Process {
       at = next;
     }
     this.#next[stream] = at + bytes.length;
-    this.#held.push({ stream, at, bytes });
+    this.#held.push({ stream, at, bytes, size });
     this.#heldBytes += bytes.length;
     while (this.#heldBytes > HELD_BYTES) this.#heldBytes -= this.#held.shift()!.bytes.length;
     this.#deliver();
   }
 
   /** @internal */
-  _ended(code: number | null): void {
+  _ended(code: number | null, end: ProcessEnd | null = null): void {
     if (this.#exit) return;
-    this.#exit = { code };
+    this.#exit = { code, end };
     this.#live.delete(this);
     this.#deliver();
   }
@@ -161,12 +206,12 @@ export class Process {
   #deliver(): void {
     if (this.#onOutput.size) {
       this.#heldBytes = 0;
-      for (const { bytes, stream, at } of this.#held.splice(0)) this.#onOutput.emit(bytes, { stream, at });
+      for (const { bytes, ...output } of this.#held.splice(0)) this.#onOutput.emit(bytes, output);
     }
     if (this.#exit) {
       const listeners = this.#onExit;
       this.#onExit = new Listeners();
-      listeners.emit(this.#exit.code);
+      listeners.emit(this.#exit.code, this.#exit.end);
     }
   }
 }
@@ -176,14 +221,16 @@ export class Processes {
   #live = new Set<Process>();
   /** Names being started or opened, how often: `detach` would end what is about to arrive. */
   #coming = new Map<string, number>();
+  #onChange = new Listeners<[process: ProcessInfo]>();
 
   /** @internal */
   constructor(link: Link) {
     this.#link = link;
   }
 
-  start(options: StartOptions): Promise<Process> {
-    const folder = options.folder === undefined ? undefined : resolve(options.folder);
+  async start(options: StartOptions): Promise<Process> {
+    check("process.start", options, OPTIONS);
+    const folder = options.folder === undefined ? undefined : this.#link.folder(options.folder);
     return this.#attach("process.start", { ...options, folder }, []);
   }
 
@@ -199,6 +246,14 @@ export class Processes {
 
   list(): Promise<ProcessInfo[]> {
     return this.#link.request("process.list", {}, ({ processes }) => processes);
+  }
+
+  /**
+   * Each of the app's processes that is started, resized or has ended, whichever window or run of the app did it:
+   * `list`, kept up to date. Nothing is told while there is no connection.
+   */
+  onChange(listener: (process: ProcessInfo) => void): () => void {
+    return this.#onChange.add(listener);
   }
 
   /** Drops an ended process and its output. */
@@ -230,14 +285,24 @@ export class Processes {
   }
 
   /** @internal */
-  _output({ id, stream, at, b64 }: { id: string; stream: number; at: number; b64: string }): void {
-    const bytes = new Uint8Array(Buffer.from(b64, "base64"));
-    for (const p of [...this.#live]) if (p.id === id) p._output(stream, at, bytes);
+  _output({ id, stream, at, b64, size }: Output & { id: string; b64: string }): void {
+    const bytes = fromBase64(b64);
+    for (const p of [...this.#live]) if (p.id === id) p._output(stream, at, bytes, size);
   }
 
   /** @internal */
-  _exit({ id, code }: { id: string; code: number | null }): void {
-    for (const p of [...this.#live]) if (p.id === id) p._ended(code);
+  _exit({ id, code, end }: { id: string; code: number | null; end?: ProcessEnd }): void {
+    for (const p of [...this.#live]) if (p.id === id) p._ended(code, end);
+  }
+
+  /** @internal */
+  _changed(process: ProcessInfo): void {
+    this.#onChange.emit(process);
+  }
+
+  /** @internal The user removed the app: the daemon ended them all, after it had closed the connection. */
+  _removed(): void {
+    for (const p of [...this.#live]) p._ended(null);
   }
 
   /** @internal Connected again: goes on where the output stopped. */

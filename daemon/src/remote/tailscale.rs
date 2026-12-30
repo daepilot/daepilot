@@ -25,11 +25,40 @@ pub fn in_range(ip: IpAddr) -> bool {
 
 /// A network interface that is up.
 #[derive(Debug, Default)]
-struct Interface {
-    name: String,
+pub struct Interface {
+    pub name: String,
     /// virtual (Windows) or point-to-point (elsewhere): not a network card
-    tunnel: bool,
-    ips: Vec<IpAddr>,
+    pub tunnel: bool,
+    /// a network card (Linux: or made of one, as a bridge or a VLAN is), so other computers may be behind it. Not what
+    /// containers and virtual machines have on this computer only, nor loopback
+    pub card: bool,
+    /// Windows: it leads to other networks through a gateway. Elsewhere not told
+    pub gateway: bool,
+    /// Windows: none for a card that a bridge, a team or a virtual switch has taken. Elsewhere such a one is left out
+    pub ips: Vec<IpAddr>,
+}
+
+/// A card has a device; what is made of others names them.
+#[cfg(target_os = "linux")]
+fn is_card(name: &str) -> bool {
+    let at = std::path::Path::new("/sys/class/net").join(name);
+    at.join("device").exists()
+        || std::fs::read_dir(at)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|f| {
+                let f = f.file_name();
+                f.to_str()
+                    .and_then(|f| f.strip_prefix("lower_"))
+                    .is_some_and(is_card)
+            })
+}
+
+/// Ethernet and Wi-Fi are "en…"; "bridge100", "vmnet1", "vnic0" are of virtual machines.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn is_card(name: &str) -> bool {
+    name.starts_with("en")
 }
 
 fn is_tailscale(os: &str, i: &Interface) -> bool {
@@ -91,7 +120,7 @@ use windows_sys::Win32::Networking::WinSock::{
 };
 
 #[cfg(unix)]
-fn interfaces() -> Vec<Interface> {
+pub fn interfaces() -> Vec<Interface> {
     let mut all: Vec<Interface> = vec![];
     // SAFETY: the list is read only between getifaddrs and freeifaddrs
     unsafe {
@@ -113,8 +142,10 @@ fn interfaces() -> Vec<Interface> {
             match all.iter_mut().find(|i| i.name == name) {
                 Some(i) => i.ips.push(ip),
                 None => all.push(Interface {
+                    card: is_card(&name),
                     name,
                     tunnel,
+                    gateway: false,
                     ips: vec![ip],
                 }),
             }
@@ -124,13 +155,51 @@ fn interfaces() -> Vec<Interface> {
     all
 }
 
+/// The network cards that are up, as (LUID, name): hardware, says Windows, not what a driver makes up.
 #[cfg(windows)]
-fn interfaces() -> Vec<Interface> {
+fn cards() -> Vec<(u64, String)> {
+    use windows_sys::Win32::Foundation::NO_ERROR;
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        FreeMibTable, GetIfTable2, MIB_IF_TABLE2,
+    };
+    use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    // of InterfaceAndOperStatusFlags: the first bits are HardwareInterface and FilterInterface (a layer above a card)
+    const HARDWARE: u8 = 1;
+    const FILTER: u8 = 2;
+    let mut table: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
+    // SAFETY: the table is read between the two calls, as many rows as it says
+    unsafe {
+        if GetIfTable2(&mut table) != NO_ERROR || table.is_null() {
+            return vec![];
+        }
+        let first = std::ptr::addr_of!((*table).Table).cast();
+        let rows: &[windows_sys::Win32::NetworkManagement::IpHelper::MIB_IF_ROW2] =
+            std::slice::from_raw_parts(first, (*table).NumEntries as usize);
+        let up = rows.iter().filter(|r| {
+            let flags = r.InterfaceAndOperStatusFlags._bitfield;
+            flags & (HARDWARE | FILTER) == HARDWARE && r.OperStatus == IfOperStatusUp
+        });
+        let cards = up.map(|r| {
+            let name = r.Alias.split(|c| *c == 0).next().unwrap_or(&[]);
+            (r.InterfaceLuid.Value, String::from_utf16_lossy(name))
+        });
+        let cards = cards.collect();
+        FreeMibTable(table.cast());
+        cards
+    }
+}
+
+#[cfg(windows)]
+pub fn interfaces() -> Vec<Interface> {
     use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS};
     use windows_sys::Win32::NetworkManagement::IpHelper::*;
     use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
     use windows_sys::Win32::Networking::WinSock::AF_UNSPEC;
-    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    let flags = GAA_FLAG_SKIP_ANYCAST
+        | GAA_FLAG_SKIP_MULTICAST
+        | GAA_FLAG_SKIP_DNS_SERVER
+        | GAA_FLAG_INCLUDE_GATEWAYS;
+    let mut cards = cards();
     let mut size = 16 * 1024u32;
     // what is there may grow between two calls
     for _ in 0..4 {
@@ -148,7 +217,10 @@ fn interfaces() -> Vec<Interface> {
             let mut next = list.cast_const();
             while let Some(a) = next.as_ref() {
                 next = a.Next;
-                if a.OperStatus != IfOperStatusUp {
+                // the last two are dialled VPNs and what carries one kind of address in the other
+                if a.OperStatus != IfOperStatusUp
+                    || [IF_TYPE_PPP, IF_TYPE_TUNNEL].contains(&a.IfType)
+                {
                     continue;
                 }
                 let mut ips = vec![];
@@ -163,9 +235,20 @@ fn interfaces() -> Vec<Interface> {
                 all.push(Interface {
                     name,
                     tunnel: a.IfType == IF_TYPE_PROP_VIRTUAL,
+                    card: {
+                        let n = cards.iter().position(|(luid, _)| *luid == a.Luid.Value);
+                        n.map(|n| cards.swap_remove(n)).is_some()
+                    },
+                    gateway: !a.FirstGatewayAddress.is_null(),
                     ips,
                 });
             }
+            // no address, no entry in that list
+            all.extend(cards.into_iter().map(|(_, name)| Interface {
+                name,
+                card: true,
+                ..Interface::default()
+            }));
             return all;
         }
     }
@@ -218,6 +301,7 @@ mod tests {
                     name: name.into(),
                     tunnel,
                     ips: ips.iter().map(|i| at(i)).collect(),
+                    ..Interface::default()
                 }],
             )
             .len()

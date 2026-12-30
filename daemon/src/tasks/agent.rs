@@ -1,13 +1,14 @@
-//! What an agent is to the daemon: a program that is found, asked, and answers. One per file: claude.rs, codex.rs,
-//! pi.rs.
+//! What an agent is to the daemon: a program that is found, asked, and answers. claude.rs, codex.rs and pi.rs are one
+//! each; acp.rs is all that speak the Agent Client Protocol.
 
 use super::child::{self, Tree};
 use super::find;
 use super::schema::Schema;
+use super::store;
 use crate::module::{Approver, Outbox};
-use daepilot_protocol::{ApprovalAsk, Choice, ErrorKind, Failure, Grant};
+use daepilot_protocol::{ApprovalAsk, Choice, ErrorKind, Failure, Grant, Hold, Way};
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -16,24 +17,81 @@ use std::time::{Duration, Instant};
 const SILENCE: Duration = Duration::from_secs(30 * 60);
 /// How often a waiting runner looks up.
 pub const TICK: Duration = Duration::from_millis(500);
+/// How long an agent has to say its version, or whether it is logged in.
+pub const ASKED: Duration = Duration::from_secs(8);
+
+/// The kinds of tasks, by what the agent may do in them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Work {
+    /// it only answers
+    Answers,
+    /// it reads in a folder, and nobody is asked for more
+    ReadOnly,
+    /// it reads in a folder, and asks before the rest
+    Folder,
+}
+
+/// How far an agent can be held to a kind of task.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Held {
+    Strict,
+    /// what it may do that it shouldn't, in English and Korean: the user agrees to these words
+    Loose(&'static str, &'static str),
+    /// why it can't do it at all
+    No(&'static str),
+}
+
+impl Work {
+    pub fn of(folder: bool, read_only: bool) -> Work {
+        match (folder, read_only) {
+            (false, _) => Work::Answers,
+            (true, true) => Work::ReadOnly,
+            (true, false) => Work::Folder,
+        }
+    }
+}
+
+impl Held {
+    pub fn way(self) -> Way {
+        let (hold, why) = match self {
+            Held::Strict => (Hold::Strict, None),
+            Held::Loose(why, _) => (Hold::Loose, Some(why)),
+            Held::No(why) => (Hold::No, Some(why)),
+        };
+        Way {
+            hold,
+            why: why.map(String::from),
+        }
+    }
+}
 
 pub trait Agent: Send + Sync {
     fn id(&self) -> &'static str;
     fn name(&self) -> &'static str;
     /// The argv prefix that starts it. None: not installed.
     fn command(&self) -> Option<Vec<String>>;
-    /// Why it can't be given a task: one that only answers, or one with a folder. None: it can.
-    fn cannot(&self, folder: bool) -> Option<&'static str>;
+    /// How far it is held to such a task. The user agrees to `Loose` for all kinds at once, and isn't told of
+    /// `ReadOnly`: there it is as for `Folder`, or doesn't do it.
+    fn held(&self, work: Work) -> Held;
+    /// Whether two tasks can go on from the same one, neither knowing of the other.
+    fn forks(&self) -> bool {
+        true
+    }
+    /// The version from which on that is so. An older one is given nothing.
+    fn oldest(&self) -> &'static str {
+        "0.0.0"
+    }
     /// Asked of the agent itself; its login is never read. None: it doesn't say.
     fn logged_in(&self, command: &[String]) -> Option<bool>;
     /// Does the task, to its answer. Ends everything it started.
     fn run(&self, command: &[String], job: &Job, run: &Arc<Run>) -> Result<Answer, Failure>;
 
     fn version(&self, command: &[String]) -> Option<String> {
-        child::ask(command, &["--version"], Duration::from_secs(10))
-            .and_then(|(_, s)| find::version_in(&s))
+        child::ask(command, &["--version"], ASKED).and_then(|(_, s)| find::version_in(&s))
     }
 }
+
+const ANSWERING: &str = "Answer the request directly. You have no tools: you can't read files, run commands or look anything up.";
 
 /// What to do.
 pub struct Job {
@@ -43,20 +101,38 @@ pub struct Job {
     pub schema: Option<Schema>,
     /// where it may work; None = it only answers
     pub folder: Option<PathBuf>,
+    /// it may only read there
+    pub read_only: bool,
+    /// the daemon's own, with nothing in it for an agent
+    pub home: PathBuf,
     /// an empty folder to answer in
     pub empty: PathBuf,
     /// the task's own files start with this
     pub files: PathBuf,
     /// the conversation that goes on, as `Answer::session` gave it
     pub resume: Option<String>,
+    /// `files` of the task it is from
+    pub before: Option<PathBuf>,
+    /// the app takes an agent that isn't held to all of it
+    pub loose: bool,
 }
 
 impl Job {
+    pub fn work(&self) -> Work {
+        Work::of(self.folder.is_some(), self.read_only)
+    }
+
     /// The system prompt of a task that only answers.
     pub fn answering(&self) -> &str {
-        self.system.as_deref().unwrap_or(
-            "Answer the request directly. You have no tools: you can't read files, run commands or look anything up.",
-        )
+        self.system.as_deref().unwrap_or(ANSWERING)
+    }
+
+    /// The system prompt, if there is one to give.
+    pub fn instructions(&self) -> Option<&str> {
+        match self.folder {
+            Some(_) => self.system.as_deref(),
+            None => Some(self.answering()),
+        }
     }
 
     /// `files` with `end` put after it.
@@ -64,6 +140,21 @@ impl Job {
         let mut name = self.files.clone().into_os_string();
         name.push(end);
         name.into()
+    }
+
+    /// A folder in which the agent keeps what it keeps, for this task alone: with it goes the conversation. One that
+    /// goes on starts with a copy, so the earlier one can go on again.
+    pub fn own(&self) -> std::io::Result<PathBuf> {
+        let dir = self.file(store::OWN);
+        crate::safe::create_dir(&dir)?;
+        if let Some(before) = &self.before {
+            let mut from = before.clone().into_os_string();
+            from.push(store::OWN);
+            if Path::new(&from).is_dir() {
+                store::copy(from.as_ref(), &dir)?;
+            }
+        }
+        Ok(dir)
     }
 }
 
@@ -152,21 +243,26 @@ impl Run {
         *self.written.lock().unwrap() = Default::default();
     }
 
-    /// Asks the person. Blocks; false also when nobody waits any more.
-    pub fn ask(&self, tool: &str, input: Value, still: &dyn Fn() -> bool) -> bool {
+    /// Asks the person, after what was asked before. What it gives waits for the answer: it blocks, and is false also
+    /// when nobody waits any more.
+    pub fn ask(
+        self: &Arc<Run>,
+        tool: &str,
+        input: Value,
+    ) -> impl FnOnce(&dyn Fn() -> bool) -> bool + Send + use<> {
         let ask = ApprovalAsk {
             tool: tool.into(),
             input,
             can_always: true,
             context: Value::Null,
         };
-        let waiting = || !self.stopped() && still();
-        waiting()
-            && matches!(
-                self.approver.ask(&self.app, &self.task, ask, &waiting),
-                Choice::Allow | Choice::Always
-            )
-            && waiting()
+        let answer = (!self.stopped()).then(|| self.approver.ask(&self.app, &self.task, ask));
+        let run = self.clone();
+        move |still| {
+            let waiting = || !run.stopped() && still();
+            let choice = answer.map(|a| a(&waiting));
+            matches!(choice, Some(Choice::Allow | Choice::Always)) && waiting()
+        }
     }
 }
 
@@ -261,6 +357,7 @@ fn meaning(words: &str) -> ErrorKind {
         "usage limit",
         "rate limit",
         "rate_limit",
+        "too many requests",
         "hit your limit",
         "quota",
         "credit balance",

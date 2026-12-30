@@ -113,6 +113,8 @@ fn counted(lines: usize) -> Vec<u8> {
 #[derive(Default)]
 struct Sent {
     log: Mutex<Vec<(u64, String, Value)>>,
+    /// for all of an app's connections
+    told: Mutex<Vec<(String, Value)>>,
     changed: Condvar,
     /// a connection that is gone without the module having been told
     dead: AtomicU64,
@@ -120,6 +122,10 @@ struct Sent {
     slow: Duration,
     /// what is on its way to every connection
     waiting: AtomicUsize,
+    /// a connection that has no room, whatever the others have
+    full: AtomicU64,
+    /// what an app may do, where that isn't all; None: it was removed
+    apps: Mutex<BTreeMap<String, Option<Vec<Grant>>>>,
 }
 
 impl Sent {
@@ -138,11 +144,17 @@ impl Outbox for Sent {
         self.push(conn, event, params);
         true
     }
-    fn waiting(&self, _: u64) -> usize {
+    fn waiting(&self, conn: u64) -> usize {
+        if self.full.load(Ordering::SeqCst) == conn {
+            return usize::MAX;
+        }
         self.waiting.load(Ordering::SeqCst)
     }
-    fn to_app(&self, _: &str, _: Option<Grant>, _: &str, _: Value) -> usize {
-        unreachable!("output goes to attached connections only")
+    fn to_app(&self, app: &str, needs: Option<Grant>, event: &str, params: Value) -> usize {
+        assert_eq!((needs, event), (Some(Grant::Process), "process.changed"));
+        let process = params["process"].clone();
+        self.told.lock().unwrap().push((app.into(), process));
+        1
     }
     fn request(&self, _: u64, _: &str, _: Value, _: Duration) -> Result<Value, Failure> {
         unreachable!()
@@ -151,8 +163,13 @@ impl Outbox for Sent {
     fn connections(&self, _: &str) -> usize {
         0
     }
-    fn app(&self, _: &str) -> Option<(String, Vec<Grant>)> {
-        None
+    fn app(&self, app: &str) -> Option<(String, Vec<Grant>)> {
+        let apps = self.apps.lock().unwrap();
+        let grants = apps.get(app).cloned();
+        Some((
+            app.into(),
+            grants.unwrap_or_else(|| Some(vec![Grant::Process]))?,
+        ))
     }
 }
 
@@ -177,6 +194,7 @@ impl Drop for Daemon {
 const LONG: Times = Times {
     lease: Duration::from_secs(60),
     ended: Duration::from_secs(60),
+    kept: Duration::from_secs(60),
 };
 
 fn who(conn: u64, app: &str) -> Caller {
@@ -282,11 +300,25 @@ impl Daemon {
             let log = self.sent.log.lock().unwrap();
             let attaches =
                 |p: &Value| p["result"]["process"].is_object() && p["method"] != "process.get";
-            let last = log.iter().rfind(|(c, event, p)| {
-                *c == conn && (event == "process.exit" || event == "answer" && attaches(p))
-            })?;
-            (last.1 == "process.exit").then(|| last.2["code"].clone())
+            let answer = log
+                .iter()
+                .rposition(|(c, event, p)| *c == conn && event == "answer" && attaches(p))?;
+            let id = &log[answer].2["result"]["process"]["id"];
+            // (one of the name's earlier process may still come)
+            let exit = log[answer..]
+                .iter()
+                .find(|(c, event, p)| *c == conn && event == "process.exit" && p["id"] == *id)?;
+            Some(exit.2["code"].clone())
         })
+    }
+
+    /// Why the process ended whose exit `conn` was sent last.
+    fn end(&self, conn: u64) -> Value {
+        let log = self.sent.log.lock().unwrap();
+        let mut exits = log
+            .iter()
+            .filter(|(c, event, _)| *c == conn && event == "process.exit");
+        exits.next_back().expect("an exit").2["end"].clone()
     }
 
     fn grandchild(&self, conn: u64) -> u32 {
@@ -301,18 +333,18 @@ impl Daemon {
 type Run = ([(Option<u64>, Vec<u8>); 2], Option<Value>);
 
 fn runs(log: &[(u64, String, Value)], conn: u64) -> Vec<Run> {
-    let mut runs: Vec<Run> = vec![];
-    let mut id = Value::Null;
+    let mut runs: Vec<(Value, Run)> = vec![];
     for (_, event, p) in log.iter().filter(|(c, ..)| *c == conn) {
         if event == "answer" {
             if ["process.open", "process.start"].contains(&p["method"].as_str().unwrap()) {
-                id = p["result"]["process"]["id"].clone();
-                runs.push(Run::default());
+                let id = p["result"]["process"]["id"].clone();
+                runs.push((id, Run::default()));
             }
             continue;
         }
-        let (streams, exit) = runs.last_mut().expect("an event before the answer");
-        assert_eq!(p["id"], id);
+        // what is left of the name's earlier process may come after the answer for the next one
+        let of = runs.iter_mut().rfind(|(id, _)| p["id"] == *id);
+        let (_, (streams, exit)) = of.expect("an event before the answer");
         assert!(exit.is_none(), "{event} after the exit");
         if event == "process.exit" {
             *exit = Some(p["code"].clone());
@@ -329,7 +361,7 @@ fn runs(log: &[(u64, String, Value)], conn: u64) -> Vec<Run> {
         assert!(!data.is_empty() && data.len() <= proc::PIECE);
         have.extend(data);
     }
-    runs
+    runs.into_iter().map(|(_, run)| run).collect()
 }
 
 /// What "count" prints after the test harness's own lines.
@@ -555,6 +587,97 @@ fn kill_takes_everything_it_started() {
 }
 
 #[test]
+fn an_exit_says_who_ended_it() {
+    let d = Daemon::new(Times {
+        lease: Duration::from_millis(100),
+        ..LONG
+    });
+    d.start(1, "itself", "count a little", json!({}));
+    assert_eq!(d.wait_exit(1), 3);
+    // what is asked of one that has ended changes nothing
+    d.app(1, "process.kill", json!({ "name": "itself" }));
+    assert_eq!(
+        (d.end(1), &d.get("itself")["end"]),
+        (json!("exited"), &json!("exited"))
+    );
+
+    let p = d.start(1, "killed", "sleep", json!({}));
+    assert_eq!(p["end"], json!(null));
+    d.app(1, "process.kill", json!({ "name": "killed" }));
+    d.wait_exit(1);
+    assert_eq!(
+        (d.end(1), &d.get("killed")["end"]),
+        (json!("killed"), &json!("killed"))
+    );
+
+    d.start(1, "alone", "sleep", json!({}));
+    d.app(1, "process.detach", json!({ "name": "alone" }));
+    wait_for("its end", || {
+        (d.get("alone")["running"] == false).then_some(())
+    });
+    assert_eq!(d.get("alone")["end"], "killed");
+
+    d.start(1, "last", "sleep", json!({}));
+    d.all.stop();
+    // told before the daemon goes on to close the connection
+    assert_eq!(d.end(1), "daemon");
+}
+
+#[test]
+fn every_connection_of_the_app_hears_what_starts_changes_size_and_ends() {
+    let d = Daemon::new(LONG);
+    let told = || {
+        let mut told = d.sent.told.lock().unwrap();
+        std::mem::take(&mut *told)
+    };
+    let p = d.start(
+        1,
+        "t",
+        "sleep",
+        json!({ "terminal": { "cols": 80, "rows": 24 } }),
+    );
+    assert_eq!(told(), [("app".into(), p.clone())]);
+    let resize = json!({ "name": "t", "cols": 100, "rows": 30 });
+    d.app(1, "process.resize", resize.clone());
+    let [(_, now)] = &told()[..] else { panic!() };
+    assert_eq!(
+        (&now["id"], &now["terminal"]),
+        (&p["id"], &json!({ "cols": 100, "rows": 30 }))
+    );
+    // the size it has already
+    d.app(1, "process.resize", resize);
+    assert_eq!(told(), []);
+    d.app(1, "process.kill", json!({ "name": "t" }));
+    let [(_, end)] = &wait_for("the end", || Some(told()).filter(|t| !t.is_empty()))[..] else {
+        panic!()
+    };
+    assert_eq!(
+        (&end["running"], &end["end"]),
+        (&json!(false), &json!("killed"))
+    );
+}
+
+/// Two windows that resize it at once: what is told last is how it is.
+#[test]
+fn changes_are_told_in_their_order() {
+    let d = Daemon::new(LONG);
+    let size = |cols: usize| json!({ "cols": cols, "rows": 24 });
+    d.start(1, "t", "sleep", json!({ "terminal": size(80) }));
+    for round in 0..200 {
+        thread::scope(|s| {
+            for window in 1..=4 {
+                let mut to = size(round * 4 + window);
+                to["name"] = json!("t");
+                let d = &d;
+                s.spawn(move || d.all.call(&who(1, "app"), "process.resize", to).unwrap());
+            }
+        });
+        let told = d.sent.told.lock().unwrap().last().unwrap().1.clone();
+        assert_eq!(told["terminal"], d.get("t")["terminal"], "round {round}");
+    }
+}
+
+#[test]
 fn what_outlives_the_process_is_told_and_killed() {
     let d = Daemon::new(LONG);
     d.start(1, "a", "orphan", json!({}));
@@ -565,6 +688,82 @@ fn what_outlives_the_process_is_told_and_killed() {
     d.app(1, "process.kill", json!({ "name": "a" }));
     ended(pid);
     assert_eq!(d.get("a")["treeGone"], true);
+}
+
+#[test]
+fn a_kept_process_that_ended_can_be_read_much_longer() {
+    let d = Daemon::new(Times {
+        ended: Duration::from_millis(100),
+        kept: Duration::from_millis(1500),
+        ..LONG
+    });
+    d.start(1, "night", "count", json!({ "keep": true }));
+    d.start(1, "short", "sleep", json!({}));
+    d.app(1, "process.kill", json!({ "name": "short" }));
+    wait_for("the other to be forgotten", || {
+        let all = d.app(1, "process.list", json!({}));
+        (all["processes"].as_array().unwrap().len() == 1).then_some(())
+    });
+    let end = wait_for("only the last of it to be left", || {
+        let [start, end] = [0, 1].map(|i| d.get("night")["kept"][0][i].as_u64().unwrap());
+        (end - start == proc::KEEP_ENDED as u64).then_some(end)
+    });
+    d.app(2, "process.open", json!({ "name": "night" }));
+    assert_eq!(d.wait_exit(2), 7);
+    let ([(at, last), _], _) = d.got(2);
+    assert_eq!(at.unwrap() + last.len() as u64, end);
+    assert!(counted(LINES).ends_with(&last));
+    wait_for("its end too", || {
+        let gone = d.ask(&who(1, "app"), "process.get", json!({ "name": "night" }));
+        gone.is_err().then_some(())
+    });
+}
+
+#[test]
+fn what_ended_goes_by_itself_when_it_holds_too_much() {
+    let d = Daemon::new(LONG);
+    // each keeps 8 MB
+    for i in 0..10 {
+        d.start(
+            1,
+            &format!("p{i}"),
+            "count and wait",
+            json!({ "keep": true }),
+        );
+    }
+    let list = || d.app(9, "process.list", json!({}))["processes"].clone();
+    wait_for("all of their output", || {
+        let full = |p: &Value| p["kept"][0][0] != 0;
+        list().as_array().unwrap().iter().all(full).then_some(())
+    });
+    for i in 0..10 {
+        d.app(1, "process.kill", json!({ "name": format!("p{i}") }));
+    }
+    // nothing is started any more that would make room
+    wait_for("the oldest to go", || {
+        (list().as_array().unwrap().len() == 7).then_some(())
+    });
+    assert_eq!(list()[0]["name"], "p3");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_line_for_cmd_is_run_as_it_is_typed() {
+    let d = Daemon::new(LONG);
+    let exe = std::env::current_exe().unwrap();
+    let line = format!(
+        r#""{}" --exact "process::tests::child" --nocapture && echo "x  &  y" 5% %A_SET%"z"&& exit 9"#,
+        exe.display()
+    );
+    for terminal in [Value::Null, json!({ "cols": 200, "rows": 24 })] {
+        let req = json!({ "name": "a", "command": ["cmd", "/d", "/c", line], "terminal": terminal,
+            "env": { CHILD: "env", "A_SET": "set" } });
+        d.app(1, "process.start", req);
+        assert_eq!(d.wait_exit(1), 9, "{}", d.text(1));
+        let text = d.text(1);
+        assert!(text.contains("A_SET=set"), "{text}");
+        assert!(text.contains(r#""x  &  y" 5% set"z""#), "{text}");
+    }
 }
 
 #[test]
@@ -615,7 +814,15 @@ fn an_ended_process_is_replayed_then_forgotten() {
 
 #[test]
 fn a_name_can_be_used_again_once_its_process_has_ended() {
-    let d = Daemon::new(LONG);
+    // so slow that the first one's exit is told after the second has started
+    let slow = Duration::from_millis(100);
+    let d = Daemon::with(
+        LONG,
+        Sent {
+            slow,
+            ..Sent::default()
+        },
+    );
     let first = d.start(1, "a", "echo", json!({}));
     let again =
         || json!({ "name": "a", "command": [std::env::current_exe().unwrap(), "--version"] });
@@ -685,6 +892,61 @@ fn the_environment_and_folder_are_what_was_asked_for() {
             d.text(1)
         );
     }
+}
+
+#[test]
+fn output_says_which_size_of_the_terminal_it_was_written_for() {
+    let d = Daemon::new(LONG);
+    let size = |cols: u16, rows: u16| json!({ "cols": cols, "rows": rows });
+    d.start(1, "t", "echo", json!({ "terminal": size(80, 24) }));
+    let write = |text: &str| {
+        let b64 = B64.encode(format!("{text}\r"));
+        d.app(1, "process.write", json!({ "name": "t", "b64": b64 }));
+        d.wait_text(1, &format!("got {text}"));
+    };
+    let resize = |cols, rows| {
+        let to = json!({ "name": "t", "cols": cols, "rows": rows });
+        d.app(1, "process.resize", to);
+    };
+    write("one");
+    resize(100, 30);
+    write("two");
+    resize(60, 20);
+    write("three");
+    d.app(1, "process.kill", json!({ "name": "t" }));
+    d.wait_exit(1);
+    d.app(2, "process.open", json!({ "name": "t" }));
+    d.wait_exit(2);
+    // where each size begins, for who was there and for who comes later: in one piece each, however much there is
+    let sizes = |conn: u64| {
+        let log = d.sent.log.lock().unwrap();
+        let mut sizes: Vec<(Value, Value)> = vec![];
+        for (_, _, p) in log
+            .iter()
+            .filter(|(c, event, _)| *c == conn && event == "process.output")
+        {
+            if sizes.last().is_none_or(|(_, last)| *last != p["size"]) {
+                sizes.push((p["at"].clone(), p["size"].clone()));
+            }
+        }
+        sizes
+    };
+    let seen = sizes(1);
+    let only: Vec<_> = seen.iter().map(|(_, size)| size.clone()).collect();
+    assert_eq!(only, [size(80, 24), size(100, 30), size(60, 20)]);
+    assert_eq!(sizes(2), seen);
+    // each says where the text of its time is
+    let text = d.text(2);
+    let at = |i: usize| seen[i].0.as_u64().unwrap() as usize;
+    assert!(text.find("got one").unwrap() < at(1) && text.rfind("got two").unwrap() > at(1));
+    assert!(text.rfind("got three").unwrap() > at(2));
+
+    d.start(1, "p", "count a little", json!({}));
+    d.wait_exit(1);
+    let log = d.sent.log.lock().unwrap();
+    let piped = |p: &Value| p["name"] == "p" && p["b64"].is_string();
+    assert!(log.iter().any(|(.., p)| piped(p)));
+    assert!(!log.iter().any(|(.., p)| piped(p) && p["size"].is_object()));
 }
 
 #[test]
@@ -834,6 +1096,15 @@ fn another_apps_process_is_the_same_as_none() {
         if ["process.start", "process.list"].contains(method) {
             continue;
         }
+        if *method == "process.count" {
+            // for the command line only
+            let no = d.ask(&who(1, "app"), method, json!({})).unwrap_err();
+            assert_eq!(no.kind, ErrorKind::Forbidden);
+            let cli = crate::safe::fakes::cli(9);
+            let all = d.ask(&cli, method, json!({})).unwrap();
+            assert_eq!(all, json!({ "running": { "app": 1 } }));
+            continue;
+        }
         let mut params = json!({ "name": "a", "b64": "", "cols": 1, "rows": 1 });
         let theirs = d.ask(&other, method, params.clone()).unwrap_err();
         assert_eq!(theirs.kind, ErrorKind::NotFound, "{method}");
@@ -886,6 +1157,32 @@ fn a_removed_app_and_a_stopping_daemon_leave_nothing() {
         d.ask(&other, "process.start", req).unwrap_err().kind,
         ErrorKind::Draining
     );
+}
+
+/// It registered again with less, or another program did in its place: the user agreed to no process any more.
+#[test]
+fn an_app_that_lost_the_grant_has_no_process_left() {
+    let d = Daemon::new(LONG);
+    d.start(1, "a", "family", json!({ "keep": true }));
+    let mine = d.grandchild(1);
+    let now = |grants| d.sent.apps.lock().unwrap().insert("app".into(), grants);
+    // what it still may do goes on
+    d.all.changed("app", &[Grant::Process]);
+    assert!(alive(mine));
+    now(Some(vec![Grant::Run]));
+    d.all.changed("app", &[Grant::Run]);
+    ended(mine);
+    assert_eq!((d.all.busy(), d.all.of("app").len()), (0, 0));
+    // a call that was on its way
+    let exe = std::env::current_exe().unwrap();
+    let req = json!({ "name": "b", "command": [exe, "--list"], "keep": true });
+    assert_eq!(
+        d.kind(1, "process.start", req.clone()),
+        ErrorKind::Forbidden
+    );
+    now(None);
+    d.all.removed("app");
+    assert_eq!(d.kind(1, "process.start", req), ErrorKind::Forbidden);
 }
 
 #[test]
@@ -996,6 +1293,48 @@ fn the_last_output_waits_for_a_connection_without_room() {
     d.sent.waiting.store(0, Ordering::SeqCst);
     assert_eq!(d.wait_exit(1), 0);
     assert!(d.got(1).0[0].1.ends_with(&counted(HELD)));
+}
+
+#[test]
+fn who_has_no_room_holds_up_nobody_and_catches_up() {
+    let d = Daemon::new(LONG);
+    d.sent.full.store(2, Ordering::SeqCst);
+    d.start(1, "a", "count", json!({}));
+    d.app(2, "process.open", json!({ "name": "a" }));
+    assert_eq!(d.wait_exit(1), 7);
+    let whole = d.got(1).0[0].1.clone();
+    check_count(&whole);
+    assert_eq!(d.got(2), Run::default());
+    d.sent.full.store(0, Ordering::SeqCst);
+    assert_eq!(d.wait_exit(2), 7);
+    let ([(at, data), _], _) = d.got(2);
+    assert!(whole[at.unwrap() as usize..] == data);
+}
+
+#[test]
+fn two_that_read_get_their_output_at_the_same_pace() {
+    let slow = Duration::from_millis(1);
+    let d = Daemon::with(
+        LONG,
+        Sent {
+            slow,
+            ..Sent::default()
+        },
+    );
+    d.start(1, "a", "count", json!({}));
+    d.app(2, "process.open", json!({ "name": "a" }));
+    assert_eq!((d.wait_exit(1), d.wait_exit(2)), (json!(7), json!(7)));
+    let log = d.sent.log.lock().unwrap();
+    let opened = log.iter().position(|(c, ..)| *c == 2).unwrap();
+    let exit = log.iter().position(|(_, e, _)| e == "process.exit");
+    let bytes = |conn: u64| -> usize {
+        let both = log[opened..exit.unwrap()].iter();
+        both.filter(|(c, e, _)| *c == conn && e == "process.output")
+            .map(|(.., p)| p["b64"].as_str().unwrap().len())
+            .sum()
+    };
+    let (one, two) = (bytes(1), bytes(2));
+    assert!(one.min(two) > one.max(two) / 2, "{one} and {two}");
 }
 
 #[test]

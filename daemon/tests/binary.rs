@@ -4,7 +4,8 @@ mod common;
 
 use common::{Client, Home, MAX, kind, wait_for};
 use daepilot::server::{files, ws};
-use serde_json::json;
+use daepilot_protocol::PROTOCOL;
+use serde_json::{Value, json};
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
@@ -14,6 +15,8 @@ fn daepilot(home: &Home, args: &[&str]) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_daepilot"));
     c.args(args)
         .env("DAEPILOT_HOME", &home.0)
+        // a daemon that `start` starts asks nobody, the user's shell neither
+        .env("DAEPILOT_CONSENT", home.0.join("consent"))
         .stdin(Stdio::null());
     c
 }
@@ -124,7 +127,14 @@ fn hello_with_something_wrong() {
     assert_eq!(
         c.call(
             "hello",
-            json!({ "protocol": 2, "app": "one", "token": token })
+            json!({ "protocol": 0, "app": "one", "token": token })
+        ),
+        kind("unsupported")
+    );
+    assert_eq!(
+        c.call(
+            "hello",
+            json!({ "protocol": PROTOCOL + 1, "app": "one", "token": token })
         ),
         kind("unsupported")
     );
@@ -224,6 +234,40 @@ fn what_an_app_may_not_do() {
     assert!(c.call("daemon.status", json!({})).is_ok());
 }
 
+/// Whatever is in it: who asks waits for an answer.
+#[test]
+fn a_request_that_cannot_be_read_is_answered() {
+    let d = run();
+    let mut c = d.home.app("one", json!(["run"]));
+    let deep = format!("{}{}", "[".repeat(500), "]".repeat(500));
+    c.send_text(&format!(
+        r#"{{"jsonrpc":"2.0","id":"x","method":"task.get","params":{deep}}}"#
+    ));
+    let e = c.event();
+    assert_eq!(
+        (&e["id"], &e["error"]["data"]["kind"]),
+        (&json!("x"), &json!("invalid"))
+    );
+    // half of an emoji is no reason to refuse a text
+    c.send_text(r#"{"jsonrpc":"2.0","id":7,"method":"task.get","params":{"id":"a\ud83d"}}"#);
+    assert_eq!(c.answer(7), kind("not_found"));
+}
+
+/// Only what is changed about an app itself ends its connections.
+#[test]
+fn an_app_that_registers_ends_no_connection_of_another() {
+    let d = run();
+    let token = d.home.register("one", json!([]));
+    std::thread::scope(|s| {
+        let others = s.spawn(|| (0..150).for_each(|_| drop(d.home.register("two", json!([])))));
+        while !others.is_finished() {
+            let mut c = d.home.connect();
+            c.hello("one", &token).unwrap();
+            assert!(c.call("daemon.status", json!({})).is_ok(), "hung up on");
+        }
+    });
+}
+
 #[test]
 fn two_apps_and_removing_one() {
     let d = run();
@@ -319,7 +363,8 @@ fn who_cant_prove_it_is_the_daemon_is_told_nothing() {
     std::fs::write(files::token_file(&home.0), "secret").unwrap();
     let hears = std::thread::spawn(move || {
         let (s, _) = other.accept().unwrap();
-        let rest = ws::accept(&s, MAX).unwrap();
+        s.set_read_timeout(Some(MAX)).unwrap();
+        let (_, rest) = ws::accept(&s, ws::Serves::Plain).unwrap();
         let from = std::io::Read::chain(&rest[..], &s);
         let mut from = ws::Reader::new(std::io::BufReader::new(from), ws::MESSAGE_MAX, true);
         let mut got = vec![];
@@ -386,6 +431,65 @@ fn two_starts_give_one_daemon_that_holds_nobody_up() {
     assert_eq!(home.log().matches("started: pid").count(), 1);
 }
 
+/// All apps share the daemon: what the one that started it has in its environment isn't for the others.
+#[test]
+fn an_apps_environment_stays_with_it() {
+    let mut d = run();
+    let token = d.home.register("one", json!(["process"]));
+    d.home.cli().call("daemon.stop", json!({})).unwrap();
+    d.child.wait().unwrap();
+    let home = &d.home;
+    // now without `--consent`, which would leave the environment as it is: the app is allowed already
+    std::fs::write(home.0.join(".profile"), "export USER_KEY=mine\n").unwrap();
+    let _stop = Stopped(home);
+    let mut start = daepilot(home, &["daemon", "start"]);
+    start.env_remove("DAEPILOT_CONSENT").env("APP_SECRET", "x");
+    if cfg!(unix) {
+        start.env("HOME", &home.0).env("SHELL", "/bin/sh");
+    }
+    let o = start.output().unwrap();
+    assert!(o.status.success(), "{o:?}");
+    let mut c = home.connect();
+    c.hello("one", &token).unwrap();
+    let mut env = |name: &str, more: Value| {
+        let file = home.0.join(name);
+        let command = if cfg!(windows) {
+            json!([r"C:\Windows\System32\cmd.exe", "/c", format!("set>{name}")])
+        } else {
+            json!(["/bin/sh", "-c", format!("/usr/bin/env >{name}")])
+        };
+        let mut p = json!({ "name": name, "command": command, "folder": home.0 });
+        let more = more.as_object().unwrap().clone();
+        p.as_object_mut().unwrap().extend(more);
+        c.call("process.start", p).unwrap();
+        let mut said = String::new();
+        wait_for("its environment", || {
+            let all = c.call("process.list", json!({})).unwrap();
+            let runs = |p: &Value| p["name"] == name && p["running"] == true;
+            said = std::fs::read_to_string(&file).unwrap_or_default();
+            !all["processes"].as_array().unwrap().iter().any(runs) && !said.is_empty()
+        });
+        said.lines().map(String::from).collect::<Vec<_>>()
+    };
+    let has = |all: &[String], what: &str| all.iter().any(|l| l.starts_with(what));
+    let users = env("a", json!({ "env": { "GIVEN": "1" } }));
+    assert!(
+        has(&users, "GIVEN=1") && !has(&users, "APP_SECRET="),
+        "{users:?}"
+    );
+    let place = if cfg!(windows) {
+        "USERPROFILE="
+    } else {
+        "HOME="
+    };
+    assert!(has(&users, place) && has(&users, "DAEPILOT_HOME="));
+    assert_eq!(has(&users, "USER_KEY=mine"), cfg!(unix), "{users:?}");
+    // an app may pass its own on
+    let base = json!({ "baseEnv": { "APP_SECRET": "x", "SystemRoot": r"C:\Windows" } });
+    let own = env("b", base);
+    assert!(has(&own, "APP_SECRET=x") && !has(&own, place), "{own:?}");
+}
+
 /// It has more to end than a new one waits for.
 #[test]
 fn a_start_while_the_last_daemon_still_stops() {
@@ -415,6 +519,25 @@ fn a_file_answers_only_in_a_home_of_its_own() {
             .unwrap()
             .contains("--consent needs a DAEPILOT_HOME")
     );
+    // nor in the usual one in another spelling, though it isn't there yet
+    let user = Home::new();
+    std::fs::create_dir(user.0.join("x")).unwrap();
+    let mut daemon = Command::new(env!("CARGO_BIN_EXE_daepilot"))
+        .args(["daemon", "run", "--consent", "x"])
+        .env("USERPROFILE", &user.0)
+        .env("HOME", &user.0)
+        .env("DAEPILOT_HOME", user.0.join("x/../.daepilot"))
+        .spawn()
+        .unwrap();
+    let mut ended = None;
+    let until = Instant::now() + MAX;
+    while ended.is_none() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+        ended = daemon.try_wait().unwrap();
+    }
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+    assert!(ended.is_some_and(|s| !s.success()), "it runs");
 }
 
 #[test]
@@ -436,4 +559,52 @@ fn a_client_that_never_reads_slows_nobody_down() {
         "{:?}",
         begun.elapsed()
     );
+}
+
+/// A phone is lost: one command, whether the daemon runs or not.
+#[test]
+fn remote_access_starts_over() {
+    let d = run();
+    let (home, _stopped) = (&d.home, Stopped(&d.home));
+    let token = home.register("one", json!(["remote"]));
+    let connect = || {
+        let mut c = home.connect();
+        c.hello("one", &token).unwrap();
+        c
+    };
+    let mut app = connect();
+    let key = |app: &mut Client| {
+        let status = app.call("remote.status", json!({})).unwrap();
+        status["remote"]["key"].as_str().unwrap().to_string()
+    };
+    let old = key(&mut app);
+    // as if one had been paired; nothing here opens a network
+    let kept = json!({ "enabled": false, "by": "one", "port": 1, "devices": [{
+        "id": "p", "name": "Phone", "app": "one", "grants": [], "tokenHash": "x", "pairedAt": 1, "seenAt": 1 }] });
+    let file = home.0.join("devices.json");
+    std::fs::write(&file, kept.to_string()).unwrap();
+
+    let (ok, text) = output(home, &["remote", "reset"]);
+    assert!(
+        ok && text.contains("1 device") && text.contains("new key"),
+        "{text}"
+    );
+    assert!(app.ended());
+    let kept: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(
+        (&kept["enabled"], &kept["devices"]),
+        (&json!(false), &json!([]))
+    );
+    // the daemon is there again
+    let (ok, _) = output(home, &["daemon", "status"]);
+    assert!(ok);
+    assert_ne!(key(&mut connect()), old);
+    let first = std::fs::read(home.0.join("remote.key")).unwrap();
+    assert!(output(home, &["daemon", "stop"]).0);
+
+    // without one: none is started
+    let (ok, text) = output(home, &["remote", "reset"]);
+    assert!(ok && text.contains("0 devices"), "{text}");
+    assert!(!files::lock_held(&home.0));
+    assert_ne!(first, std::fs::read(home.0.join("remote.key")).unwrap());
 }

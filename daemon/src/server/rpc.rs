@@ -2,31 +2,55 @@
 
 use super::apps::{NAME_MAX, valid_id, valid_name};
 use super::hub::Conn;
+use super::questions::{Given, Wish};
 use super::ws::{self, End, Message};
-use super::{Server, VERSION, files, lock, spawn};
-use crate::module::{Caller, Kind, Outbox, Question, Who};
+use super::{Counted, Server, VERSION, dashboard, files, lock, spawn};
+use crate::module::{Caller, Kind, Opens, Outbox, Question, Way, Who};
 use crate::{peer, safe};
-use daepilot_protocol::{ErrorKind, Failure, Grant, PROTOCOL};
+use daepilot_protocol::{CLOSE_REMOVED, ErrorKind, Failure, Grant, PROTOCOL};
 use serde::Deserialize;
-use serde::de::DeserializeOwned;
+use serde::de::IgnoredAny;
 use serde_json::{Value, json};
-use std::io::{BufReader, Cursor, Read};
-use std::net::TcpStream;
+use std::io::{BufReader, Read};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// The server's own methods after `hello`.
-pub const OWN: [&str; 4] = ["daemon.status", "daemon.stop", "app.list", "app.remove"];
+pub const OWN: [&str; 5] = [
+    "daemon.status",
+    "daemon.stop",
+    "app.list",
+    "app.remove",
+    "dashboard.open",
+];
 const BEFORE_HELLO: [&str; 4] = ["daemon.prove", "hello", "app.register", "device.pair"];
 /// Refused while draining, as `app.register` is.
-const NEW_WORK: [&str; 3] = ["process.start", "task.run", "extension.start"];
+const NEW_WORK: [&str; 4] = [
+    "process.start",
+    "task.run",
+    "task.runReadOnly",
+    "extension.start",
+];
+/// They ask the person, do who knows what, or end what kept the daemon from its update: nobody can just call them again,
+/// so that waits until they are answered. For new work too.
+const NOT_TWICE: [&str; 6] = [
+    "extension.install",
+    "extension.call",
+    "remote.enable",
+    "process.stop",
+    "process.kill",
+    "task.cancel",
+];
 
-/// Connections waiting for their `hello`, from this computer (any user's) and from the network, and the largest
-/// message of one.
-const STRANGERS_MAX: [usize; 2] = [256, 32];
+/// Connections waiting for their `hello`, by `Way`, and the largest message of one.
+const STRANGERS_MAX: [usize; 4] = [256, 32, 32, 32];
 const STRANGER_MESSAGE_MAX: usize = 64 * 1024;
+/// How long a refused `device.pair` takes.
+const REFUSED: Duration = Duration::from_secs(1);
+/// Refusals in the log per minute, for all who come over the network.
+const REFUSALS_MAX: usize = 10;
 /// Connections of one app, one device, one extension: each has threads and a queue.
 const CONNECTIONS_MAX: usize = 64;
 
@@ -57,34 +81,30 @@ impl Read for From<'_> {
     }
 }
 
-/// Serves a connection until it ends. `network`: it came from another computer.
-pub fn speak(server: &Arc<Server>, socket: TcpStream, network: bool) {
-    let from = usize::from(network);
+/// Serves a connection until it ends. `opens` makes its handshake.
+pub fn speak(server: &Arc<Server>, opens: Opens, way: Way) {
+    let from = way as usize;
     let mut stranger = Count::of(&server.strangers[from], STRANGERS_MAX[from]);
     if stranger.is_none() {
         return;
     }
-    let Ok(rest) = ws::accept(&socket, server.limits.write) else {
+    let Ok(socket) = opens(server.limits.write) else {
         return;
     };
-    let Ok(conn) = server.hub.add(socket, network) else {
+    let Ok(conn) = server.hub.add(socket, way != Way::Here) else {
         return;
     };
     if server.stopping() {
-        conn.close(1001);
+        conn.close(server.goodbye());
     }
-    let mut from = ws::Reader::new(
-        BufReader::new(Cursor::new(rest).chain(From(&conn))),
-        STRANGER_MESSAGE_MAX,
-        true,
-    );
+    let mut from = ws::Reader::new(BufReader::new(From(&conn)), STRANGER_MESSAGE_MAX, true);
     let code = loop {
         let got = from.read();
         // it may have lost its rights while this was on its way
         if !conn.open() {
             break 1000;
         }
-        *lock(&conn.heard) = Instant::now();
+        conn.hear();
         match got {
             Ok(Message::Text(t)) => {
                 message(server, &conn, &t);
@@ -96,7 +116,7 @@ pub fn speak(server: &Arc<Server>, socket: TcpStream, network: bool) {
             Ok(Message::Ping(data)) => {
                 conn.push(Arc::new(ws::pong(&data)));
             }
-            Ok(Message::Pong) => {}
+            Ok(Message::Pong | Message::Binary(_)) => {}
             Ok(Message::Close) | Err(End::Gone) => break 1000,
             Err(End::Bad(code)) => break code,
         }
@@ -113,14 +133,32 @@ pub fn speak(server: &Arc<Server>, socket: TcpStream, network: bool) {
     }
 }
 
+/// What a message is about, also of one that is nested too deeply to be read.
+#[derive(Deserialize)]
+struct Outline {
+    #[serde(default)]
+    id: Value,
+    method: Option<IgnoredAny>,
+}
+
 fn message(server: &Arc<Server>, conn: &Arc<Conn>, text: &str) {
     let refuse = |f: Failure| {
         conn.push(server.hub.answer(&Value::Null, &Err(f)));
     };
-    let mut m = match serde_json::from_str(text) {
+    let mut m = match safe::json(text.as_bytes()) {
         Ok(Value::Object(m)) => m,
         Ok(_) => return refuse(Failure::invalid("a message is one JSON object")),
-        Err(e) => return refuse(Failure::invalid(format!("not JSON: {e}"))),
+        Err(e) => {
+            let why = Err(Failure::invalid(format!("this can't be read: {e}")));
+            // who waits for an answer is told all the same
+            let id = match serde_json::from_str(text) {
+                Ok(Outline { id, method: None }) => return conn.answered(&id, why),
+                Ok(Outline { id, .. }) if id.is_string() || id.is_number() => id,
+                _ => Value::Null,
+            };
+            conn.push(server.hub.answer(&id, &why));
+            return;
+        }
     };
     let id = m.remove("id");
     if id
@@ -153,11 +191,12 @@ fn message(server: &Arc<Server>, conn: &Arc<Conn>, text: &str) {
         Err(f) => return no(f),
     };
     if slow {
-        if !conn.slow_begins(module) {
+        if !conn.slow_begins(module, &method) {
             return no(Failure::invalid("too many requests at once"));
         }
         let (s, c, i) = (server.clone(), conn.clone(), id.cloned());
         let started = spawn(move || {
+            let _once = once(&s, &method);
             let answer = run(&s, &c, module, &method, params);
             reply(&s, &c, i.as_ref(), &answer);
             answered(&s, &c, module, &method, &answer);
@@ -169,6 +208,7 @@ fn message(server: &Arc<Server>, conn: &Arc<Conn>, text: &str) {
         }
         return;
     }
+    let _once = once(server, &method);
     // events its call causes go out after its answer
     if id.is_some() {
         conn.hold();
@@ -180,6 +220,11 @@ fn message(server: &Arc<Server>, conn: &Arc<Conn>, text: &str) {
     answered(server, conn, module, &method, &answer);
 }
 
+fn once<'a>(server: &'a Server, method: &str) -> Option<Counted<'a>> {
+    let is = NOT_TWICE.contains(&method) || NEW_WORK.contains(&method);
+    is.then(|| Counted::new(&server.once))
+}
+
 fn reply(server: &Server, conn: &Conn, id: Option<&Value>, answer: &Answer) {
     if let Some(id) = id {
         conn.push(server.hub.answer(id, answer));
@@ -187,7 +232,13 @@ fn reply(server: &Server, conn: &Conn, id: Option<&Value>, answer: &Answer) {
 }
 
 /// What follows an answer that is queued.
-fn answered(server: &Server, conn: &Conn, module: Option<usize>, method: &str, answer: &Answer) {
+fn answered(
+    server: &Arc<Server>,
+    conn: &Conn,
+    module: Option<usize>,
+    method: &str,
+    answer: &Answer,
+) {
     let (Ok(result), Some(who)) = (answer, conn.caller()) else {
         return;
     };
@@ -200,6 +251,7 @@ fn answered(server: &Server, conn: &Conn, module: Option<usize>, method: &str, a
             .iter()
             .for_each(|m| guard(server, "came", || m.came(who))),
         (None, "daemon.stop") if server.stop_asked.load(Ordering::SeqCst) => server.stop_now(),
+        (None, "daemon.stop") => server.watch(),
         _ => {}
     }
 }
@@ -232,7 +284,8 @@ fn route(server: &Server, conn: &Conn, method: &str) -> Result<(Option<usize>, b
     let unknown = || Failure::new(ErrorKind::UnknownMethod, format!("no method {method}"));
     let (needs, module) = server.routes.get(method).ok_or_else(unknown)?;
     let forbidden = |why: String| Err(Failure::new(ErrorKind::Forbidden, why));
-    if module.is_none() && method != "daemon.status" && who.kind != Kind::Cli {
+    let open = method == "daemon.status" || (method == "dashboard.open" && who.kind == Kind::App);
+    if module.is_none() && !open && who.kind != Kind::Cli {
         return forbidden(format!("{method} is for the daepilot command"));
     }
     if let Some(g) = needs.filter(|g| !who.can(*g)) {
@@ -243,8 +296,8 @@ fn route(server: &Server, conn: &Conn, method: &str) -> Result<(Option<usize>, b
     }
     let slow = match module {
         Some(i) => server.modules[*i].slow(method),
-        // it waits for the modules to clean up
-        None => method == "app.remove",
+        // one waits for the modules to clean up, one for a browser
+        None => matches!(method, "app.remove" | "dashboard.open"),
     };
     Ok((*module, slow))
 }
@@ -270,7 +323,13 @@ fn run(
             "daemon.prove" => prove(server, conn, params),
             "hello" => hello(server, conn, params),
             "app.register" => register(server, conn, params),
-            "device.pair" => pair(server, params),
+            "device.pair" => pair(server, conn, params),
+            // only the command line is told the address
+            "dashboard.open" if conn.caller().is_some_and(|w| w.kind == Kind::Cli) => {
+                let url = dashboard::open(server).map_err(Failure::internal)?;
+                Ok(json!({ "url": url }))
+            }
+            "dashboard.open" => dashboard::show(server).map(|()| json!({})),
             _ => own(server, method, params),
         },
     };
@@ -282,8 +341,22 @@ fn run(
     })
 }
 
-fn read<T: DeserializeOwned>(params: Value) -> Result<T, Failure> {
-    serde_json::from_value(params).map_err(Failure::invalid)
+/// Does what the command line may, for the dashboard. `daemon.stop` only says so: the caller stops it.
+pub fn act(server: &Arc<Server>, method: &str, params: Value) -> Answer {
+    let who = Caller {
+        conn: 0,
+        app: String::new(),
+        kind: Kind::Cli,
+        grants: vec![Grant::Extension, Grant::Remote],
+    };
+    match server.routes.get(method) {
+        Some((_, Some(i))) => server.modules[*i].call(&who, method, params),
+        Some(_) => own(server, method, params),
+        None => Err(Failure::new(
+            ErrorKind::UnknownMethod,
+            format!("no method {method}"),
+        )),
+    }
 }
 
 fn unauthorized(message: &str) -> Failure {
@@ -298,7 +371,7 @@ struct Prove {
 }
 
 fn prove(server: &Server, conn: &Conn, params: Value) -> Answer {
-    let p: Prove = read(params)?;
+    let p: Prove = safe::params(params)?;
     let proof = safe::proof(&server.token, server.info.port, &p.nonce)
         .ok_or_else(|| Failure::invalid("nonce: not 32 bytes as base64url"))?;
     if conn.proved.swap(true, Ordering::SeqCst) {
@@ -328,12 +401,17 @@ struct Hello {
 }
 
 fn hello(server: &Server, conn: &Conn, params: Value) -> Answer {
-    let h: Hello = read(params)?;
-    if h.protocol != PROTOCOL {
-        let why = format!("this daemon speaks protocol {PROTOCOL}, not {}", h.protocol);
+    let h: Hello = safe::params(params)?;
+    // all it ever spoke: every app shares this daemon, and only some are new
+    if !(1..=PROTOCOL).contains(&h.protocol) {
+        let why = format!(
+            "this daemon speaks protocol 1 to {PROTOCOL}, not {}",
+            h.protocol
+        );
         return Err(Failure::new(ErrorKind::Unsupported, why));
     }
-    let client: String = format!("{} {}", h.client.name, h.client.version)
+    // as it's logged: a hidden character is longer there
+    let client: String = safe::visible(&format!("{} {}", h.client.name, h.client.version))
         .chars()
         .take(100)
         .collect();
@@ -348,29 +426,56 @@ fn hello(server: &Server, conn: &Conn, params: Value) -> Answer {
                 &server.home,
                 &format!("connection {}: {:?} {} ({client})", conn.id, w.kind, w.app),
             );
-            let result = json!({ "protocol": PROTOCOL, "version": VERSION, "app": w.app, "grants": w.grants });
+            let mut result = json!({ "protocol": h.protocol, "version": VERSION, "app": w.app, "grants": w.grants });
+            if let (Kind::Device(_), Some(g)) = (&w.kind, &server.devices) {
+                result["urls"] = json!(g.urls(conn.id));
+            }
             let who = Caller {
                 conn: conn.id,
                 app: w.app,
                 kind: w.kind,
                 grants: w.grants,
             };
+            let was = (who.app.clone(), who.grants.clone());
             conn.is(who);
             // an app that changed meanwhile closes its connections, and may not have seen this one yet
-            if server.hub.apps.changes() != before {
+            if server.hub.apps.changes() != before
+                && self::who(server, conn, &h).map(|w| (w.app, w.grants)) != Ok(was)
+            {
                 conn.close(1000);
             }
             Ok(result)
         }
+        // its part lets nobody in any more, and a device takes a refusal for the end of its pairing
+        Err(_) if h.device.is_some() && server.closes_to_devices() => Err(Failure::new(
+            ErrorKind::Draining,
+            "the daemon lets no device in now",
+        )),
         Err(why) => {
             // the reason is for the user's log, not for who asks
-            files::log(
-                &server.home,
-                &format!("connection {}: hello refused, {why} ({client})", conn.id),
-            );
+            let line = format!("connection {}: hello refused, {why} ({client})", conn.id);
+            log_refusal(server, conn, &line);
             Err(unauthorized("hello refused"))
         }
     }
+}
+
+/// The log goes back only so far. A stranger from the network, who may try without end, can't push the rest out of it.
+fn log_refusal(server: &Server, conn: &Conn, line: &str) {
+    if conn.network {
+        let mut logged = lock(&server.refusals);
+        if logged.0.elapsed() > Duration::from_secs(60) {
+            *logged = (Instant::now(), 0);
+        }
+        logged.1 += 1;
+        if logged.1 == REFUSALS_MAX {
+            files::log(&server.home, "more refusals this minute aren't written");
+        }
+        if logged.1 >= REFUSALS_MAX {
+            return;
+        }
+    }
+    files::log(&server.home, line);
 }
 
 fn who(server: &Server, conn: &Conn, h: &Hello) -> Result<Who, &'static str> {
@@ -384,7 +489,7 @@ fn who(server: &Server, conn: &Conn, h: &Hello) -> Result<Who, &'static str> {
             if !safe::same(&safe::hash(token), &app.token_sha256) {
                 return Err("wrong token");
             }
-            let (_, exe) = peer::of(&conn.socket).ok_or("can't tell which program it is")?;
+            let (_, exe) = conn.exe().ok_or("can't tell which program it is")?;
             if !peer::same_exe(&exe, &app.exe) {
                 return Err("another executable than the one that registered");
             }
@@ -476,7 +581,7 @@ fn wants(grants: &[Grant], korean: bool) -> String {
 }
 
 fn register(server: &Server, conn: &Conn, params: Value) -> Answer {
-    let mut r: Register = read(params)?;
+    let mut r: Register = safe::params(params)?;
     if !safe::same(&safe::hash(&r.daemon_token), &safe::hash(&server.token)) {
         return Err(unauthorized("register refused"));
     }
@@ -498,16 +603,51 @@ fn register(server: &Server, conn: &Conn, params: Value) -> Answer {
             "the daemon is about to stop",
         ));
     }
-    let (_, exe) =
-        peer::of(&conn.socket).ok_or_else(|| unauthorized("can't tell which program this is"))?;
+    let (_, exe) = conn
+        .exe()
+        .ok_or_else(|| unauthorized("can't tell which program this is"))?;
     if conn.asking.swap(true, Ordering::SeqCst) {
         return Err(Failure::new(ErrorKind::Exists, "already asking"));
     }
+    let wish = Wish {
+        app: r.app.clone(),
+        name: name.into(),
+        exe: exe.clone(),
+        grants: r.grants.clone(),
+    };
+    let still = || conn.open() && !server.stopping();
+    let there = |conn: u64, app: &str, token: &str| {
+        let hub = &server.hub;
+        let now = hub.apps.get(app);
+        hub.is_open(conn) && now.is_some_and(|a| a.token_sha256 == safe::hash(token))
+    };
+    let given = match server.questions.same(wish, conn.id, &still, there) {
+        Ok(given) => given.unwrap_or_else(|| Err(server.consent.denied())),
+        Err(mine) => {
+            let given = ask(server, &r.app, name, &exe, &r.grants, &still);
+            mine.answer((given.is_ok() || still()).then(|| given.clone()));
+            given
+        }
+    };
+    *lock(&conn.since) = Instant::now();
+    conn.asking.store(false, Ordering::SeqCst);
+    given.map(|(token, grants)| json!({ "token": token, "grants": grants }))
+}
+
+/// Asks the user about an app, and registers it with a yes.
+fn ask(
+    server: &Server,
+    app: &str,
+    name: &str,
+    exe: &str,
+    grants: &[Grant],
+    still: &dyn Fn() -> bool,
+) -> Given {
     let korean = server.consent.korean();
-    let mut detail = safe::visible(&exe);
+    let mut detail = safe::visible(exe);
     // an id is not shown: another program could ask for this one under a harmless name
-    if let Some(old) = server.hub.apps.get(&r.app)
-        && !(old.name == name && peer::same_exe(&old.exe, &exe))
+    if let Some(old) = server.hub.apps.get(app)
+        && !(old.name == name && peer::same_exe(&old.exe, exe))
     {
         let (name, exe) = (&old.name, safe::visible(&old.exe));
         detail.push_str(&if korean {
@@ -522,34 +662,36 @@ fn register(server: &Server, conn: &Conn, params: Value) -> Answer {
     }
     let q = Question {
         app: name.into(),
-        text: wants(&r.grants, korean),
+        text: wants(grants, korean),
         detail,
     };
-    let still = || conn.open() && !server.stopping();
-    let yes = catch_unwind(AssertUnwindSafe(|| server.consent.ask(&q, &still))).unwrap_or(false);
-    *lock(&conn.since) = Instant::now();
-    conn.asking.store(false, Ordering::SeqCst);
+    // by program: it can give itself any id and name. Looked at again when its turn comes, after its other questions
+    let enough = || server.noes.enough(exe);
+    if enough() {
+        return Err(server.consent.denied());
+    }
+    let may = || still() && !enough();
+    let yes = catch_unwind(AssertUnwindSafe(|| server.consent.ask(&q, &may))).unwrap_or(false);
+    if yes || !enough() && still() && server.consent.cannot().is_none() {
+        server.noes.heard(exe, yes);
+    }
+    let said = if yes { "allowed" } else { "denied" };
     files::log(
         &server.home,
-        &format!(
-            "register {} ({exe}) {:?}: {}",
-            r.app,
-            r.grants,
-            if yes { "allowed" } else { "denied" }
-        ),
+        &format!("register {app} ({exe}) {grants:?}: {said}"),
     );
     if !yes {
-        return Err(Failure::new(ErrorKind::ConsentDenied, "the user said no"));
+        return Err(server.consent.denied());
     }
-    let token = server.hub.apps.register(&r.app, name, &exe, &r.grants)?;
-    // nobody keeps what was allowed before, its devices neither; this connection hasn't said hello
-    for c in server.hub.of(&r.app) {
+    let token = server.hub.apps.register(app, name, exe, grants)?;
+    // nobody keeps what was allowed before, its devices neither; who asks now hasn't said hello
+    for c in server.hub.of(app) {
         c.close(1000);
     }
     for m in &server.modules {
-        m.changed(&r.app);
+        m.changed(app, grants);
     }
-    Ok(json!({ "token": token, "grants": r.grants }))
+    Ok((token, grants.to_vec()))
 }
 
 #[derive(Deserialize)]
@@ -558,8 +700,8 @@ struct Pair {
     name: String,
 }
 
-fn pair(server: &Server, params: Value) -> Answer {
-    let p: Pair = read(params)?;
+fn pair(server: &Server, conn: &Conn, params: Value) -> Answer {
+    let p: Pair = safe::params(params)?;
     let what = || {
         Failure::invalid(format!(
             "name is 1 to {NAME_MAX} visible characters, none of \u{201c}\u{201d}, and not daepilot"
@@ -571,7 +713,9 @@ fn pair(server: &Server, params: Value) -> Answer {
         .as_ref()
         .ok_or_else(|| unauthorized("pairing refused"))?;
     gate.pair(&p.code, name).map_err(|e| {
-        files::log(&server.home, &format!("pairing refused: {e}"));
+        log_refusal(server, conn, &format!("pairing refused: {e}"));
+        // on the connection's own thread. With the places there are for strangers that is a limit for them all
+        std::thread::sleep(REFUSED);
         unauthorized("pairing refused")
     })
 }
@@ -582,6 +726,7 @@ fn pair(server: &Server, params: Value) -> Answer {
 #[serde(default, rename_all = "camelCase")]
 struct Stop {
     when_idle: bool,
+    restart: bool,
 }
 
 #[derive(Deserialize)]
@@ -600,10 +745,12 @@ fn own(server: &Arc<Server>, method: &str, params: Value) -> Answer {
             "connections": hub.all().iter().filter(|c| c.caller().is_some()).count(),
             "busy": server.busy(),
             "draining": server.draining.load(Ordering::SeqCst),
+            "cannotAsk": server.consent.cannot(),
         })),
         "daemon.stop" => {
-            if read::<Stop>(params)?.when_idle {
-                server.stop_when_idle();
+            let how: Stop = safe::params(params)?;
+            if how.when_idle || how.restart {
+                server.stop_when_idle(how.restart);
             } else {
                 files::log(&server.home, "asked to stop");
                 server.stop_asked.store(true, Ordering::SeqCst);
@@ -618,13 +765,16 @@ fn own(server: &Arc<Server>, method: &str, params: Value) -> Answer {
             Ok(json!({ "apps": apps.collect::<Vec<_>>() }))
         }
         "app.remove" => {
-            let app = read::<Remove>(params)?.app;
+            let app = safe::params::<Remove>(params)?.app;
             if !hub.apps.remove(&app)? {
                 return Err(Failure::new(ErrorKind::NotFound, format!("no app {app}")));
             }
             files::log(&server.home, &format!("app {app} removed"));
             for c in hub.of(&app) {
-                c.close(1000);
+                let device = c
+                    .caller()
+                    .is_some_and(|w| matches!(w.kind, Kind::Device(_)));
+                c.close(if device { CLOSE_REMOVED } else { 1000 });
             }
             for m in &server.modules {
                 m.removed(&app);

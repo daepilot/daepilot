@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const CHILD: &str = "DAEPILOT_TEST_FLOOD";
+const LEAVES: &str = "DAEPILOT_TEST_LEAVES";
 const LINES: usize = 3_000_000; // 9 bytes each: many times what may wait for a connection here
 
 struct Yes;
@@ -22,9 +23,14 @@ impl Consent for Yes {
 }
 
 fn start() -> (Daemon, Home) {
+    start_with(Duration::from_secs(2))
+}
+
+/// `write`: how long a connection may read nothing.
+fn start_with(write: Duration) -> (Daemon, Home) {
     let home = Home::new();
     let limits = Limits {
-        write: Duration::from_secs(2),
+        write,
         queue: 8 * 1024 * 1024,
         ..Limits::default()
     };
@@ -122,8 +128,47 @@ fn who_does_not_read_is_dropped_and_the_other_goes_on() {
     });
     assert_eq!(lines, LINES);
     assert!(longest < Duration::from_secs(5), "{longest:?}");
-    let s = other.call("daemon.status", json!({})).unwrap();
-    assert_eq!(s["connections"], 1);
+    // it may read nothing for 2 s, and the other can have it all before that
+    let until = Instant::now() + Duration::from_secs(20);
+    while other.call("daemon.status", json!({})).unwrap()["connections"] != 1 {
+        assert!(Instant::now() < until, "it is still connected");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn who_reads_slowly_misses_some_and_the_other_gets_it_all() {
+    let (_daemon, home) = start_with(Duration::from_secs(600));
+    let token = home.register("one", json!(["process"]));
+    let connect = || {
+        let mut c = home.connect();
+        c.hello("one", &token).unwrap();
+        c
+    };
+    let (mut slow, mut other) = (connect(), connect());
+    start_flood(&mut slow);
+    let open: Value = json!({ "name": "flood", "from": [0, 0] });
+    other.call("process.open", open).unwrap();
+    // the slow one reads nothing until the other has its exit
+    assert_eq!(read_flood(&mut other, |_, _| {}), LINES);
+    let (mut next, mut jumps, mut last) = (0, 0, vec![]);
+    loop {
+        let e = slow.event();
+        if e["method"] == "process.exit" {
+            assert_eq!(e["params"]["code"], 7);
+            break;
+        }
+        if e["method"] != "process.output" || e["params"]["stream"] != 0 {
+            continue;
+        }
+        let at = e["params"]["at"].as_u64().unwrap();
+        assert!(at >= next, "an overlap");
+        jumps += usize::from(at > next);
+        last = B64.decode(e["params"]["b64"].as_str().unwrap()).unwrap();
+        next = at + last.len() as u64;
+    }
+    assert_eq!(jumps, 1);
+    assert!(last.ends_with(format!("{:08}\n", LINES - 1).as_bytes()));
 }
 
 const EVENTS: usize = 600; // 64 KB each: many times what may wait for a connection here
@@ -171,4 +216,38 @@ fn an_extension_that_emits_fast_loses_nothing() {
     }
     // the extension runs in the home, which can't go before it
     drop(daemon);
+}
+
+/// Not a test: ends soon and leaves something behind.
+#[test]
+fn leaves() {
+    let Ok(what) = std::env::var(LEAVES) else {
+        return;
+    };
+    if what == "first" {
+        let mut left = std::process::Command::new(std::env::current_exe().unwrap());
+        left.args(["--exact", "leaves"]).env(LEAVES, "left");
+        left.spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        std::process::exit(0);
+    }
+    std::thread::sleep(Duration::from_secs(20));
+}
+
+/// Nothing counts as running any more, but whoever stopped it doesn't know yet.
+#[test]
+fn an_update_waits_until_a_stop_is_answered() {
+    let (daemon, home) = start();
+    let mut c = home.app("one", json!(["process"]));
+    let exe = std::env::current_exe().unwrap();
+    let command = json!([exe, "--exact", "leaves", "--nocapture"]);
+    let params = json!({ "name": "a", "command": command, "env": { LEAVES: "first" } });
+    c.call("process.start", params).unwrap();
+    let mut cli = home.cli();
+    cli.call("daemon.stop", json!({ "restart": true })).unwrap();
+    // (what is left holds its output open: it counts for 2 s more)
+    let stop = json!({ "name": "a", "waitMs": 4000 });
+    let stopped = c.call("process.stop", stop).unwrap();
+    assert_eq!(stopped["process"]["treeGone"], true);
+    daemon.wait();
 }

@@ -13,7 +13,8 @@ try {
   writeFileSync(unfinished, task.id);
   console.error(`Waiting for task ${task.id}. Stop this and run it again: it goes on.`);
 
-  task.onText((text) => process.stdout.write(text));
+  // The whole text again: it has used a tool, and starts its answer over.
+  task.onText((text, added) => process.stdout.write(text === added ? `\n${added}` : added));
   await task.result();
   process.stdout.write("\n");
 } finally {

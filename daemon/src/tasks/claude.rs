@@ -8,8 +8,9 @@
 //!   switched off
 //! - an `ask` rule for every tool: without it, commands it takes for harmless (`echo`, `ls`) run unasked
 //! - `--restricted` keeps the file tools in the folder, through links too
+//! - for a task that may only read, `--tools` leaves only those that do; the others are denied, and refused if it asks
 
-use super::agent::{Agent, Answer, Job, Run, Silence, TICK, converse, failure};
+use super::agent::{ASKED, Agent, Answer, Held, Job, Run, Silence, TICK, Work, converse, failure};
 use super::child::{self, Child, Input, Next};
 use super::find;
 use daepilot_protocol::{ErrorKind, Failure};
@@ -21,7 +22,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-const TOOLS: [&str; 8] = [
+const TOOLS: &[&str] = &[
     "Read",
     "Glob",
     "Grep",
@@ -31,8 +32,13 @@ const TOOLS: [&str; 8] = [
     "Bash",
     "PowerShell",
 ];
+/// Those that only read. They come first in `TOOLS`.
+const READS: usize = 3;
 /// The tool it answers a schema with; it does nothing.
 const ANSWER: &str = "StructuredOutput";
+/// What it is told when it may not.
+const NO: &str = "The user didn't allow this.";
+const ONLY_READS: &str = "This task may only read, and only in its folder.";
 
 pub struct Claude;
 
@@ -49,16 +55,12 @@ impl Agent for Claude {
         find::command("claude", &[".claude/local"])
     }
 
-    fn cannot(&self, _folder: bool) -> Option<&'static str> {
-        None
+    fn held(&self, _work: Work) -> Held {
+        Held::Strict
     }
 
     fn logged_in(&self, command: &[String]) -> Option<bool> {
-        let (_, said) = child::ask(
-            command,
-            &["auth", "status", "--json"],
-            Duration::from_secs(10),
-        )?;
+        let (_, said) = child::ask(command, &["auth", "status", "--json"], ASKED)?;
         // (the rest of it names the account)
         serde_json::from_str::<Value>(&said[said.find('{')?..]).ok()?["loggedIn"].as_bool()
     }
@@ -83,7 +85,12 @@ impl Agent for Claude {
             sound: false,
         };
         talk.child.input.line(&initialize(job));
-        let (text, data) = converse(job, &job.prompt, run, |p| talk.turn(p))?;
+        // (the tool it answers with takes only an object)
+        let first = match job.schema.as_ref().filter(|s| !s.is_object()) {
+            Some(s) => format!("{}\n\n{}", job.prompt, s.instruction()),
+            None => job.prompt.clone(),
+        };
+        let (text, data) = converse(job, &first, run, |p| talk.turn(p))?;
         // it saves the conversation on its way out
         talk.child.leave(Duration::from_secs(5));
         Ok(Answer {
@@ -94,17 +101,19 @@ impl Agent for Claude {
     }
 }
 
+/// The tools a task has, and those it hasn't.
+fn tools(job: &Job) -> (&'static [&'static str], &'static [&'static str]) {
+    TOOLS.split_at(match job.work() {
+        Work::Answers => 0,
+        Work::ReadOnly => READS,
+        Work::Folder => TOOLS.len(),
+    })
+}
+
 fn args(job: &Job, session: &str) -> Vec<String> {
-    let rules = match job.folder {
-        Some(_) => json!({ "ask": TOOLS }),
-        None => json!({ "deny": TOOLS }),
-    };
-    let tools = if job.folder.is_some() {
-        TOOLS.join(",")
-    } else {
-        String::new()
-    };
-    let settings = json!({ "permissions": rules }).to_string();
+    let (given, kept) = tools(job);
+    let tools = given.join(",");
+    let settings = json!({ "permissions": { "ask": given, "deny": kept } }).to_string();
     let fixed = "-p --verbose --include-partial-messages --input-format stream-json --output-format stream-json \
                  --strict-mcp-config --safe-mode --restricted --disable-slash-commands --permission-mode manual \
                  --permission-prompt-tool stdio --system-prompt-snapshot off";
@@ -137,10 +146,10 @@ fn initialize(job: &Job) -> Value {
     } else if let Some(s) = &job.system {
         request["appendSystemPrompt"] = json!(s);
     }
-    if let Some(s) = job.schema.as_ref().filter(|s| s.raw["type"] == "object") {
+    if let Some(s) = job.schema.as_ref().filter(|s| s.is_object()) {
         let mut schema = s.raw.clone();
         // it silently drops a schema that names a draft
-        schema.as_object_mut().unwrap().remove("$schema");
+        schema.as_object_mut().unwrap().shift_remove("$schema");
         request["jsonSchema"] = schema;
     }
     json!({ "type": "control_request", "request_id": "init", "request": request })
@@ -254,11 +263,7 @@ impl Talk<'_> {
             let one = |t: &Value| t.as_str().or(t["name"].as_str()).unwrap_or("?").to_string();
             v.as_array().into_iter().flatten().map(one).collect()
         };
-        let given: &[&str] = if self.job.folder.is_some() {
-            &TOOLS
-        } else {
-            &[]
-        };
+        let (given, _) = tools(self.job);
         let mut extra = names(&init["tools"]);
         extra.retain(|t| t != ANSWER && !given.contains(&t.as_str()));
         extra.extend(names(&init["mcp_servers"]));
@@ -285,7 +290,10 @@ impl Talk<'_> {
             }
             let id = c["tool_use_id"].as_str().unwrap_or("");
             let tool = self.tools.get(id).map_or("a tool", String::as_str);
-            if tool != ANSWER && !self.asks.agreed.lock().unwrap().contains(id) {
+            // (a yes for reading isn't one for whatever comes with the same id)
+            let agreed =
+                tools(self.job).0.contains(&tool) && self.asks.agreed.lock().unwrap().contains(id);
+            if tool != ANSWER && !agreed {
                 let words = format!("Claude Code used {tool} without asking and was ended");
                 return Err(Failure::new(ErrorKind::AgentFailed, words));
             }
@@ -293,36 +301,39 @@ impl Talk<'_> {
         Ok(())
     }
 
-    /// A tool wants to be used: reading in the folder is fine, the rest is asked, each on a thread of its own.
+    /// A tool wants to be used: reading in the folder is fine, the rest is asked. Each waits for its answer on a thread
+    /// of its own, and the answer goes to that question alone: several may be open.
     fn asked(&self, v: &Value) {
         let text = |v: &Value| v.as_str().unwrap_or("").to_string();
         let (request, tool) = (text(&v["request_id"]), text(&v["request"]["tool_name"]));
         let id = text(&v["request"]["tool_use_id"]);
         let given = v["request"]["input"].clone();
-        let (asks, input, run) = (
-            self.asks.clone(),
-            self.child.input.clone(),
-            self.run.clone(),
-        );
+        let (asks, input) = (self.asks.clone(), self.child.input.clone());
+        let no = if self.job.read_only { ONLY_READS } else { NO };
         let folder = self
             .job
             .folder
             .as_ref()
-            .filter(|_| TOOLS.contains(&tool.as_str()));
+            .filter(|_| tools(self.job).0.contains(&tool.as_str()));
         let Some(folder) = folder else {
-            return answer(&input, &asks, &request, &id, given, false);
+            return answer(&input, &asks, &request, &id, given, Err(no));
         };
-        if reads_inside(&tool, &given, folder) {
-            return answer(&input, &asks, &request, &id, given, true);
+        if reads_inside(&tool, &given, folder) && spares(&tool, &given, folder, &self.job.home) {
+            return answer(&input, &asks, &request, &id, given, Ok(()));
+        }
+        if self.job.read_only {
+            return answer(&input, &asks, &request, &id, given, Err(no));
         }
         asks.open.fetch_add(1, Ordering::SeqCst);
+        let answered = self.run.ask(&tool, given.clone());
         thread::spawn(move || {
             let still = || {
                 !asks.over.load(Ordering::SeqCst)
                     && !asks.withdrawn.lock().unwrap().contains(&request)
             };
-            let yes = run.ask(&tool, given.clone(), &still);
+            let yes = answered(&still);
             if still() {
+                let yes = if yes { Ok(()) } else { Err(no) };
                 answer(&input, &asks, &request, &id, given, yes);
             }
             asks.open.fetch_sub(1, Ordering::SeqCst);
@@ -371,12 +382,21 @@ impl Talk<'_> {
     }
 }
 
-fn answer(input: &Input, asks: &Asks, request: &str, id: &str, given: Value, yes: bool) {
-    let response = if yes {
-        asks.agreed.lock().unwrap().insert(id.into());
-        json!({ "behavior": "allow", "updatedInput": given })
-    } else {
-        json!({ "behavior": "deny", "message": "The user didn't allow this." })
+/// `may`: or why not, in words for the model.
+fn answer(
+    input: &Input,
+    asks: &Asks,
+    request: &str,
+    id: &str,
+    given: Value,
+    may: Result<(), &str>,
+) {
+    let response = match may {
+        Ok(()) => {
+            asks.agreed.lock().unwrap().insert(id.into());
+            json!({ "behavior": "allow", "updatedInput": given })
+        }
+        Err(why) => json!({ "behavior": "deny", "message": why }),
     };
     let response = json!({ "subtype": "success", "request_id": request, "response": response });
     input.line(&json!({ "type": "control_response", "response": response }));
@@ -405,10 +425,42 @@ fn reads_inside(tool: &str, input: &Value, folder: &Path) -> bool {
     }
 }
 
+/// Whether what it reads in `folder` isn't the daemon's own, as `keeps_out` says.
+fn spares(tool: &str, input: &Value, folder: &Path, home: &Path) -> bool {
+    let file = input["file_path"].as_str().filter(|_| tool == "Read");
+    keeps_out(home, folder, file)
+}
+
+/// Whether reading `path` in `folder` shows nothing of `home`, the daemon's own: its token, other apps' tasks. None: it
+/// searches. That is for the person to say wherever the home is in the folder: a search may be told to look anywhere.
+pub fn keeps_out(home: &Path, folder: &Path, path: Option<&str>) -> bool {
+    let folder = plain(folder);
+    if !under(home, &folder) {
+        return true;
+    }
+    let real = path.and_then(|p| folder.join(p).canonicalize().ok());
+    real.is_some_and(|real| !under(&plain(&real), home))
+}
+
+/// Whether `path` is `folder` or in it, as written.
+fn under(path: &Path, folder: &Path) -> bool {
+    let low = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
+    if cfg!(windows) {
+        low(path).starts_with(low(folder))
+    } else {
+        path.starts_with(folder)
+    }
+}
+
 /// Whether `path` is in `folder` (a canonical one), as written and after links. A path that is outside as written isn't
 /// touched: on Windows, looking at one can sign in to a server.
-fn is_inside(folder: &Path, path: &str) -> bool {
+pub fn is_inside(folder: &Path, path: &str) -> bool {
     let folder = plain(folder);
+    // (Claude Code, for one, takes spaces around a path away before it reads)
+    leads_inside(&folder, path) && (path.trim() == path || leads_inside(&folder, path.trim()))
+}
+
+fn leads_inside(folder: &Path, path: &str) -> bool {
     let mut full = PathBuf::new();
     for part in folder.join(path).components() {
         match part {
@@ -419,21 +471,13 @@ fn is_inside(folder: &Path, path: &str) -> bool {
             p => full.push(p),
         }
     }
-    let under = |p: &Path| {
-        let low = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
-        if cfg!(windows) {
-            low(p).starts_with(low(&folder))
-        } else {
-            p.starts_with(&folder)
-        }
-    };
-    if path.starts_with('~') || !under(&full) {
+    if path.starts_with('~') || !under(&full, folder) {
         return false;
     }
     // what doesn't exist yet is where its nearest existing folder is
     full.ancestors()
         .find_map(|a| a.canonicalize().ok())
-        .is_some_and(|real| under(&plain(&real)))
+        .is_some_and(|real| under(&plain(&real), folder))
 }
 
 /// A canonical path the way programs write it (Windows: without `\\?\`).
@@ -472,6 +516,9 @@ mod tests {
         let read = |p: &str| reads_inside("Read", &json!({ "file_path": p }), &folder);
         assert!(read("a.txt") && read("sub/../a.txt") && read(&here.join("sub").to_string_lossy()));
         assert!(!read("../out.txt") && !read("sub/../../out.txt") && !read("../in-not/x"));
+        // some agents take the spaces around a path away
+        assert!(!read(" ../out.txt") && !read(&format!("\t{}", out.display())) && !read(" ~/x"));
+        assert!(read(" a.txt "));
         assert!(!read(&out.to_string_lossy()) && !read("~/x") && !read("//server/share/x"));
         assert!(!reads_inside("Read", &json!({}), &folder));
         assert!(reads_inside("Grep", &json!({ "pattern": "../x" }), &folder));

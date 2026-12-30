@@ -7,20 +7,28 @@ mod spawn;
 mod tests;
 mod tree;
 
+#[cfg(windows)]
+pub use tree::interrupt;
+
 use crate::module::{Caller, Ctx, Method, Module};
+use crate::safe;
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
-use daepilot_protocol::{ErrorKind, Failure, Grant, Process, ProcessStart, Terminal};
+use daepilot_protocol::{End, ErrorKind, Failure, Grant, Process, ProcessStart, Terminal};
 use proc::{Proc, Times};
 use serde::Deserialize;
-use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread;
 use std::time::Duration;
 
+/// How long a process that is asked to end may take, unless the app says, and the most it may say.
+const STOP_WAIT: u64 = 5_000;
+const STOP_WAIT_MAX: u64 = 60_000;
 /// How long a killed tree may take to be gone.
 const KILL_MAX: Duration = Duration::from_secs(5);
+/// How long the daemon waits, when it stops, for the apps to hear how their processes ended.
+const TELL_MAX: Duration = Duration::from_secs(1);
 /// What an app's ended processes may hold together: the oldest go first.
 const ENDED_MAX: usize = 64 * 1024 * 1024;
 
@@ -48,6 +56,13 @@ struct Name {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Stop {
+    name: String,
+    wait_ms: Option<u64>,
+}
+
+#[derive(Deserialize)]
 struct Open {
     name: String,
     from: Option<Vec<u64>>,
@@ -66,8 +81,14 @@ struct Resize {
     size: Terminal,
 }
 
-fn read<T: DeserializeOwned>(params: Value) -> Result<T, Failure> {
-    serde_json::from_value(params).map_err(Failure::invalid)
+fn kill(proc: &Proc) -> Result<(), Failure> {
+    if proc.kill(End::Killed, KILL_MAX) {
+        return Ok(());
+    }
+    let name = &proc.name;
+    Err(Failure::internal(format!(
+        "{name} was killed but hasn't ended yet"
+    )))
 }
 
 impl Processes {
@@ -109,6 +130,7 @@ impl Processes {
         let key = (who.app.clone(), req.name.clone());
         {
             let mut t = self.table.lock().unwrap();
+            self.ctx.out.still(who, Grant::Process)?;
             if t.stopping {
                 return Err(Failure::new(ErrorKind::Draining, "the daemon is stopping"));
             }
@@ -125,7 +147,7 @@ impl Processes {
         let wanted = t.starting.remove(&key);
         let proc = started?;
         if !wanted {
-            proc.end_tree();
+            proc.end_tree(End::Killed);
             return Err(Failure::new(
                 ErrorKind::Draining,
                 "the app or the daemon is stopping",
@@ -135,6 +157,7 @@ impl Processes {
             before.forget();
         }
         drop(t);
+        proc.changed(&*self.ctx.out);
         self.trim(&who.app);
         let (p, out, times, me) = (
             proc.clone(),
@@ -143,13 +166,29 @@ impl Processes {
             self.me.clone(),
         );
         thread::spawn(move || {
-            if p.pump(&*out, times)
+            let ended = || {
+                if let Some(all) = me.upgrade() {
+                    all.trim(&p.app);
+                }
+            };
+            if p.pump(&*out, times, ended)
                 && let Some(all) = me.upgrade()
             {
                 all.forget(&p);
             }
         });
         Ok(proc.info())
+    }
+
+    /// How many run, by app. Not their names: any program of the user can be the command line.
+    fn count(&self) -> BTreeMap<String, usize> {
+        let mut n = BTreeMap::new();
+        for p in self.table.lock().unwrap().all.values() {
+            if p.running() {
+                *n.entry(p.app.clone()).or_default() += 1;
+            }
+        }
+        n
     }
 
     /// Forgets an app's oldest ended processes while they hold too much.
@@ -191,23 +230,44 @@ impl Module for Processes {
             ("process.write", GRANT),
             ("process.resize", GRANT),
             ("process.closeInput", GRANT),
+            ("process.stop", GRANT),
             ("process.kill", GRANT),
             ("process.forget", GRANT),
+            // for the user, over all apps
+            ("process.count", None),
         ]
     }
 
     /// `start` isn't, so that a write sent right after it finds the process.
     fn slow(&self, method: &str) -> bool {
-        method == "process.kill"
+        matches!(method, "process.stop" | "process.kill")
     }
 
     fn call(&self, who: &Caller, method: &str, params: Value) -> Result<Value, Failure> {
-        let named = |params| read::<Name>(params).and_then(|n| self.find(who, &n.name));
+        if method == "process.count" {
+            who.is_cli(method)?;
+            return Ok(json!({ "running": self.count() }));
+        }
+        // which run of that name is meant, if the app says
+        let id = params["id"].as_str().map(String::from);
+        let find = |name: &str| {
+            let proc = self.find(who, name)?;
+            match &id {
+                Some(id) if *id != proc.id => Err(Failure::new(
+                    ErrorKind::NotFound,
+                    format!("{name} is another process by now"),
+                )),
+                _ => Ok(proc),
+            }
+        };
+        let named = |params| safe::params::<Name>(params).and_then(|n| find(&n.name));
         match method {
-            "process.start" => return Ok(json!({ "process": self.start(who, read(params)?)? })),
+            "process.start" => {
+                return Ok(json!({ "process": self.start(who, safe::params(params)?)? }));
+            }
             "process.open" => {
-                let open: Open = read(params)?;
-                let proc = self.find(who, &open.name)?;
+                let open: Open = safe::params(params)?;
+                let proc = find(&open.name)?;
                 proc.attach(who.conn, &open.from.unwrap_or_default())?;
                 return Ok(json!({ "process": proc.info() }));
             }
@@ -218,24 +278,28 @@ impl Module for Processes {
             }
             "process.detach" => named(params)?.detach(who.conn),
             "process.write" => {
-                let write: Write = read(params)?;
+                let write: Write = safe::params(params)?;
                 let data = B64.decode(&write.b64).map_err(Failure::invalid)?;
-                self.find(who, &write.name)?.write(data)?;
+                find(&write.name)?.write(data)?;
             }
             "process.resize" => {
-                let resize: Resize = read(params)?;
-                self.find(who, &resize.name)?.resize(resize.size)?;
-            }
-            "process.closeInput" => named(params)?.close_input()?,
-            "process.kill" => {
-                let proc = named(params)?;
-                if !proc.kill(KILL_MAX) {
-                    return Err(Failure::internal(format!(
-                        "{} was killed but hasn't ended yet",
-                        proc.name
-                    )));
+                let resize: Resize = safe::params(params)?;
+                let proc = find(&resize.name)?;
+                if proc.resize(resize.size)? {
+                    proc.changed(&*self.ctx.out);
                 }
             }
+            "process.closeInput" => named(params)?.close_input()?,
+            "process.stop" => {
+                let stop: Stop = safe::params(params)?;
+                let wait = stop.wait_ms.unwrap_or(STOP_WAIT).min(STOP_WAIT_MAX);
+                let proc = find(&stop.name)?;
+                if !proc.stop(Duration::from_millis(wait)) {
+                    kill(&proc)?;
+                }
+                return Ok(json!({ "process": proc.info() }));
+            }
+            "process.kill" => kill(&*named(params)?)?,
             "process.forget" => {
                 let proc = named(params)?;
                 if proc.running() {
@@ -266,6 +330,12 @@ impl Module for Processes {
         }
     }
 
+    fn changed(&self, app: &str, now: &[Grant]) {
+        if !now.contains(&Grant::Process) {
+            self.removed(app);
+        }
+    }
+
     fn removed(&self, app: &str) {
         self.table
             .lock()
@@ -273,7 +343,7 @@ impl Module for Processes {
             .starting
             .retain(|(a, _)| a != app);
         for p in self.of(app) {
-            p.end_tree();
+            p.end_tree(End::Killed);
             self.forget(&p);
         }
     }
@@ -292,9 +362,12 @@ impl Module for Processes {
         };
         thread::scope(|s| {
             for p in all.values() {
-                s.spawn(|| p.kill(KILL_MAX));
+                s.spawn(|| {
+                    p.kill(End::Daemon, KILL_MAX);
+                    p.forget();
+                    p.told(TELL_MAX);
+                });
             }
         });
-        all.values().for_each(|p| p.forget());
     }
 }

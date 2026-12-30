@@ -57,6 +57,11 @@ impl Schema {
         })
     }
 
+    /// Whether it says that the answer is an object.
+    pub fn is_object(&self) -> bool {
+        self.raw["type"] == "object"
+    }
+
     /// Put after a prompt for an agent that takes no schema.
     pub fn instruction(&self) -> String {
         format!(

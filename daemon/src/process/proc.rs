@@ -2,14 +2,17 @@
 //!
 //! Every attached connection has a place in each stream, and one thread (`pump`) sends each connection what lies
 //! between its place and the end. Opening again only sets the place, so what is replayed and what comes next are one
-//! sequence without a gap or an overlap.
+//! sequence without a gap or an overlap. The one that reads fastest sets the pace of the process. The others may fall
+//! behind, up to what is kept: then they go on at the oldest kept byte.
+//!
+//! A terminal's output only reads right at the size it was written for, so that is kept with it.
 
 use super::input::Input;
 use super::spawn::{self, Started};
 use super::tree::Tree;
 use crate::module::Outbox;
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
-use daepilot_protocol::{Failure, Process, ProcessStart, Terminal};
+use daepilot_protocol::{End, Failure, Grant, Process, ProcessStart, Terminal};
 use portable_pty::{MasterPty, PtySize};
 use serde_json::json;
 use std::collections::VecDeque;
@@ -22,14 +25,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// Output kept per stream.
 pub const KEEP_TERMINAL: usize = 1024 * 1024;
 pub const KEEP_PIPE: usize = 8 * 1024 * 1024;
+pub const KEEP_ENDED: usize = 1024 * 1024;
 /// Less than `PIECE` waits this long for more, and an event carries at most `PIECE`.
 const WINDOW: Duration = Duration::from_millis(16);
 pub const PIECE: usize = 64 * 1024;
-/// A stream isn't read further while an attached connection has more than this still to be sent: what it is due is
-/// never cut off. Far below what is kept.
+/// A stream isn't read further while every attached connection has more than this still to be sent: a single one never
+/// misses anything. Far below what is kept.
 const LAG: u64 = 256 * 1024;
-/// A connection gets nothing more while this much is on its way to it: one that reads slower than the process writes
-/// slows the process down. One that doesn't read at all is dropped by the server.
+/// A connection gets nothing more while this much is on its way to it. One that doesn't read at all is dropped by the
+/// server.
 const ON_ITS_WAY: usize = 4 * 1024 * 1024;
 /// How long the last output may take once the process has ended: something it started may hold its output open.
 const DRAIN: Duration = Duration::from_secs(2);
@@ -43,6 +47,9 @@ pub struct Times {
     pub lease: Duration,
     /// an ended process
     pub ended: Duration,
+    /// an ended one with `keep`, with `KEEP_ENDED` of its output after `ended`: for the app to find, not only for the
+    /// window that saw it
+    pub kept: Duration,
 }
 
 impl Default for Times {
@@ -50,6 +57,8 @@ impl Default for Times {
         Times {
             lease: Duration::from_secs(10),
             ended: Duration::from_secs(10 * 60),
+            // a weekend
+            kept: Duration::from_secs(3 * 24 * 60 * 60),
         }
     }
 }
@@ -67,11 +76,27 @@ struct Attached {
 struct Stream {
     start: u64,
     data: VecDeque<u8>,
+    /// a terminal's sizes, by where each begins: the oldest is that of the oldest byte
+    sizes: VecDeque<(u64, Terminal)>,
 }
 
 impl Stream {
     fn end(&self) -> u64 {
         self.start + self.data.len() as u64
+    }
+
+    /// The size from here on.
+    fn resized(&mut self, to: Terminal) {
+        let at = self.end();
+        self.sizes.retain(|(from, _)| *from < at);
+        self.sizes.push_back((at, to));
+    }
+
+    /// The size what is at `at` was written for, and where the next one begins.
+    fn size(&self, at: u64) -> (Option<&Terminal>, u64) {
+        let next = self.sizes.partition_point(|(from, _)| *from <= at);
+        let size = next.checked_sub(1).map(|i| &self.sizes[i].1);
+        (size, self.sizes.get(next).map_or(u64::MAX, |s| s.0))
     }
 
     /// Adds `more` and drops what is over `keep`, but nothing from `needed` on, up to twice `keep`.
@@ -85,12 +110,22 @@ impl Stream {
         }
         self.data.drain(..over);
         self.start += over as u64;
+        while self.sizes.get(1).is_some_and(|s| s.0 <= self.start) {
+            self.sizes.pop_front();
+        }
     }
 
     fn copy(&self, from: u64, len: usize) -> Vec<u8> {
         let skip = (from - self.start) as usize;
         self.data.range(skip..skip + len).copied().collect()
     }
+}
+
+#[derive(Clone, Copy)]
+struct Ended {
+    at: Instant,
+    code: Option<i64>,
+    end: End,
 }
 
 #[derive(Default)]
@@ -101,7 +136,11 @@ struct State {
     sending: Option<u64>,
     /// since when nobody is attached
     alone: Option<Instant>,
-    ended: Option<(Instant, Option<i64>)>,
+    /// what the daemon did to end it, as long as it had not ended by itself
+    ending: Option<End>,
+    ended: Option<Ended>,
+    /// all of the app's connections heard that it ended
+    announced: bool,
     /// no longer listed: the pump ends once everyone has everything
     forgotten: bool,
 }
@@ -111,8 +150,9 @@ enum Event {
         stream: usize,
         at: u64,
         data: Vec<u8>,
+        size: Option<Terminal>,
     },
-    Exit(Option<i64>),
+    Exit(Ended),
 }
 
 impl State {
@@ -120,45 +160,58 @@ impl State {
         self.streams.iter().map(Stream::end).collect()
     }
 
-    /// The most a live connection still has to get of a stream.
+    /// What the live connection that has most of a stream still has to get of it.
     fn lag(&self, stream: usize) -> u64 {
         let end = self.streams[stream].end();
         self.attached
             .iter()
             .filter(|a| a.live)
             .map(|a| end - a.next[stream])
-            .max()
+            .min()
             .unwrap_or(0)
     }
 
-    /// Whether a stream isn't read further because a connection has too much of it still to get.
+    /// Whether a stream isn't read further because every connection has too much of it still to get.
     fn held_back(&self) -> bool {
         (0..self.streams.len()).any(|s| self.lag(s) > LAG)
     }
 
     fn unsent(&self) -> bool {
-        let exit = self.ended.is_some() && self.attached.iter().any(|a| a.live && !a.told_exit);
-        exit || (0..self.streams.len()).any(|s| self.lag(s) > 0)
+        let ends = self.ends();
+        let mut live = self.attached.iter().filter(|a| a.live);
+        live.any(|a| a.next != ends || self.ended.is_some() && !a.told_exit)
     }
 
     /// The next event, and who gets it: what lies before `until`, or a full piece. Its place moves on. Connections
-    /// that have no `room` are passed over.
+    /// that have no `room` are passed over, and who gets one has its next turn after the others.
     fn next(&mut self, until: &[u64], room: impl Fn(u64) -> bool) -> Option<(u64, Event)> {
-        for a in self.attached.iter_mut().filter(|a| a.live && room(a.conn)) {
+        let turns = self.attached.iter_mut().enumerate();
+        for (i, a) in turns.filter(|(_, a)| a.live && room(a.conn)) {
+            let conn = a.conn;
             for (stream, s) in self.streams.iter().enumerate() {
                 let at = a.next[stream].max(s.start);
                 let unsent = (s.end() - at) as usize;
                 if unsent > 0 && (at < until[stream] || unsent >= PIECE || self.ended.is_some()) {
-                    let data = s.copy(at, unsent.min(PIECE));
+                    let (size, until) = s.size(at);
+                    let same = usize::try_from(until - at).unwrap_or(usize::MAX);
+                    let data = s.copy(at, unsent.min(PIECE).min(same));
                     a.next[stream] = at + data.len() as u64;
-                    return Some((a.conn, Event::Output { stream, at, data }));
+                    let size = size.cloned();
+                    let output = Event::Output {
+                        stream,
+                        at,
+                        data,
+                        size,
+                    };
+                    self.attached[i..].rotate_left(1);
+                    return Some((conn, output));
                 }
             }
-            if let Some((_, code)) = self.ended
+            if let Some(ended) = self.ended
                 && !a.told_exit
             {
                 a.told_exit = true;
-                return Some((a.conn, Event::Exit(code)));
+                return Some((conn, Event::Exit(ended)));
             }
         }
         None
@@ -225,6 +278,8 @@ pub struct Proc {
     terminal: Mutex<Option<Terminal>>,
     /// None: not a terminal, or closed
     sizes: Mutex<Option<Sender<PtySize>>>,
+    /// held while its app is told how it is: what is told last is how it is now
+    telling: Mutex<()>,
     feed: Arc<Feed>,
 }
 
@@ -247,11 +302,15 @@ fn read(mut from: impl Read, mut each: impl FnMut(&[u8])) {
 
 /// Holds a terminal's own end: resizes it, and closes it once the sender is gone. On its own thread, since a stuck
 /// terminal may block either.
-fn hold_terminal(master: Box<dyn MasterPty + Send>) -> Sender<PtySize> {
+fn hold_terminal(master: Box<dyn MasterPty + Send>, feed: Arc<Feed>) -> Sender<PtySize> {
     let (tx, sizes) = channel::<PtySize>();
     thread::spawn(move || {
         while let Ok(size) = sizes.recv() {
-            let _ = master.resize(sizes.try_iter().last().unwrap_or(size));
+            let size = sizes.try_iter().last().unwrap_or(size);
+            let (cols, rows) = (size.cols, size.rows);
+            // before the program can write anything for it
+            feed.lock().streams[0].resized(Terminal { cols, rows });
+            let _ = master.resize(size);
         }
     });
     tx
@@ -275,6 +334,9 @@ impl Proc {
         {
             let mut st = feed.lock();
             st.streams.resize_with(outs.len(), Stream::default);
+            if let Some(size) = &req.terminal {
+                st.streams[0].resized(size.clone());
+            }
             st.attached.push(Attached {
                 conn,
                 next: vec![0; outs.len()],
@@ -331,12 +393,17 @@ impl Proc {
             tree,
             input,
             terminal: Mutex::new(req.terminal.clone()),
-            sizes: Mutex::new(master.map(hold_terminal)),
+            sizes: Mutex::new(master.map(|m| hold_terminal(m, feed.clone()))),
+            telling: Mutex::default(),
             feed,
         });
         let p = proc.clone();
         thread::spawn(move || {
             let code = wait();
+            // what is asked from here on didn't end it
+            let end = p.feed.lock().ending.unwrap_or(End::Exited);
+            // on unix its number may soon be another's
+            p.tree_gone();
             // ConPTY keeps the output open after the process: closing it brings the last of it, then the end
             p.sizes.lock().unwrap().take();
             // the senders are only ever dropped, by the readers at the end of their streams
@@ -355,20 +422,29 @@ impl Proc {
                 held = still;
             }
             p.input.close();
-            p.feed.lock().ended = Some((Instant::now(), code));
+            let at = Instant::now();
+            p.feed.lock().ended = Some(Ended { at, code, end });
             p.feed.changed.notify_all();
         });
         Ok(proc)
     }
 
     /// Sends the attached connections their events, and ends what nobody needs any more. Returns once the process is
-    /// forgotten, or (true) when its time is up and it should be.
-    pub fn pump(&self, out: &dyn Outbox, times: Times) -> bool {
+    /// forgotten, or (true) when its time is up and it should be. `ended` is called once it has ended.
+    pub fn pump(&self, out: &dyn Outbox, times: Times, ended: impl Fn()) -> bool {
         let mut st = self.feed.lock();
         let mut until = vec![0; st.streams.len()];
         let mut last: Option<Instant> = None;
-        let mut killed = false;
+        let (mut killed, mut cut) = (false, false);
         loop {
+            if st.ended.is_some() && !st.announced {
+                drop(st);
+                self.changed(out);
+                ended();
+                st = self.feed.lock();
+                st.announced = true;
+                self.feed.changed.notify_all();
+            }
             let now = Instant::now();
             let due = last.map_or(now, |l| l + WINDOW);
             if due <= now && st.unsent() {
@@ -391,17 +467,26 @@ impl Proc {
                 return false;
             }
             let end = match (st.ended, st.alone) {
-                (Some((at, _)), _) => Some(at + times.ended),
+                (Some(e), _) if self.keep && cut => Some(e.at + times.kept),
+                (Some(e), _) => Some(e.at + times.ended),
                 (None, Some(since)) if !self.keep && !killed => Some(since + times.lease),
                 _ => None,
             };
             if end.is_some_and(|e| e <= now) {
                 if st.ended.is_some() {
-                    return true;
+                    if !self.keep || cut {
+                        return true;
+                    }
+                    cut = true;
+                    for s in &mut st.streams {
+                        s.add(&[], KEEP_ENDED, None);
+                        s.data.shrink_to_fit();
+                    }
+                    continue;
                 }
                 killed = true;
                 drop(st);
-                self.end_tree();
+                self.end_tree(End::Killed);
                 st = self.feed.lock();
                 continue;
             }
@@ -413,17 +498,37 @@ impl Proc {
         }
     }
 
+    /// Tells all of the app's connections what it is now, whether they are attached to it or not.
+    pub fn changed(&self, out: &dyn Outbox) {
+        let _one = self.telling.lock().unwrap();
+        out.to_app(
+            &self.app,
+            Some(Grant::Process),
+            "process.changed",
+            json!({ "process": self.info() }),
+        );
+    }
+
     fn send(&self, out: &dyn Outbox, conn: u64, event: Event) -> bool {
         let (name, id) = (&self.name, &self.id);
         match event {
-            Event::Output { stream, at, data } => out.to_conn(
-                conn,
-                "process.output",
-                json!({ "name": name, "id": id, "stream": stream, "at": at, "b64": B64.encode(data) }),
-            ),
-            Event::Exit(code) => {
-                out.to_conn(conn, "process.exit", json!({ "name": name, "id": id, "code": code }))
+            Event::Output {
+                stream,
+                at,
+                data,
+                size,
+            } => {
+                let mut params = json!({ "name": name, "id": id, "stream": stream, "at": at, "b64": B64.encode(data) });
+                if let Some(size) = size {
+                    params["size"] = json!(size);
+                }
+                out.to_conn(conn, "process.output", params)
             }
+            Event::Exit(Ended { code, end, .. }) => out.to_conn(
+                conn,
+                "process.exit",
+                json!({ "name": name, "id": id, "code": code, "end": end }),
+            ),
         }
     }
 
@@ -497,17 +602,21 @@ impl Proc {
         Ok(())
     }
 
-    pub fn resize(&self, to: Terminal) -> Result<(), Failure> {
+    /// False: it has that size already.
+    pub fn resize(&self, to: Terminal) -> Result<bool, Failure> {
         let size = spawn::size(&to)?;
         let mut terminal = self.terminal.lock().unwrap();
         if terminal.is_none() {
             return Err(Failure::invalid(format!("{} is not a terminal", self.name)));
         }
+        if *terminal == Some(to.clone()) {
+            return Ok(false);
+        }
         if let Some(sizes) = &*self.sizes.lock().unwrap() {
             let _ = sizes.send(size);
         }
         *terminal = Some(to);
-        Ok(())
+        Ok(true)
     }
 
     pub fn running(&self) -> bool {
@@ -517,25 +626,42 @@ impl Proc {
     /// Since when it has ended, and roughly the bytes it holds: its output, its words, its thread.
     pub fn ended(&self) -> Option<(Instant, usize)> {
         let st = self.feed.lock();
-        let (at, _) = st.ended?;
+        let at = st.ended?.at;
         let output: usize = st.streams.iter().map(|s| s.data.len()).sum();
         let words: usize = self.command.iter().map(String::len).sum();
         Some((at, output + words + self.name.len() + 64 * 1024))
     }
 
     /// Kills whatever is left of its tree, without waiting for it.
-    pub fn end_tree(&self) {
+    pub fn end_tree(&self, why: End) {
+        self.feed.lock().ending = Some(why);
         if let Some(t) = &self.tree {
             t.kill();
         }
     }
 
+    /// Asks it to end and waits until it has, with nothing left. False: not within `max`, or it can't be asked.
+    pub fn stop(&self, max: Duration) -> bool {
+        self.feed.lock().ending = Some(End::Stopped);
+        let asked = self.running() && self.tree.as_ref().is_some_and(Tree::ask);
+        // a batch file asks whether it should end, and takes the end of its input for a yes
+        if cfg!(windows) && asked && self.terminal.lock().unwrap().is_none() {
+            self.input.close();
+        }
+        self.ends(if asked { max } else { Duration::ZERO }, || ())
+    }
+
     /// Kills its tree and waits until it has ended with nothing left. False: not within `max`.
-    pub fn kill(&self, max: Duration) -> bool {
+    pub fn kill(&self, why: End, max: Duration) -> bool {
+        // again each time: a process may have been started meanwhile
+        self.ends(max, || self.end_tree(why))
+    }
+
+    /// Waits until it has ended with nothing left, doing `each` time and again. False: not within `max`.
+    fn ends(&self, max: Duration, each: impl Fn()) -> bool {
         let until = Instant::now() + max;
         loop {
-            // again each time: a process may have been started meanwhile
-            self.end_tree();
+            each();
             let step = Instant::now() + Duration::from_millis(10);
             let mut st = self.feed.lock();
             while st.ended.is_none() && Instant::now() < step {
@@ -565,6 +691,15 @@ impl Proc {
         self.feed.changed.notify_all();
     }
 
+    /// Waits, for at most `max`, until every connection was sent all there is about its end.
+    pub fn told(&self, max: Duration) {
+        let until = Instant::now() + max;
+        let mut st = self.feed.lock();
+        while (!st.announced || st.unsent() || st.sending.is_some()) && Instant::now() < until {
+            st = self.feed.wait(st, Some(until));
+        }
+    }
+
     pub fn info(&self) -> Process {
         let tree_gone = self.tree_gone();
         let terminal = self.terminal.lock().unwrap().clone();
@@ -579,10 +714,32 @@ impl Proc {
             keep: self.keep,
             started_at: self.started_at,
             running: st.ended.is_none(),
-            exit_code: st.ended.and_then(|(_, code)| code),
+            exit_code: st.ended.and_then(|e| e.code),
+            end: st.ended.map(|e| e.end),
             tree_gone,
             attached: st.attached.len(),
             kept: st.streams.iter().map(|s| [s.start, s.end()]).collect(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sizes_go_with_the_output_they_are_for() {
+        let size = |cols| Terminal { cols, rows: 24 };
+        let mut s = Stream::default();
+        s.resized(size(1));
+        s.resized(size(2));
+        // nothing was written for the first
+        assert_eq!(s.size(0), (Some(&size(2)), u64::MAX));
+        s.add(&[0; 10], 15, None);
+        s.resized(size(3));
+        s.add(&[0; 10], 15, None);
+        assert_eq!(s.size(5), (Some(&size(2)), 10));
+        s.add(&[0; 10], 15, None);
+        assert_eq!(s.size(15), (Some(&size(3)), u64::MAX));
     }
 }

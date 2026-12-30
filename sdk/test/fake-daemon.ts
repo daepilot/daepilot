@@ -1,6 +1,6 @@
-/** A daemon that follows docs/protocol.md without agents, programs or dialogs. */
+/** A daemon that follows docs/protocol.md without agents, programs or dialogs. It answers devices on the same port. */
 
-import { createHash, createHmac, randomBytes } from "node:crypto";
+import { createHash, createHmac, generateKeyPairSync, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -8,8 +8,10 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { WebSocketServer, type WebSocket } from "ws";
-import type { Approval, Choice, Grant, ProcessInfo, TaskInfo } from "../src/wire.ts";
+import { WebSocketServer } from "ws";
+import { VERSION } from "../src/version.ts";
+import type { AgentInfo, Approval, Choice, Grant, Invite, ProcessEnd, ProcessInfo, TaskInfo } from "../src/wire.ts";
+import { publicBytes, SealedEnd } from "./sealed-end.ts";
 
 class Refusal extends Error {
   kind: string;
@@ -19,9 +21,19 @@ class Refusal extends Error {
   }
 }
 
+/** The daemon's end of a connection: a WebSocket, or a sealed one. */
+interface End {
+  send(text: string): void;
+  close(code: number): void;
+  terminate(): void;
+  pause(): void;
+}
+
 interface Conn {
-  ws: WebSocket;
+  ws: End;
+  sealed?: SealedEnd;
   app?: string;
+  device?: string;
   grants: Grant[];
   proved?: boolean;
   /** Slow requests it waits for now. */
@@ -37,6 +49,17 @@ interface FakeProcess {
   input: Buffer[];
 }
 
+const AGENT: AgentInfo = {
+  id: "claude",
+  name: "Claude Code",
+  installed: true,
+  version: "1",
+  loggedIn: null,
+  answers: { hold: "strict", why: null },
+  folder: { hold: "loose", why: "It does as it likes." },
+  readOnly: { hold: "no", why: "It writes as it likes." },
+  forks: true,
+};
 const NEEDS: [prefix: string, grant: Grant][] = [
   ["process.", "process"],
   ["task.", "run"],
@@ -51,7 +74,7 @@ const sha = (text: string) => createHash("sha256").update(text).digest("hex");
 
 export class FakeDaemon {
   readonly home: string;
-  consent: "yes" | "no" = "yes";
+  consent: "yes" | "no" | "never" = "yes";
   /** Every consent asked for: the app and what it wants. */
   asked: { app: string; grants: Grant[] }[] = [];
   /** Every request, by method. */
@@ -60,13 +83,29 @@ export class FakeDaemon {
   cutOn = new Set<string>();
   /** Runs when a request arrives, before it is answered. */
   onRequest: (method: string, params: any) => void = () => {};
+  /** It takes no new tasks. */
+  draining = false;
   starts = 0;
   startFails: string | undefined;
   /** The next requests of these methods get this answer. */
   canned = new Map<string, unknown>();
+  /** Methods it is too old for. */
+  unknown = new Set<string>();
   tasks = new Map<string, { app: string; info: TaskInfo; waiting: Set<() => void> }>();
   processes: FakeProcess[] = [];
   extensionToken = "extension-token";
+  devices = new Map<string, { sha: string; app: string; grants: Grant[] }>();
+  /** The daemon's own key, for devices. */
+  keys = generateKeyPairSync("x25519");
+  /** Every address a device came to. */
+  paths: string[] = [];
+  /** Where the next start listens. 0: anywhere. */
+  port = 0;
+  /** Where it tells devices it is. An older daemon doesn't. */
+  urls: string[] | undefined;
+  /** The relay hangs up on a device with this code. */
+  relayCloses: number | undefined;
+  #codes = new Map<string, { app: string; grants: Grant[] }>();
   apps = new Map<string, { sha: string; grants: Grant[] }>();
   #approvals = new Map<string, { app: string; approval: Approval; choice?: Choice; waiting: Set<() => void> }>();
   #conns = new Set<Conn>();
@@ -102,6 +141,32 @@ export class FakeDaemon {
     return `ws://127.0.0.1:${(this.#server!.address() as AddressInfo).port}/v1`;
   }
 
+  get key(): string {
+    return publicBytes(this.keys.publicKey).toString("base64url");
+  }
+
+  /** Where devices come in: directly, or as if through a relay. */
+  get sealedUrl(): string {
+    return `${this.url}/sealed`;
+  }
+
+  get relayUrl(): string {
+    return `${this.url}/to/${createHash("sha256").update(publicBytes(this.keys.publicKey)).digest("base64url")}`;
+  }
+
+  invite(app: string, grants: Grant[], urls = [this.sealedUrl]): Invite {
+    const code = randomBytes(16).toString("base64url");
+    this.#codes.set(code, { app, grants });
+    const { key } = this;
+    const link = `daepilot://pair#${Buffer.from(JSON.stringify({ v: 1, code, key, urls })).toString("base64url")}`;
+    return { code, expiresAt: Date.now() + 300_000, urls, key, link };
+  }
+
+  /** The sealed connections of now. */
+  get sealed(): SealedEnd[] {
+    return [...this.#conns].flatMap((conn) => conn.sealed ?? []);
+  }
+
   get connections(): number {
     return this.#conns.size;
   }
@@ -109,12 +174,19 @@ export class FakeDaemon {
   async start(): Promise<void> {
     if (this.#server) return;
     this.starts++;
-    const server = new WebSocketServer({ host: "127.0.0.1", port: 0, path: "/v1", maxPayload: 16 * 1024 * 1024 });
+    const server = new WebSocketServer({ host: "127.0.0.1", port: this.port, maxPayload: 16 * 1024 * 1024 });
     await once(server, "listening");
     this.#server = server;
-    server.on("connection", (ws, request) => {
-      if (request.headers.origin) return ws.terminate();
-      const conn: Conn = { ws, grants: [], slow: 0 };
+    await rm(join(this.home, "daemon.stopped"), { force: true });
+    server.shouldHandle = ({ url }) => ["/v1", "/v1/sealed", new URL(this.relayUrl).pathname].includes(url!);
+    server.on("connection", (socket, request) => {
+      const plain = request.url === "/v1";
+      if (plain && request.headers.origin) return socket.terminate();
+      if (!plain) this.paths.push(request.url!);
+      if (request.url!.startsWith("/v1/to/") && this.relayCloses) return socket.close(this.relayCloses);
+      const sealed = plain ? undefined : new SealedEnd(socket, this.keys);
+      const ws = sealed ?? socket;
+      const conn: Conn = { ws, grants: [], slow: 0, ...(sealed && { sealed }) };
       this.#conns.add(conn);
       ws.on("message", (data) => void this.#read(conn, JSON.parse(String(data))));
       ws.on("close", () => {
@@ -125,7 +197,7 @@ export class FakeDaemon {
     await mkdir(this.home, { recursive: true });
     await writeFile(join(this.home, "daemon.token"), "daemon-token\n");
     const { port } = server.address() as AddressInfo;
-    const info = { pid: process.pid, port, version: "0.0.0", protocol: 1, startedAt: Date.now() };
+    const info = { pid: process.pid, port, version: VERSION, protocol: 1, startedAt: Date.now() };
     await writeFile(join(this.home, "daemon.json"), JSON.stringify(info));
   }
 
@@ -136,6 +208,15 @@ export class FakeDaemon {
     this.drop();
     if (server) await new Promise((done) => server.close(done));
     this.processes = [];
+  }
+
+  /** Ends in order: `code` says why. */
+  async end(code: number): Promise<void> {
+    const server = this.#server;
+    this.#server = undefined;
+    await rm(join(this.home, "daemon.json"));
+    for (const { ws } of this.#conns) ws.close(code);
+    if (server) await new Promise((done) => server.close(done));
   }
 
   async remove(): Promise<void> {
@@ -174,6 +255,12 @@ export class FakeDaemon {
     });
   }
 
+  /** Its addresses are others now. */
+  move(urls: unknown): void {
+    this.urls = urls as string[];
+    for (const conn of this.#conns) if (conn.device) this.#send(conn, { method: "remote.changed", params: { urls } });
+  }
+
   changeTask(id: string, change: Partial<TaskInfo>): void {
     const task = this.tasks.get(id)!;
     Object.assign(task.info, change);
@@ -204,10 +291,13 @@ export class FakeDaemon {
     for (const conn of p.attached) this.#sendOutput(conn, p, stream, at);
   }
 
-  exit(name: string, code: number | null): void {
+  exit(name: string, code: number | null, end: ProcessEnd = "exited"): void {
     const p = this.process(name);
-    Object.assign(p.info, { running: false, exitCode: code });
-    for (const conn of p.attached) this.#send(conn, { method: "process.exit", params: { name, id: p.info.id, code } });
+    Object.assign(p.info, { running: false, exitCode: code, end });
+    for (const conn of p.attached) {
+      this.#send(conn, { method: "process.exit", params: { name, id: p.info.id, code, end } });
+      this.#send(conn, { method: "process.changed", params: { process: p.info } });
+    }
   }
 
   // --- the protocol ---
@@ -217,10 +307,11 @@ export class FakeDaemon {
   }
 
   #sendOutput(conn: Conn, p: FakeProcess, stream: number, from: number): void {
-    const { name, id, kept } = p.info;
+    const { name, id, kept, terminal } = p.info;
+    const size = terminal ?? undefined;
     for (let at = Math.max(from, kept[stream]![0]); at < kept[stream]![1]; at += 65536) {
       const b64 = p.written[stream]!.subarray(at, at + 65536).toString("base64");
-      this.#send(conn, { method: "process.output", params: { name, id, stream, at, b64 } });
+      this.#send(conn, { method: "process.output", params: { name, id, stream, at, b64, size } });
     }
   }
 
@@ -229,8 +320,9 @@ export class FakeDaemon {
     this.seen.push({ method, params });
     this.onRequest(method, params);
     if (this.cutOn.delete(method)) return conn.ws.terminate();
+    if (!this.#server) return;
     let after = () => {};
-    const slow = ["task.run", "task.get", "approval.wait"].includes(method);
+    const slow = ["task.run", "task.runReadOnly", "task.get", "approval.wait"].includes(method);
     if (slow) conn.slow++;
     try {
       if (slow && conn.slow > 256) throw new Refusal("invalid", "too many requests at once");
@@ -246,6 +338,18 @@ export class FakeDaemon {
   }
 
   async #call(conn: Conn, method: string, params: any, then: (run: () => void) => void): Promise<unknown> {
+    if (conn.sealed && conn.app === undefined && method !== "device.pair" && !(method === "hello" && params.device)) {
+      throw new Refusal("unauthorized");
+    }
+    if (method === "device.pair") {
+      const invite = this.#codes.get(params.code);
+      this.#codes.delete(params.code);
+      if (!invite) throw new Refusal("unauthorized");
+      const token = randomBytes(16).toString("hex");
+      const device = `d${++this.#ids}`;
+      this.devices.set(device, { sha: sha(token), ...invite });
+      return { device, token, ...invite };
+    }
     if (method === "daemon.prove") {
       if (conn.proved || Buffer.from(params.nonce, "base64url").length !== 32) throw new Refusal("invalid");
       conn.proved = true;
@@ -255,18 +359,22 @@ export class FakeDaemon {
     if (method === "hello") return this.#hello(conn, params);
     if (conn.app === undefined) throw new Refusal("unauthorized");
     const app = conn.app;
+    if (this.unknown.has(method)) throw new Refusal("unknown_method", `no method ${method}`);
     if (this.canned.has(method)) return this.canned.get(method);
     const need = NEEDS.find(([prefix]) => method.startsWith(prefix))?.[1];
     if (need && !conn.grants.includes(need) && !app.startsWith("ext:")) throw new Refusal("forbidden", `needs ${need}`);
 
     switch (method) {
       case "daemon.status":
-        return { version: "0.0.0", protocol: 1, pid: 1, startedAt: 0, connections: this.#conns.size, busy: 0, draining: false };
+        return { version: VERSION, protocol: 1, pid: 1, startedAt: 0, connections: this.#conns.size, busy: 0, draining: false };
       case "agent.list":
-        return { agents: [{ id: "claude", name: "Claude Code", installed: true, version: "1", loggedIn: null }] };
+        return { agents: [AGENT] };
+      case "task.runReadOnly":
       case "task.run": {
+        if (this.draining) throw new Refusal("draining");
         const info: TaskInfo = {
           id: `t${++this.#ids}`,
+          label: params.label ?? null,
           agent: params.agent ?? "claude",
           state: "running",
           createdAt: Date.now(),
@@ -304,6 +412,7 @@ export class FakeDaemon {
           startedAt: Date.now(),
           running: true,
           exitCode: null,
+          end: null,
           treeGone: null,
           attached: 1,
           kept: params.terminal ? [[0, 0]] : [[0, 0], [0, 0]],
@@ -317,15 +426,15 @@ export class FakeDaemon {
     }
     if (method.startsWith("process.")) {
       const p = this.#processOf(app, params.name);
-      if (!p) throw new Refusal("not_found");
+      if (!p || (params.id ?? p.info.id) !== p.info.id) throw new Refusal("not_found");
       switch (method) {
         case "process.open":
           p.attached.add(conn);
           then(() => {
             p.info.kept.forEach((_, stream) => this.#sendOutput(conn, p, stream, params.from?.[stream] ?? 0));
             if (!p.info.running) {
-              const { name, id, exitCode } = p.info;
-              this.#send(conn, { method: "process.exit", params: { name, id, code: exitCode } });
+              const { name, id, exitCode, end } = p.info;
+              this.#send(conn, { method: "process.exit", params: { name, id, code: exitCode, end } });
             }
           });
           return { process: structuredClone(p.info) };
@@ -351,7 +460,7 @@ export class FakeDaemon {
       }
     }
     if (method === "approval.ask") {
-      const approval: Approval = { canAlways: false, context: null, ...params, id: `a${++this.#ids}`, task: null, askedAt: 0 };
+      const approval: Approval = { canAlways: false, context: null, ...params, id: `a${++this.#ids}`, task: null, answeredBy: "app", askedAt: 0 };
       this.#approvals.set(approval.id, { app, approval, waiting: new Set() });
       this.event(app, "approval.requested", { approval });
       return { approval };
@@ -379,24 +488,29 @@ export class FakeDaemon {
     if (daemonToken !== "daemon-token") throw new Refusal("unauthorized");
     this.asked.push({ app, grants });
     if (this.consent === "no") throw new Refusal("consent_denied", "the user said no");
+    if (this.consent === "never") return new Promise(() => {});
     const token = randomBytes(16).toString("hex");
     this.apps.set(app, { sha: sha(token), grants });
     for (const conn of this.#conns) if (conn.app === app && conn !== asker) conn.ws.terminate();
     return { token, grants };
   }
 
-  #hello(conn: Conn, { protocol, app, extension, token }: any): object {
+  #hello(conn: Conn, { protocol, app, extension, device, token }: any): object {
     if (protocol !== 1) throw new Refusal("unsupported");
     if (extension) {
       if (token !== this.extensionToken) throw new Refusal("unauthorized");
       conn.app = `ext:${extension}`;
+    } else if (device) {
+      const known = this.devices.get(device);
+      if (!known || known.sha !== sha(token)) throw new Refusal("unauthorized");
+      Object.assign(conn, { app: known.app, device, grants: known.grants });
     } else {
       const known = this.apps.get(app);
       if (!known || known.sha !== sha(token)) throw new Refusal("unauthorized");
       conn.app = app;
       conn.grants = known.grants;
     }
-    return { protocol: 1, version: "0.0.0", app: conn.app, grants: conn.grants };
+    return { protocol: 1, version: VERSION, app: conn.app!, grants: conn.grants, ...(device && { urls: this.urls }) };
   }
 
   #task(app: string, id: string) {

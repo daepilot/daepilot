@@ -1,14 +1,22 @@
 //! Where an agent's program is and what starts it.
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+static ONLY: OnceLock<PathBuf> = OnceLock::new();
+
+/// From here on agents are looked for in `dir` and nowhere else. For a test, whose agents are scripted: one of the
+/// user's would work for real, and spend their plan.
+pub fn only_in(dir: PathBuf) {
+    let _ = ONLY.set(dir);
+}
 
 pub fn home() -> Option<PathBuf> {
     std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from)
 }
 
 fn path_dirs() -> Vec<PathBuf> {
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    std::env::split_paths(&path)
+    std::env::split_paths(&crate::env::path())
         .filter(|d| d.is_absolute())
         .collect()
 }
@@ -24,8 +32,17 @@ fn find_in(bin: &str, dirs: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf
     dirs.into_iter().find_map(|d| {
         ends.iter()
             .map(|e| d.join(format!("{bin}{e}")))
-            .find(|p| p.is_file())
+            .find(|p| p.is_file() && may_run(p))
     })
+}
+
+/// A shell passes over a file that isn't a program, too.
+fn may_run(_p: &Path) -> bool {
+    #[cfg(unix)]
+    return std::fs::metadata(_p)
+        .is_ok_and(|m| std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o111 != 0);
+    #[cfg(windows)]
+    true
 }
 
 /// A folder under `home`; one ending in `/*` is each folder in it, the newest first (an app that keeps one per build).
@@ -47,6 +64,9 @@ fn expand(home: &Path, dir: &str) -> Vec<PathBuf> {
 /// What starts `bin`: PATH first (what a terminal would run), then where its installers put it (`dirs`, under the
 /// user's home): the daemon may have a PATH from before the install, or a desktop app's short one.
 pub fn command(bin: &str, dirs: &[&str]) -> Option<Vec<String>> {
+    if let Some(only) = ONLY.get() {
+        return find_in(bin, [only.clone()]).map(|p| starter(&p));
+    }
     let home = home().unwrap_or_default();
     let usual = [".local/bin", "AppData/Roaming/npm", ".npm-global/bin"];
     let own = dirs.iter().chain(&usual).flat_map(|d| expand(&home, d));
@@ -94,6 +114,12 @@ fn shim_target(shim: &str) -> Option<String> {
         .iter()
         .any(|e| target.ends_with(e));
     (known && target != "node.exe").then(|| target.to_string())
+}
+
+/// Whether version `v` (`x.y.z`) came before `oldest`.
+pub fn older(v: &str, oldest: &str) -> bool {
+    let parts = |s: &str| -> Vec<u64> { s.split('.').map(|p| p.parse().unwrap_or(0)).collect() };
+    parts(v) < parts(oldest)
 }
 
 /// The first `x.y.z` in what `--version` says.
@@ -145,5 +171,8 @@ mod tests {
             "0.167.0"
         );
         assert_eq!(version_in("no version 1.2"), None);
+        assert!(
+            older("1.9.9", "1.10.0") && !older("1.10.0", "1.10.0") && !older("2.0.0", "1.10.0")
+        );
     }
 }

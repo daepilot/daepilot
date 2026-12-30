@@ -1,15 +1,15 @@
 //! The open connections, and what is on its way to each. Sending only queues: every connection has a thread of its own
 //! that writes, so one that doesn't read holds nobody up and is dropped when too much waits for it.
 
+use super::line::Transport;
 use super::{Limits, apps::Apps, files, lock, ws};
 use crate::module::{Caller, Module, Outbox};
+use crate::peer;
 use daepilot_protocol::{ErrorKind, Failure, Grant};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
-use std::io::{Read, Write};
-use std::net::{Shutdown, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::thread;
@@ -20,6 +20,8 @@ type Answer = Result<Value, Failure>;
 
 /// Calls one connection may have on threads of their own.
 const SLOW_MAX: usize = 256;
+/// As many of them stay free of calls to extensions.
+const SLOW_REST: usize = 64;
 /// What a queued frame costs besides its bytes.
 const FRAME_COST: usize = 64;
 /// Bytes that may wait for a connection before its `hello`.
@@ -42,7 +44,7 @@ pub struct Conn {
     pub id: u64,
     /// it came from another computer
     pub network: bool,
-    pub socket: TcpStream,
+    pub socket: Box<dyn Transport>,
     caller: OnceLock<Caller>,
     out: Mutex<Out>,
     wake: Condvar,
@@ -61,9 +63,17 @@ pub struct Conn {
     /// when the wait for its `hello` began, and when it was last heard
     pub since: Mutex<Instant>,
     pub heard: Mutex<Instant>,
+    /// pings since it was last heard
+    pub unanswered: AtomicU32,
 }
 
 impl Conn {
+    /// Something came from it.
+    pub fn hear(&self) {
+        *lock(&self.heard) = Instant::now();
+        self.unanswered.store(0, Ordering::SeqCst);
+    }
+
     /// Who it said it is. None before `hello`.
     pub fn caller(&self) -> Option<&Caller> {
         self.caller.get()
@@ -71,6 +81,11 @@ impl Conn {
 
     pub fn is(&self, who: Caller) {
         let _ = self.caller.set(who);
+    }
+
+    /// The program at the other end. None: the OS can't tell, or it isn't on this computer.
+    pub fn exe(&self) -> Option<(u32, String)> {
+        self.socket.direct().and_then(peer::of)
     }
 
     pub fn open(&self) -> bool {
@@ -125,7 +140,7 @@ impl Conn {
             ..Out::default()
         };
         self.wake.notify_one();
-        let _ = self.socket.shutdown(Shutdown::Both);
+        self.socket.shut();
     }
 
     /// Ends it once what waits is written.
@@ -137,16 +152,20 @@ impl Conn {
             let held = o.held.take().unwrap_or_default();
             o.frames.extend(held);
             self.wake.notify_one();
+            self.socket.quit();
         }
         drop(o);
         // nobody will answer these any more
         lock(&self.asked).clear();
     }
 
-    /// Counts a call on a thread of its own. False: there are too many.
-    pub fn slow_begins(&self, module: Option<usize>) -> bool {
+    /// Counts a call on a thread of its own. False: there are too many. `method` is what it calls.
+    pub fn slow_begins(&self, module: Option<usize>, method: &str) -> bool {
         let mut slow = lock(&self.slow);
-        let room = slow.len() < SLOW_MAX;
+        // an extension may leave all its calls waiting: that leaves room for the rest
+        let calls = || slow.iter().filter(|m| **m == module).count();
+        let room =
+            slow.len() < SLOW_MAX && (method != "extension.call" || calls() < SLOW_MAX - SLOW_REST);
         if room {
             slow.push(module);
         }
@@ -182,14 +201,14 @@ impl Conn {
             let Some(f) = o.frames.pop_front() else {
                 let end = ws::close(o.closing.unwrap_or(1000));
                 drop(o);
-                let _ = (&self.socket).write_all(&end);
-                let _ = self.socket.shutdown(Shutdown::Both);
+                let _ = self.socket.write(&end);
+                self.socket.shut();
                 return;
             };
             let late = o.until.is_some_and(|u| Instant::now() > u);
             // not held while it's sent
             drop(o);
-            let sent = !late && (&self.socket).write_all(&f).is_ok();
+            let sent = !late && self.socket.write(&f).is_ok();
             let mut o = lock(&self.out);
             if !sent {
                 return self.cut(&mut o);
@@ -198,15 +217,11 @@ impl Conn {
         }
     }
 
-    /// Reads what the client sends. On Windows a read doesn't end when this side closes the connection, so it's
-    /// looked at in between.
+    /// Reads what the client sends. It counts as heard with every piece: a large message may take long.
     pub fn receive(&self, buf: &mut [u8]) -> std::io::Result<usize> {
-        while !readable(&self.socket, 250)? {
-            if !self.open() {
-                return Ok(0);
-            }
-        }
-        (&self.socket).read(buf)
+        let n = self.socket.read(buf)?;
+        self.hear();
+        Ok(n)
     }
 
     /// An answer to one of the daemon's own requests.
@@ -215,41 +230,6 @@ impl Conn {
         if let Some(to) = to {
             let _ = to.send(answer);
         }
-    }
-}
-
-/// Waits until there is something to read, or the connection's end. False: not within `ms`.
-#[cfg(windows)]
-fn readable(s: &TcpStream, ms: i32) -> std::io::Result<bool> {
-    use std::os::windows::io::AsRawSocket;
-    use windows_sys::Win32::Networking::WinSock::{POLLRDNORM, WSAPOLLFD, WSAPoll};
-    let mut p = WSAPOLLFD {
-        fd: s.as_raw_socket() as usize,
-        events: POLLRDNORM,
-        revents: 0,
-    };
-    // SAFETY: one entry, as said; the socket is open as long as `s`
-    match unsafe { WSAPoll(&mut p, 1, ms) } {
-        n if n < 0 => Err(std::io::Error::last_os_error()),
-        n => Ok(n > 0),
-    }
-}
-
-#[cfg(unix)]
-fn readable(s: &TcpStream, ms: i32) -> std::io::Result<bool> {
-    use std::os::fd::AsRawFd;
-    let mut p = libc::pollfd {
-        fd: s.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    // SAFETY: one entry, as said; the socket is open as long as `s`
-    match unsafe { libc::poll(&mut p, 1, ms) } {
-        n if n < 0 => match std::io::Error::last_os_error() {
-            e if e.kind() == std::io::ErrorKind::Interrupted => Ok(false),
-            e => Err(e),
-        },
-        n => Ok(n > 0),
     }
 }
 
@@ -280,9 +260,7 @@ impl Hub {
     }
 
     /// Takes a connection after its handshake and starts its writer.
-    pub fn add(&self, socket: TcpStream, network: bool) -> std::io::Result<Arc<Conn>> {
-        socket.set_write_timeout(Some(self.limits.write))?;
-        socket.set_nodelay(true)?;
+    pub fn add(&self, socket: Box<dyn Transport>, network: bool) -> std::io::Result<Arc<Conn>> {
         let now = Instant::now();
         let conn = Arc::new(Conn {
             id: self.next.fetch_add(1, Ordering::Relaxed),
@@ -300,6 +278,7 @@ impl Hub {
             slow_done: Condvar::new(),
             since: Mutex::new(now),
             heard: Mutex::new(now),
+            unanswered: AtomicU32::new(0),
         });
         let (c, writing) = (conn.clone(), self.writing.clone());
         writing.fetch_add(1, Ordering::SeqCst);
@@ -319,6 +298,11 @@ impl Hub {
         let _ = self
             .modules
             .set(modules.iter().map(Arc::downgrade).collect());
+    }
+
+    fn modules(&self) -> impl Iterator<Item = Arc<dyn Module>> {
+        let all = self.modules.get().into_iter().flatten();
+        all.filter_map(Weak::upgrade)
     }
 
     pub fn remove(&self, id: u64) {
@@ -341,10 +325,10 @@ impl Hub {
     }
 
     /// Closes every connection and gives them a moment to get what waits.
-    pub fn close_all(&self, max: Duration) {
+    pub fn close_all(&self, code: u16, max: Duration) {
         let until = Instant::now() + max;
         for c in self.all() {
-            c.close(1001);
+            c.close(code);
         }
         while self.writing.load(Ordering::SeqCst) > 0 && Instant::now() < until {
             thread::sleep(Duration::from_millis(5));
@@ -403,6 +387,11 @@ impl Outbox for Hub {
         })
     }
 
+    fn unanswered(&self, conn: u64) -> u32 {
+        self.get(conn)
+            .map_or(0, |c| c.unanswered.load(Ordering::SeqCst))
+    }
+
     fn waiting_app(&self, app: &str, needs: Option<Grant>) -> usize {
         let to = self.of(app).into_iter();
         to.filter(|c| needs.is_none_or(|g| c.caller().is_some_and(|w| w.can(g))))
@@ -458,8 +447,12 @@ impl Outbox for Hub {
     }
 
     fn close(&self, conn: u64) {
+        self.close_with(conn, 1000);
+    }
+
+    fn close_with(&self, conn: u64, code: u16) {
         if let Some(c) = self.get(conn) {
-            c.close(1000);
+            c.close(code);
         }
     }
 
@@ -479,14 +472,14 @@ impl Outbox for Hub {
         for c in self.of(app) {
             c.close(1000);
         }
-        for m in self
-            .modules
-            .get()
-            .into_iter()
-            .flatten()
-            .filter_map(Weak::upgrade)
-        {
+        for m in self.modules() {
             m.removed(app);
+        }
+    }
+
+    fn changed(&self, app: &str, now: &[Grant]) {
+        for m in self.modules() {
+            m.changed(app, now);
         }
     }
 }

@@ -1,14 +1,24 @@
 {
   "name": "@daepilot/sdk",
-  "version": "0.0.0",
-  "private": true,
+  "version": "0.1.0",
+  "license": "MIT",
   "type": "module",
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
+      "browser": "./dist/browser.js",
       "default": "./dist/index.js"
+    },
+    "./device": {
+      "types": "./dist/device.d.ts",
+      "default": "./dist/device.js"
+    },
+    "./testing": {
+      "types": "./dist/testing.d.ts",
+      "default": "./dist/testing.js"
     }
   },
+  "sideEffects": false,
   "files": ["dist"],
   "engines": {
     "node": ">=22"
@@ -16,12 +26,21 @@
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "check": "tsc",
-    "test": "node --test --test-timeout=20000 \"test/*.test.ts\""
+    "prepublishOnly": "node -e \"throw 'publish what scripts/npm.mjs makes, not this folder'\"",
+    "test": "node --test --test-timeout=120000 \"test/*.test.ts\"",
+    "test:real": "node --test --test-timeout=120000 \"test/real/*.test.ts\""
+  },
+  "dependencies": {
+    "@noble/ciphers": "^2.5.0",
+    "@noble/curves": "^2.5.2",
+    "@noble/hashes": "^2.5.1"
   },
   "devDependencies": {
     "@types/node": "^22.20.8",
     "@types/ws": "^8.18.2",
+    "esbuild": "^0.28.2",
     "typescript": "^5.9.3",
+    "uqr": "^0.1.3",
     "ws": "^8.23.4",
     "zod": "^4.6.7"
   }

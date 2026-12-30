@@ -1,12 +1,18 @@
 //! A temporary home and a client that can also misbehave.
 #![allow(dead_code)]
 
+pub mod site;
+
+use daepilot::remote::Url;
+use daepilot::remote::sealed::Sealed;
+use daepilot::server::line::{Line, Transport};
 use daepilot::server::{files, ws};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io::{BufReader, Cursor, Read, Write};
-use std::net::TcpStream;
+use std::net::{Shutdown, TcpStream};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
@@ -45,11 +51,12 @@ impl Home {
         std::fs::read_to_string(files::log_file(&self.0)).unwrap_or_default()
     }
 
-    /// Registers and returns the token.
+    /// Registers and returns the token. The daemon has seen the connection end: the next to register is asked about.
     pub fn register(&self, app: &str, grants: Value) -> String {
-        let r = self
-            .connect()
-            .call("app.register", self.register_params(app, grants));
+        let mut c = self.connect();
+        let r = c.call("app.register", self.register_params(app, grants));
+        c.socket.shutdown(Shutdown::Write).unwrap();
+        assert!(c.ended());
         r.expect("registered")["token"].as_str().unwrap().into()
     }
 
@@ -98,8 +105,24 @@ pub fn wait_for(what: &str, mut is: impl FnMut() -> bool) {
     }
 }
 
+/// `ws://127.0.0.1:1` and `/v1/…`
+pub fn split(url: &str) -> (String, String) {
+    let at = url.find("/v1").expect("a path");
+    (url[..at].into(), url[at..].into())
+}
+
+struct Unsealed(Arc<Sealed>);
+
+impl Read for Unsealed {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
 pub struct Client {
     pub socket: TcpStream,
+    /// around the socket, when it's sealed
+    pub sealed: Option<Arc<Sealed>>,
     from: ws::Reader<BufReader<Box<dyn Read + Send>>>,
     next: u64,
     /// what came while waiting for something else
@@ -120,14 +143,44 @@ impl Client {
         let from = ws::Reader::new(BufReader::new(from), ws::MESSAGE_MAX, false);
         Ok(Client {
             socket,
+            sealed: None,
             from,
             next: 0,
             events: VecDeque::new(),
         })
     }
 
+    /// A device's connection, sealed to the daemon that has `key`. `url`: as in an invite.
+    pub fn sealed(url: &str, key: &str) -> std::io::Result<Client> {
+        let (at, path) = split(url);
+        let line = Url::parse(&at).expect("a url").dial(&path, MAX)?;
+        Client::over(line, key)
+    }
+
+    /// The same, on a WebSocket that is open.
+    pub fn over(line: Line, key: &str) -> std::io::Result<Client> {
+        let socket = line.direct().expect("a socket").try_clone()?;
+        let key = daepilot::remote::decode(key).expect("a key");
+        let sealed = Arc::new(Sealed::ask(line, &key)?);
+        let from: Box<dyn Read + Send> = Box::new(Unsealed(sealed.clone()));
+        Ok(Client {
+            socket,
+            sealed: Some(sealed),
+            from: ws::Reader::new(BufReader::new(from), ws::MESSAGE_MAX, false),
+            next: 0,
+            events: VecDeque::new(),
+        })
+    }
+
+    fn write(&mut self, frame: &[u8]) -> std::io::Result<()> {
+        match &self.sealed {
+            Some(s) => s.write(frame),
+            None => self.socket.write_all(frame),
+        }
+    }
+
     pub fn send_text(&mut self, text: &str) {
-        self.socket.write_all(&ws::client_text(text)).unwrap();
+        self.write(&ws::client_text(text)).unwrap();
     }
 
     /// Sends a request without waiting and returns its id.
@@ -143,10 +196,10 @@ impl Client {
         match self.from.read() {
             Ok(ws::Message::Text(t)) => Some(serde_json::from_str(&t).unwrap()),
             Ok(ws::Message::Ping(d)) => {
-                let _ = self.socket.write_all(&ws::client_pong(&d));
+                let _ = self.write(&ws::client_pong(&d));
                 Some(Value::Null)
             }
-            Ok(ws::Message::Pong) => Some(Value::Null),
+            Ok(ws::Message::Pong | ws::Message::Binary(_)) => Some(Value::Null),
             Ok(ws::Message::Close) | Err(_) => None,
         }
     }
@@ -194,6 +247,12 @@ impl Client {
         )
     }
 
+    /// The code it ended with, if the daemon said one.
+    pub fn why(&mut self) -> Option<u16> {
+        assert!(self.ended());
+        self.from.closed
+    }
+
     /// Whether the daemon ended it.
     pub fn ended(&mut self) -> bool {
         let until = Instant::now() + MAX;
@@ -208,4 +267,18 @@ impl Client {
 
 pub fn kind(k: &str) -> Result<Value, String> {
     Err(k.into())
+}
+
+/// The code the daemon ends a connection with.
+pub fn goodbye(mut c: Client) -> u16 {
+    if c.sealed.is_some() {
+        return c.why().expect("it says why");
+    }
+    let mut got = vec![];
+    // Windows may end it with an error after the last byte
+    let _ = c.socket.read_to_end(&mut got);
+    match got.as_slice() {
+        [.., 0x88, 2, a, b] => u16::from_be_bytes([*a, *b]),
+        _ => panic!("no close frame: {got:?}"),
+    }
 }

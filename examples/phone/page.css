@@ -1,0 +1,228 @@
+:root {
+  --page: #fff;
+  --text: #1b1b1b;
+  --quiet: #5f5f5f;
+  --line: #c9c9c9;
+  --field: #f5f5f5;
+  --error: #b3261e;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --page: #161616;
+    --text: #ececec;
+    --quiet: #a3a3a3;
+    --line: #464646;
+    --field: #212121;
+    --error: #ff9a90;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+body {
+  max-width: 40rem;
+  margin: 0 auto;
+  padding: 16px 16px 48px;
+  background: var(--page);
+  color: var(--text);
+  font: 1.0625rem/1.5 system-ui, sans-serif;
+  -webkit-text-size-adjust: 100%;
+}
+
+h1,
+h2 {
+  margin: 0;
+  font-size: 1.0625rem;
+  font-weight: 600;
+}
+
+h2 {
+  margin-bottom: 8px;
+}
+
+p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+#state,
+#no-tasks,
+label,
+.quiet {
+  color: var(--quiet);
+  font-size: 0.9375rem;
+}
+
+/* Room for a reason of two lines, so that nothing below moves when the connection goes. */
+#state {
+  min-height: 3em;
+}
+
+#app,
+#app > * + *,
+#pair {
+  margin-top: 24px;
+}
+
+label {
+  display: block;
+  margin: 16px 0 4px;
+}
+
+form > label:first-child {
+  margin-top: 0;
+}
+
+input,
+select,
+textarea,
+button {
+  width: 100%;
+  min-height: 48px;
+  padding: 11px 12px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--field);
+  color: inherit;
+  font: inherit;
+}
+
+/* The browser puts 4px of its own before the text. */
+select {
+  padding-left: 8px;
+}
+
+textarea {
+  display: block;
+  resize: vertical;
+}
+
+#agent-note:not(:empty) {
+  margin-top: 8px;
+}
+
+button {
+  background: none;
+  cursor: pointer;
+}
+
+button,
+summary {
+  -webkit-tap-highlight-color: transparent;
+}
+
+button:active,
+summary:active {
+  opacity: 0.6;
+}
+
+button.main {
+  border-color: var(--text);
+  background: var(--text);
+  color: var(--page);
+}
+
+button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+:focus-visible {
+  outline: 2px solid var(--text);
+  outline-offset: 2px;
+}
+
+#pair .main,
+.buttons {
+  margin-top: 16px;
+}
+
+.buttons {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  min-height: 48px;
+}
+
+.error {
+  color: var(--error);
+}
+
+.error::first-letter {
+  text-transform: uppercase;
+}
+
+.error:not(:empty) {
+  margin-top: 16px;
+}
+
+#answer:empty {
+  display: none;
+}
+
+.text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+li {
+  border-top: 1px solid var(--line);
+}
+
+#approval-list li {
+  padding: 12px 0 16px;
+}
+
+#approval-list .buttons {
+  margin-top: 12px;
+}
+
+pre {
+  max-height: 12rem;
+  margin: 0;
+  overflow: auto;
+  font: 0.875rem/1.5 ui-monospace, monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+summary {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  min-height: 48px;
+  cursor: pointer;
+  list-style: none;
+}
+
+summary::-webkit-details-marker {
+  display: none;
+}
+
+summary .first {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.none .first {
+  color: var(--quiet);
+}
+
+details .text {
+  padding-bottom: 16px;
+}

@@ -34,6 +34,11 @@ pub fn log_file(home: &Path) -> PathBuf {
     home.join("daemon.log")
 }
 
+/// There while no daemon runs because the user stopped it. The daemon tells who is connected; who isn't, reads it here.
+pub fn stopped_file(home: &Path) -> PathBuf {
+    home.join("daemon.stopped")
+}
+
 pub fn read_info(home: &Path) -> Option<Info> {
     serde_json::from_slice(&std::fs::read(info_file(home)).ok()?).ok()
 }
@@ -47,22 +52,39 @@ pub fn read_token(home: &Path) -> Option<String> {
 pub fn log(home: &Path, line: &str) {
     static ONE: Mutex<()> = Mutex::new(());
     let _g = super::lock(&ONE);
-    let file = log_file(home);
-    if std::fs::metadata(&file).is_ok_and(|m| m.len() > LOG_MAX) {
-        let _ = std::fs::rename(&file, home.join("daemon.log.1"));
+    let line = safe::visible(line);
+    append(&log_file(home), &format!("{} {line}\n", safe::now_ms()));
+}
+
+/// Adds to a log. Once it's too long it goes on in a new one, and only the one `before` that is kept.
+pub fn append(file: &Path, text: &str) {
+    if std::fs::metadata(file).is_ok_and(|m| m.len() > LOG_MAX) {
+        let _ = std::fs::rename(file, before(file));
     }
     // for this user only, when it's the first line
-    let _ = safe::create(&file);
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&file) {
-        let line = safe::visible(line);
-        let _ = f.write_all(format!("{} {line}\n", safe::now_ms()).as_bytes());
+    let _ = safe::create(file);
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(file) {
+        let _ = f.write_all(text.as_bytes());
     }
 }
 
+/// `daemon.log.1` of `daemon.log`.
+pub fn before(log: &Path) -> PathBuf {
+    let mut name = log.as_os_str().to_owned();
+    name.push(".1");
+    name.into()
+}
+
+pub fn lock_file(home: &Path) -> PathBuf {
+    home.join("daemon.lock")
+}
+
 fn open_lock(home: &Path) -> std::io::Result<File> {
-    let file = home.join("daemon.lock");
-    let _ = safe::create(&file);
-    OpenOptions::new().write(true).open(file)
+    let file = lock_file(home);
+    match safe::create(&file) {
+        Err(e) if !file.exists() => Err(e),
+        _ => OpenOptions::new().write(true).open(file),
+    }
 }
 
 /// `daemon.lock`, held while the daemon serves; the OS lets go when the process ends. Tried for a moment: a client
@@ -82,7 +104,7 @@ pub fn take_lock(home: &Path) -> std::io::Result<Option<File>> {
 }
 
 pub fn lock_held(home: &Path) -> bool {
-    if !home.join("daemon.lock").exists() {
+    if !lock_file(home).exists() {
         return false;
     }
     open_lock(home).is_ok_and(|f| matches!(f.try_lock(), Err(TryLockError::WouldBlock)))

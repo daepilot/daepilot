@@ -8,7 +8,7 @@ use daepilot::server::{Daemon, Limits, Options, serve};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Says yes, or thinks for as long as somebody waits.
 #[derive(Default)]
@@ -125,10 +125,12 @@ fn who_leaves_is_not_written_to_for_long() {
     let mut c = t.home.app("one", json!([]));
     let mut from = c.socket.try_clone().unwrap();
     let slow = std::thread::spawn(move || {
-        let mut buf = vec![0; 30_000];
-        while from.read(&mut buf).is_ok_and(|n| n > 0) {
+        let (mut buf, mut all) = (vec![0; 30_000], 0);
+        while let Ok(n @ 1..) = from.read(&mut buf) {
+            all += n;
             std::thread::sleep(Duration::from_millis(20));
         }
+        all
     });
     let method = "x".repeat(100_000);
     for _ in 0..200 {
@@ -137,13 +139,10 @@ fn who_leaves_is_not_written_to_for_long() {
     c.socket
         .write_all(&[0x88, 0x82, 0, 0, 0, 0, 0x03, 0xE8])
         .unwrap();
-    let begun = Instant::now();
-    slow.join().unwrap();
-    assert!(
-        begun.elapsed() < Duration::from_secs(4),
-        "{:?}",
-        begun.elapsed()
-    );
+    // by what came, not by when it was over: the system still hands on what it has when the daemon let go, on Linux some
+    // megabytes
+    let came = slow.join().unwrap();
+    assert!(came < 200 * method.len() * 3 / 4, "{came}");
 }
 
 #[test]
@@ -161,6 +160,29 @@ fn who_takes_the_place_of_an_app_is_told() {
     assert!(!t.person.asked.lock().unwrap()[3].contains("place"));
     assert!(
         asked[1].contains("in place of") && asked[1].contains("\u{201c}one\u{201d}"),
+        "{asked:?}"
+    );
+}
+
+/// It asks for the app's id while the user is still asked about the app.
+#[test]
+fn who_takes_the_place_of_an_app_that_is_just_allowed_is_told_too() {
+    let t = start(Limits::default());
+    let asked = || t.person.asked.lock().unwrap().clone();
+    t.person.thinks.store(true, Ordering::SeqCst);
+    let (mut app, mut other) = (t.home.connect(), t.home.connect());
+    let p = t.home.register_params("one", json!(["run"]));
+    let first = app.send("app.register", p.clone());
+    wait_for("the question", || asked().len() == 1);
+    let mut p = p;
+    p["name"] = json!("Harmless quiz");
+    let second = other.send("app.register", p);
+    std::thread::sleep(Duration::from_millis(200));
+    t.person.thinks.store(false, Ordering::SeqCst);
+    assert!(app.answer(first).is_ok() && other.answer(second).is_ok());
+    let asked = asked();
+    assert!(
+        asked.len() == 2 && asked[1].contains("in place of \u{201c}one\u{201d}"),
         "{asked:?}"
     );
 }

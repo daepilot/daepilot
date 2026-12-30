@@ -5,6 +5,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use daepilot_protocol::Failure;
 pub use daepilot_protocol::{proof, same};
 use serde::{Serialize, de::DeserializeOwned};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::path::Path;
@@ -32,7 +33,7 @@ pub fn hash(token: &str) -> String {
     hex(&Sha256::digest(token.as_bytes()))
 }
 
-fn hex(b: &[u8]) -> String {
+pub fn hex(b: &[u8]) -> String {
     b.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -48,7 +49,7 @@ pub fn now_ms() -> u64 {
 pub fn visible(s: &str) -> String {
     s.chars().fold(String::new(), |mut out, c| {
         let hidden = c.is_control()
-            || matches!(c, '\u{ad}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{feff}' | '\u{ffa0}' | '\u{e0000}'..='\u{e0fff}');
+            || matches!(c, '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0d}' | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}' | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}');
         if hidden { out.extend(c.escape_unicode()) } else { out.push(c) }
         out
     })
@@ -57,6 +58,35 @@ pub fn visible(s: &str) -> String {
 /// `visible`, but its line breaks stay.
 pub fn visible_lines(s: &str) -> String {
     s.split('\n').map(visible).collect::<Vec<_>>().join("\n")
+}
+
+/// What a program wrote for people. A line that isn't UTF-8 is taken as text in the code page of this Windows' consoles:
+/// `cmd.exe` writes so, among lines of others that don't.
+pub fn said(bytes: &[u8]) -> String {
+    let lines = bytes.split(|b| *b == b'\n').map(|line| {
+        #[cfg(windows)]
+        // (one that only stops in the middle of a character is UTF-8)
+        if std::str::from_utf8(line).is_err_and(|e| e.error_len().is_some())
+            && let Some(text) = of_console(line)
+        {
+            return text;
+        }
+        String::from_utf8_lossy(line).into_owned()
+    });
+    lines.collect::<Vec<_>>().join("\n")
+}
+
+/// None: it isn't text in that code page either.
+#[cfg(windows)]
+fn of_console(line: &[u8]) -> Option<String> {
+    use windows_sys::Win32::Globalization::{CP_OEMCP, MB_ERR_INVALID_CHARS, MultiByteToWideChar};
+    // no code page has characters with more units than bytes
+    let mut wide = vec![0u16; line.len()];
+    let len = i32::try_from(line.len()).ok()?;
+    let (from, to) = (line.as_ptr(), wide.as_mut_ptr());
+    // SAFETY: both are ours, and `len` long
+    let n = unsafe { MultiByteToWideChar(CP_OEMCP, MB_ERR_INVALID_CHARS, from, len, to, len) };
+    (n > 0).then(|| String::from_utf16_lossy(&wide[..n as usize]))
 }
 
 /// Writes `value` as JSON, whole or not at all, readable by this user only.
@@ -314,11 +344,55 @@ pub fn read<T: DeserializeOwned>(path: &Path) -> Option<T> {
     serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }
 
+/// What a method is given. The error names the part that is wrong.
+pub fn params<T: DeserializeOwned>(params: Value) -> Result<T, Failure> {
+    serde_path_to_error::deserialize(params).map_err(|e| {
+        let at = e.path().to_string();
+        let why = e.into_inner();
+        Failure::invalid(match at.as_str() {
+            "." => why.to_string(),
+            _ => format!("{at}: {why}"),
+        })
+    })
+}
+
+/// JSON as others write it. JavaScript cuts text between the halves of a character, and writes the half that is left as
+/// it is; that isn't text, so it is read as U+FFFD, as everywhere where text becomes bytes.
+pub fn json(bytes: &[u8]) -> serde_json::Result<Value> {
+    serde_json::from_slice(bytes).or_else(|e| serde_json::from_slice(&whole(bytes)).map_err(|_| e))
+}
+
+/// `json` with each half of a surrogate pair that stands alone replaced.
+fn whole(json: &[u8]) -> Vec<u8> {
+    let unit = |at: usize| {
+        let hex = json.get(at..at + 6)?.strip_prefix(b"\\u")?;
+        u16::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()
+    };
+    let mut out = Vec::with_capacity(json.len());
+    let mut at = 0;
+    while let Some(&b) = json.get(at) {
+        let long = match (b, unit(at)) {
+            (b'\\', Some(0xd800..=0xdbff)) if matches!(unit(at + 6), Some(0xdc00..=0xdfff)) => 12,
+            (b'\\', Some(0xd800..=0xdfff)) => {
+                out.extend(b"\\ufffd");
+                at += 6;
+                continue;
+            }
+            // an escaped backslash isn't the start of what follows it
+            (b'\\', _) => 2,
+            _ => 1,
+        };
+        out.extend(json.iter().skip(at).take(long));
+        at += long;
+    }
+    String::from_utf8_lossy(&out).into_owned().into_bytes()
+}
+
 /// Stand-ins for the server, for the tests of approvals, extensions and remote.
 #[cfg(test)]
 pub mod fakes {
     use crate::module::*;
-    use daepilot_protocol::{Failure, Grant};
+    use daepilot_protocol::{ErrorKind, Failure, Grant};
     use serde_json::{Value, json};
     use std::collections::HashMap;
     use std::path::PathBuf;
@@ -335,7 +409,15 @@ pub mod fakes {
         /// (conn, method, params, max)
         pub requests: Mutex<Vec<(u64, String, Value, Duration)>>,
         pub closed: Mutex<Vec<u64>>,
+        /// what each of `closed` was closed with
+        pub codes: Mutex<Vec<u16>>,
         pub forgotten: Mutex<Vec<String>>,
+        /// extensions whose grants were told
+        pub changed: Mutex<Vec<(String, Vec<Grant>)>>,
+        /// pings each connection didn't answer
+        pub unanswered: Mutex<HashMap<u64, u32>>,
+        /// connections that refuse every request with this, or never answer
+        pub refuse: Mutex<HashMap<u64, Option<Failure>>>,
     }
 
     impl Out {
@@ -378,13 +460,29 @@ pub mod fakes {
                 .lock()
                 .unwrap()
                 .push((conn, method.into(), params, max));
-            Ok(json!({ "answered": conn }))
+            let refuses = self.refuse.lock().unwrap().get(&conn).cloned();
+            match refuses {
+                Some(Some(failure)) => Err(failure),
+                Some(None) => {
+                    std::thread::sleep(max);
+                    Err(Failure::new(ErrorKind::Timeout, "no answer"))
+                }
+                None => Ok(json!({ "answered": conn })),
+            }
         }
         fn close(&self, conn: u64) {
+            self.close_with(conn, 1000);
+        }
+        fn close_with(&self, conn: u64, code: u16) {
             self.closed.lock().unwrap().push(conn);
+            self.codes.lock().unwrap().push(code);
         }
         fn is_open(&self, conn: u64) -> bool {
             !self.closed.lock().unwrap().contains(&conn)
+        }
+        fn unanswered(&self, conn: u64) -> u32 {
+            let all = self.unanswered.lock().unwrap();
+            all.get(&conn).copied().unwrap_or(0)
         }
         fn connections(&self, _: &str) -> usize {
             0
@@ -398,6 +496,9 @@ pub mod fakes {
         }
         fn forget(&self, app: &str) {
             self.forgotten.lock().unwrap().push(app.into());
+        }
+        fn changed(&self, app: &str, now: &[Grant]) {
+            self.changed.lock().unwrap().push((app.into(), now.into()));
         }
     }
 
@@ -422,6 +523,22 @@ pub mod fakes {
             }
             false
         }
+    }
+
+    /// Lets everybody read a folder and what is made in it, as one of the user's may.
+    #[cfg(windows)]
+    pub fn open_to_all(dir: &std::path::Path) {
+        let icacls = std::process::Command::new("icacls")
+            .arg(dir)
+            .args(["/grant", "*S-1-1-0:(OI)(CI)R"])
+            .output();
+        assert!(icacls.unwrap().status.success());
+        assert!(is_open_to_all(dir));
+    }
+
+    #[cfg(windows)]
+    pub fn is_open_to_all(path: &std::path::Path) -> bool {
+        super::private::access(path).contains(";;;WD)")
     }
 
     /// A temporary `DAEPILOT_HOME`, gone with the test.
@@ -499,6 +616,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn what_a_program_said() {
+        let whole = "한 줄\r\n\u{1f600}\n";
+        assert_eq!(said(whole.as_bytes()), whole);
+        assert_eq!(said(&"한글".as_bytes()[..5]), "한\u{fffd}");
+        // a line of another kind changes nothing about those around it
+        let mixed = said(&["가\n".as_bytes(), b"a\xff\xff", "\n나".as_bytes()].concat());
+        assert!(
+            mixed.starts_with("가\na") && mixed.ends_with("\n나"),
+            "{mixed}"
+        );
+    }
+
+    #[test]
+    fn half_a_character_is_read_as_a_mark() {
+        for (json, text) in [
+            (
+                r#""\ud83d\ude00 \u00e9 \\ud83d""#,
+                "\u{1f600} \u{e9} \\ud83d",
+            ),
+            (r#""a\ud83d""#, "a\u{fffd}"),
+            (r#""\ude00\ud83d\ud83d\ude00""#, "\u{fffd}\u{fffd}\u{1f600}"),
+            (r#""\uD83Dx\n\\\udc00\"""#, "\u{fffd}x\n\\\u{fffd}\""),
+        ] {
+            assert_eq!(super::json(json.as_bytes()).unwrap(), text, "{json}");
+        }
+        assert_eq!(super::json(b"\"a\xff\"").unwrap(), "a\u{fffd}");
+        for broken in ["", "{", r#""\ud83d"#, r#""\ud8"#, r#""\x""#] {
+            assert!(super::json(broken.as_bytes()).is_err(), "{broken}");
+        }
+    }
+
+    #[test]
     fn tokens_differ_and_compare() {
         let (a, b) = (token(), token());
         assert!(a != b && a.len() == 43);
@@ -515,6 +664,12 @@ mod tests {
             visible("rm\u{202e}\n x\u{200b}é한"),
             "rm\\u{202e}\\u{a} x\\u{200b}é한"
         );
+        for c in "\u{34f}\u{17b4}\u{180b}\u{180f}\u{2800}\u{fe00}\u{fff9}\u{1bca0}\u{1d173}".chars()
+        {
+            assert_ne!(visible(&c.to_string()), c.to_string(), "{c:?}");
+        }
+        // (what makes a heart red says nothing)
+        assert_eq!(visible("❤\u{fe0f}"), "❤\u{fe0f}");
     }
 
     #[test]
@@ -533,7 +688,11 @@ mod tests {
     #[test]
     fn files_are_for_this_user_only() {
         let w = fakes::World::new(None);
-        let me = private::user().unwrap();
+        let mut me = private::user().unwrap();
+        if me.starts_with("S-1-5-21-") && me.ends_with("-500") {
+            // how Windows writes the built-in administrator, whom GitHub's machines run this as
+            me = "LA".into();
+        }
         let check = |p: &Path, flags: &str, whole: bool| {
             let is = private::access(p);
             let aces: Vec<&str> = is
@@ -550,13 +709,9 @@ mod tests {
         // a folder open to everybody, as one of the user's may be
         let open = w.home.join("open");
         std::fs::create_dir(&open).unwrap();
-        let icacls = std::process::Command::new("icacls")
-            .arg(&open)
-            .args(["/grant", "*S-1-1-0:(OI)(CI)R"])
-            .output();
-        assert!(icacls.unwrap().status.success());
+        fakes::open_to_all(&open);
         std::fs::write(open.join("plain"), "").unwrap();
-        assert!(private::access(&open.join("plain")).contains(";;;WD)"));
+        assert!(fakes::is_open_to_all(&open.join("plain")));
 
         let before = private::access(&open);
         create_dir(&open).unwrap();

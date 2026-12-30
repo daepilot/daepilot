@@ -1,7 +1,7 @@
 //! Starting a process with pipes or in a pseudo terminal, contained as one tree.
 
 use super::tree::Tree;
-use daepilot_protocol::{Failure, ProcessStart, Terminal};
+use daepilot_protocol::{CMD_QUOTE, Failure, ProcessStart, Terminal, is_env_name, line_for_cmd};
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::ffi::OsString;
 use std::io::{Read, Write};
@@ -47,29 +47,34 @@ pub fn start(req: &ProcessStart) -> Result<Started, Failure> {
     if req.command.iter().any(nul) || req.folder.iter().any(nul) {
         return Err(Failure::invalid("command and folder can't hold a NUL"));
     }
-    let names = req
+    let mut names = req
         .env
         .keys()
         .chain(req.base_env.iter().flat_map(|b| b.keys()));
-    let values = req
+    let mut values = req
         .env
         .values()
         .flatten()
         .chain(req.base_env.iter().flat_map(|b| b.values()));
-    if names.clone().any(|n| n.is_empty() || n.contains('=')) || names.chain(values).any(nul) {
+    if !names.all(|n| is_env_name(n)) || values.any(nul) {
         return Err(Failure::invalid(
             "env has a name or value the system can't take",
         ));
     }
-    let env = environment(req);
+    let mut env = environment(req);
     let folder = folder(req, &env)?;
+    let mut req = req.clone();
+    if line_for_cmd(&mut req.command) {
+        env.push((CMD_QUOTE.0.into(), CMD_QUOTE.1.into()));
+    }
+    let req = &req;
     match &req.terminal {
         Some(t) => start_terminal(req, size(t)?, &folder, env),
         None => start_pipes(req, &folder, env),
     }
 }
 
-/// The child's environment: `base_env` or the daemon's own, then the changes. Windows compares names without case.
+/// The child's environment: `base_env` or the user's own, then the changes. Windows compares names without case.
 fn environment(req: &ProcessStart) -> Env {
     let same = |a: &OsString, b: &OsString| {
         if cfg!(windows) {
@@ -80,10 +85,14 @@ fn environment(req: &ProcessStart) -> Env {
     };
     let mut env: Env = match &req.base_env {
         Some(b) => b.iter().map(|(k, v)| (k.into(), v.into())).collect(),
-        // Windows keeps each drive's folder in hidden variables called `=C:`
-        None => std::env::vars_os()
-            .filter(|(k, _)| !k.to_string_lossy().starts_with('='))
-            .collect(),
+        None => {
+            let mut env = crate::env::user();
+            // the daemon is in no terminal, but this is one
+            if cfg!(unix) && req.terminal.is_some() && !env.iter().any(|(k, _)| k == "TERM") {
+                env.push(("TERM".into(), "xterm-256color".into()));
+            }
+            env
+        }
     };
     for (k, v) in &req.env {
         let k = OsString::from(k);
@@ -150,6 +159,7 @@ fn start_std(
     {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
+        crate::unix::mark(&mut cmd);
     }
     let mut child = cmd.spawn().map_err(|e| cannot_start(&req.command[0], e))?;
     #[cfg(windows)]
@@ -159,7 +169,7 @@ fn start_std(
         unsafe { Tree::adopt(child.as_raw_handle(), true) }.map_err(Failure::internal)?
     };
     #[cfg(unix)]
-    let tree = Some(Tree::of(child.id()));
+    let tree = Some(Tree::adopt(&cmd, &child).map_err(Failure::internal)?);
     let missing = || Failure::internal("a pipe is missing");
     Ok(Started {
         pid: Some(child.id()),

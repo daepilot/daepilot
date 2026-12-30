@@ -63,6 +63,28 @@ test("start, write, resize, output, exit", async () => {
   assert.deepEqual(await daepilot.process.list(), []);
 });
 
+test("an exit says why", async () => {
+  const p = await shell();
+  const told: unknown[] = [];
+  p.onExit((code, end) => told.push(code, end));
+  daepilot.process.onChange((process) => told.push(process.name, process.end));
+  daemon.exit("shell", 1, "killed");
+  await waitFor(() => told.length > 2);
+  assert.deepEqual(told, [1, "killed", "shell", "killed"]);
+  assert.equal((await daepilot.process.get("shell")).end, "killed");
+});
+
+test("output says the size of its terminal", async () => {
+  const p = await shell();
+  const sizes: unknown[] = [];
+  daemon.output("shell", "small");
+  await p.resize(100, 30);
+  daemon.output("shell", "large");
+  p.onOutput((_, { size }) => sizes.push(size));
+  await waitFor(() => sizes.length === 2);
+  assert.deepEqual(sizes, [terminal, { cols: 100, rows: 30 }]);
+});
+
 test("a name in use", async () => {
   await shell();
   await assert.rejects(shell(), { kind: "exists" });
@@ -190,6 +212,24 @@ test("a process that went with the daemon", async () => {
   await daemon.stop();
   await waitFor(() => got.exit !== undefined);
   assert.equal(got.exit, null);
+});
+
+test("the processes of an app that the user removed have ended, though the daemon can't tell it any more", async () => {
+  const got = collect(await shell());
+  daemon.apps.clear();
+  daemon.drop();
+  await waitFor(() => got.exit !== undefined);
+  assert.deepEqual([got.exit, daepilot.state, daemon.asked.length], [null, "connecting", 1]);
+  // Also when it wants something at once, and the user says no.
+  await daepilot.process.start({ name: "other", command: ["sh"] });
+  const other = collect(await daepilot.process.open("other"));
+  daemon.apps.clear();
+  daemon.consent = "no";
+  daemon.drop();
+  await waitFor(() => daemon.connections === 0);
+  await assert.rejects(shell(), { kind: "consent_denied" });
+  await waitFor(() => other.exit !== undefined);
+  assert.equal(other.exit, null);
 });
 
 test("a later process of the same name is another one", async () => {

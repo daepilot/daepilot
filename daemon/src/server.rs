@@ -4,16 +4,21 @@
 //! No lock is held while something is sent, asked of the user or handed to a module.
 
 pub mod apps;
+mod dashboard;
 pub mod files;
 pub mod hub;
+pub mod line;
+mod questions;
 mod rpc;
 pub mod ws;
 
-use crate::module::{Accept, Consent, Ctx, DeviceGate, ExtensionGate, Module};
+use crate::consent::Noes;
+use crate::module::{Accept, Consent, Ctx, DeviceGate, ExtensionGate, Kind, Module, Opens, Way};
 use crate::safe;
 use daepilot_protocol::{ErrorKind, Failure, Grant, PROTOCOL};
 use files::Info;
 use hub::Hub;
+use line::Line;
 use std::collections::HashMap;
 use std::fs::File;
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
@@ -22,6 +27,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+use ws::Serves;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -103,22 +109,44 @@ pub(crate) struct Server {
     extensions: Option<Arc<dyn ExtensionGate>>,
     devices: Option<Arc<dyn DeviceGate>>,
     limits: Limits,
+    dashboard: dashboard::Dashboard,
     /// no new work
     draining: AtomicBool,
     /// new work being handed over right now
     starting: AtomicUsize,
-    /// connections that haven't said `hello`: from this computer, from the network
-    strangers: [AtomicUsize; 2],
+    /// calls of `rpc::NOT_TWICE` at work
+    once: AtomicUsize,
+    /// about apps
+    questions: questions::Questions,
+    /// connections that haven't said `hello`, by `Way`
+    strangers: [AtomicUsize; 4],
+    /// programs the user didn't let register
+    noes: Noes,
+    /// refusals of strangers from the network that were logged, and since when
+    refusals: Mutex<(Instant, usize)>,
     /// `daemon.stop` was called: stops once it's answered
     stop_asked: AtomicBool,
+    /// the same with `whenIdle`: no new work from then on
+    drain_asked: AtomicBool,
+    /// the same with `restart`: a newer daemon is to take this one's place
+    restart_asked: AtomicBool,
+    /// a thread waits for the daemon to be idle
+    watched: AtomicBool,
     stop: Mutex<bool>,
     stopped: Condvar,
 }
 
-/// New work on its way to a module: a daemon waiting to be idle sees it.
-pub(crate) struct Starting<'a>(&'a AtomicUsize);
+/// A call on its way to a module: a daemon waiting to be idle sees it.
+pub(crate) struct Counted<'a>(&'a AtomicUsize);
 
-impl Drop for Starting<'_> {
+impl Counted<'_> {
+    fn new(n: &AtomicUsize) -> Counted<'_> {
+        n.fetch_add(1, Ordering::SeqCst);
+        Counted(n)
+    }
+}
+
+impl Drop for Counted<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
     }
@@ -130,9 +158,8 @@ impl Server {
     }
 
     /// Counted before `draining` is looked at, so work is either refused or seen by `stop_when_idle`.
-    fn start_work(&self) -> Result<Starting<'_>, Failure> {
-        self.starting.fetch_add(1, Ordering::SeqCst);
-        let s = Starting(&self.starting);
+    fn start_work(&self) -> Result<Counted<'_>, Failure> {
+        let s = Counted::new(&self.starting);
         if self.draining.load(Ordering::SeqCst) {
             return Err(Failure::new(
                 ErrorKind::Draining,
@@ -146,26 +173,98 @@ impl Server {
         *lock(&self.stop)
     }
 
+    /// One may still be halfway in, from just before.
+    fn closes_to_devices(&self) -> bool {
+        self.stopping() || self.devices.as_ref().is_some_and(|g| g.off())
+    }
+
     fn stop_now(&self) {
+        // before anybody is turned away. Its answer is of no use: a full disk doesn't keep the daemon running
+        if self.goodbye() == daepilot_protocol::CLOSE_STOPPED {
+            let _ = safe::create(&files::stopped_file(&self.home));
+        }
         self.draining.store(true, Ordering::SeqCst);
         *lock(&self.stop) = true;
         self.stopped.notify_all();
     }
 
-    fn stop_when_idle(self: &Arc<Self>) {
-        if self.draining.swap(true, Ordering::SeqCst) {
+    /// `restart`: until nothing runs the daemon goes on as before, new work included. That may take hours.
+    fn stop_when_idle(&self, restart: bool) {
+        if restart {
+            self.restart_asked.store(true, Ordering::SeqCst);
+        } else {
+            self.drain_asked.store(true, Ordering::SeqCst);
+            self.draining.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Does what `stop_when_idle` was told, once who asked has its answer: an idle daemon is gone at once.
+    fn watch(self: &Arc<Self>) {
+        if self.watched.swap(true, Ordering::SeqCst) {
             return;
         }
         files::log(&self.home, "stops when idle");
         let s = self.clone();
         spawn(move || {
             while !s.stopping() {
-                if s.starting.load(Ordering::SeqCst) == 0 && s.busy() == 0 {
-                    return s.stop_now();
+                if s.idle() {
+                    // nothing new begins while it's looked at once more
+                    s.draining.store(true, Ordering::SeqCst);
+                    if s.idle() {
+                        // at once: who asks for something while the parts stop is served by the next daemon
+                        if s.makes_room() {
+                            s.send_on();
+                        }
+                        return s.stop_now();
+                    }
                 }
+                let drains = s.drain_asked.load(Ordering::SeqCst);
+                s.draining.store(drains, Ordering::SeqCst);
                 s.rest(Duration::from_millis(200));
             }
         });
+    }
+
+    /// Everybody to the next daemon. Extensions stay: they are told before their part ends them.
+    fn send_on(&self) {
+        let stays = |c: &Arc<hub::Conn>| {
+            let who = c.caller();
+            who.is_some_and(|w| matches!(w.kind, Kind::Extension(_)))
+        };
+        for c in self.hub.all().iter().filter(|c| !stays(c)) {
+            c.close(self.goodbye());
+        }
+    }
+
+    fn idle(&self) -> bool {
+        let asking = || {
+            let all = self.hub.all();
+            self.once.load(Ordering::SeqCst) > 0
+                || all.iter().any(|c| c.asking.load(Ordering::SeqCst))
+        };
+        self.starting.load(Ordering::SeqCst) == 0
+            && self.busy() == 0
+            // neither a question on the screen nor a call that can't be made again is cut off for an update
+            && (self.drain_asked.load(Ordering::SeqCst) || !asking())
+    }
+
+    /// It stops only for a newer one: nobody asked for no daemon.
+    fn makes_room(&self) -> bool {
+        self.restart_asked.load(Ordering::SeqCst)
+            && !self.stop_asked.load(Ordering::SeqCst)
+            && !self.drain_asked.load(Ordering::SeqCst)
+    }
+
+    /// What connections are closed with when the daemon stops.
+    fn goodbye(&self) -> u16 {
+        if self.makes_room() {
+            1012
+        } else if self.stop_asked.load(Ordering::SeqCst) || self.drain_asked.load(Ordering::SeqCst)
+        {
+            daepilot_protocol::CLOSE_STOPPED
+        } else {
+            1001
+        }
     }
 
     /// Sleeps, or less when the daemon stops.
@@ -206,6 +305,7 @@ impl Server {
                 pinged = Instant::now();
                 let ping = Arc::new(ws::ping());
                 for c in self.hub.all() {
+                    c.unanswered.fetch_add(1, Ordering::SeqCst);
                     c.push(ping.clone());
                 }
             }
@@ -218,6 +318,17 @@ impl Server {
             self.rest(tick);
         }
     }
+}
+
+/// `/v1` and nothing else, on a socket just accepted.
+pub fn plain(socket: TcpStream) -> Opens {
+    Box::new(move |max| {
+        let line = Line::new(socket, max)?;
+        let (_, rest) = ws::accept(&line, Serves::Plain)?;
+        line.unread(rest);
+        line.until(None);
+        Ok(Box::new(line))
+    })
 }
 
 /// A thread that isn't waited for. One that can't be started is lost, not the daemon.
@@ -236,7 +347,22 @@ pub struct Daemon {
 /// Starts serving `home`: `daemon.json` is there once this returns.
 pub fn serve(home: &Path, options: Options) -> Result<Daemon, Refused> {
     safe::create_dir(home)?;
+    let stopped = files::stopped_file(home);
+    let when = || std::fs::metadata(&stopped).and_then(|m| m.modified()).ok();
+    let before = when();
     let held = files::take_lock(home)?.ok_or(Refused::Running)?;
+    // two were started, and this one waited while the other was stopped: that was meant for both
+    if when().is_some_and(|now| Some(now) != before) {
+        return Err(Refused::Failed("daepilot was just stopped".into()));
+    }
+    let _ = std::fs::remove_file(&stopped);
+    #[cfg(unix)]
+    if crate::unix::tidy(&files::lock_file(home)).unwrap_or(false) {
+        files::log(
+            home,
+            "ended what the daemon before this one left when it crashed",
+        );
+    }
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let info = Info {
         pid: std::process::id(),
@@ -250,9 +376,9 @@ pub fn serve(home: &Path, options: Options) -> Result<Daemon, Refused> {
     let mut started = vec![];
     let server = Arc::new_cyclic(|me: &Weak<Server>| {
         let me = me.clone();
-        let accept: Accept = Arc::new(move |s| {
+        let accept: Accept = Arc::new(move |way, opens| {
             if let Some(server) = me.upgrade() {
-                spawn(move || rpc::speak(&server, s, true));
+                spawn(move || rpc::speak(&server, opens, way));
             }
         });
         let ctx = Ctx {
@@ -280,10 +406,18 @@ pub fn serve(home: &Path, options: Options) -> Result<Daemon, Refused> {
             extensions: modules.extensions,
             devices: modules.devices,
             limits: options.limits,
+            dashboard: Default::default(),
             draining: AtomicBool::new(false),
             starting: AtomicUsize::new(0),
+            once: AtomicUsize::new(0),
+            questions: Default::default(),
             strangers: Default::default(),
+            noes: Noes::default(),
+            refusals: Mutex::new((Instant::now(), 0)),
             stop_asked: AtomicBool::new(false),
+            drain_asked: AtomicBool::new(false),
+            restart_asked: AtomicBool::new(false),
+            watched: AtomicBool::new(false),
             stop: Mutex::new(false),
             stopped: Condvar::new(),
         }
@@ -298,7 +432,7 @@ pub fn serve(home: &Path, options: Options) -> Result<Daemon, Refused> {
             match conn {
                 Ok(c) => {
                     let s = s.clone();
-                    spawn(move || rpc::speak(&s, c, false));
+                    spawn(move || rpc::speak(&s, plain(c), Way::Here));
                 }
                 // out of handles: they come back
                 Err(_) => thread::sleep(Duration::from_millis(50)),
@@ -333,10 +467,17 @@ impl Daemon {
         &self.server.info
     }
 
-    /// Serves until someone asks the daemon to stop.
-    pub fn wait(self) {
+    /// Makes `wait` return.
+    pub fn stopper(&self) -> impl Fn() + Send + 'static {
+        let s = self.server.clone();
+        move || s.stop_now()
+    }
+
+    /// Serves until someone asks the daemon to stop. True: a newer one is to take its place.
+    pub fn wait(self) -> bool {
         let s = &self.server;
         drop(s.stopped.wait_while(lock(&s.stop), |stop| !*stop));
+        s.makes_room()
     }
 }
 
@@ -354,9 +495,12 @@ impl Drop for Daemon {
             thread::sleep(Duration::from_millis(5));
         }
         // a part that hangs doesn't keep the daemon here
-        let modules = s.modules.clone();
+        let (modules, room) = (s.modules.clone(), s.makes_room());
         let (done, wait) = std::sync::mpsc::channel();
         spawn(move || {
+            if room {
+                modules.iter().for_each(|m| m.makes_room());
+            }
             for m in modules.iter().rev() {
                 m.stop();
             }
@@ -365,7 +509,7 @@ impl Drop for Daemon {
         if wait.recv_timeout(Duration::from_secs(10)).is_err() {
             files::log(&s.home, "a part of the daemon didn't stop in time");
         }
-        s.hub.close_all(Duration::from_secs(1));
+        s.hub.close_all(s.goodbye(), Duration::from_secs(1));
         if files::read_info(&s.home).as_ref() == Some(&s.info) {
             let _ = std::fs::remove_file(files::info_file(&s.home));
         }

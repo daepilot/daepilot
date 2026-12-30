@@ -1,9 +1,10 @@
 //! pi, through `pi --mode rpc`: JSON lines in and out. It can be started with no tools, extensions, skills or context
 //! files at all (checked with 0.73.1 and a scripted model). It never asks before it uses a tool, so it gets no folder.
 
-use super::agent::{Agent, Answer, Job, Run, Silence, TICK, converse, failure};
+use super::agent::{Agent, Answer, Held, Job, Run, Silence, TICK, Work, converse, failure};
 use super::child::{Child, Next};
-use super::{find, store};
+use super::find;
+use crate::safe;
 use daepilot_protocol::{ErrorKind, Failure};
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -30,15 +31,19 @@ impl Agent for Pi {
         find::command("pi", &[])
     }
 
-    fn cannot(&self, folder: bool) -> Option<&'static str> {
-        folder.then_some("pi doesn't ask before it changes a file or runs a command, so it can't work in a folder")
+    fn held(&self, work: Work) -> Held {
+        match work {
+            Work::Answers => Held::Strict,
+            Work::ReadOnly => {
+                Held::No("It doesn't ask before it reads, so it could read anywhere.")
+            }
+            Work::Folder => Held::No("It doesn't ask before it changes a file or runs a command."),
+        }
     }
 
     /// Its login file is there and isn't empty (`{}`). Without one it may still have a key it doesn't tell about.
     fn logged_in(&self, _command: &[String]) -> Option<bool> {
-        let own = std::env::var_os("PI_CODING_AGENT_DIR")
-            .filter(|d| !d.is_empty())
-            .map(PathBuf::from);
+        let own = crate::env::var("PI_CODING_AGENT_DIR").map(PathBuf::from);
         let dir = own.or_else(|| Some(find::home()?.join(".pi").join("agent")))?;
         std::fs::metadata(dir.join("auth.json"))
             .is_ok_and(|m| m.len() > 2)
@@ -54,7 +59,7 @@ impl Agent for Pi {
             std::fs::copy(earlier, &session).map_err(failed)?;
         }
         // a file of our own: pi would take a system prompt that is a path for the file it names
-        store::write(&system, job.answering().as_bytes()).map_err(failed)?;
+        safe::write_bytes(&system, job.answering().as_bytes()).map_err(failed)?;
         let fixed = "--mode rpc --no-tools --no-extensions --no-skills --no-prompt-templates --no-context-files \
                      --no-themes --append-system-prompt";
         let mut args: Vec<String> = fixed.split_whitespace().map(String::from).collect();

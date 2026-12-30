@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>daepilot</title>
+    <link rel="stylesheet" href="/page.css" />
+    <script type="module" src="/page.js"></script>
+  </head>
+  <body>
+    <header>
+      <h1>daepilot</h1>
+      <p id="daemon" role="status"></p>
+      <div id="stop"></div>
+    </header>
+    <p id="error" role="alert"></p>
+    <main id="main" hidden>
+      <section>
+        <h2 id="now-title"></h2>
+        <ul id="now"></ul>
+      </section>
+      <section>
+        <div class="title">
+          <h2 id="usage-title"></h2>
+          <div id="periods" role="group"></div>
+        </div>
+        <ul id="usage"></ul>
+      </section>
+      <section>
+        <h2 id="apps-title"></h2>
+        <ul id="apps"></ul>
+      </section>
+      <section>
+        <div class="title">
+          <h2 id="remote-title"></h2>
+          <div id="remote-off"></div>
+        </div>
+        <p id="remote" class="quiet"></p>
+        <ul id="devices"></ul>
+      </section>
+      <section>
+        <h2 id="recent-title"></h2>
+        <ul id="recent"></ul>
+      </section>
+    </main>
+  </body>
+</html>

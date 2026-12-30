@@ -1,15 +1,24 @@
 //! Asks the person at this computer in a system dialog, which no app can answer.
 //!
-//! What a dialog shows comes from apps, so it's cleaned here and never becomes part of a script or of markup.
+//! What a dialog shows comes from apps, so it's cleaned here and never becomes part of a script or of markup. An app
+//! can't have a click meant for one dialog answer the next, or ask until the person gives in.
 
 use crate::module::{Consent, Question};
 use crate::safe;
 use crate::server::{files, lock};
+use std::collections::HashMap;
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Condvar, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const LOOK: Duration = Duration::from_millis(200);
+/// Between two dialogs. The next one is in the same place: the second half of a double click, or a click on one whose
+/// app just left, would answer it.
+const PAUSE: Duration = Duration::from_millis(700);
+/// After this many noes who asks waits this long: some app may ask over and over.
+const NOES: usize = 3;
+const LATER: Duration = Duration::from_secs(5 * 60);
 const TEXT_MAX: usize = 1700;
 const LINES_MAX: usize = 25;
 
@@ -19,13 +28,21 @@ type Show = fn(text: &str, still: &dyn Fn() -> bool) -> bool;
 /// The real one: a dialog of the system, one at a time.
 pub struct Dialogs {
     show: Show,
-    up: Mutex<bool>,
+    pause: Duration,
+    up: Mutex<Up>,
     free: Condvar,
+}
+
+#[derive(Default)]
+struct Up {
+    is: bool,
+    /// when the last one went
+    went: Option<Instant>,
 }
 
 impl Default for Dialogs {
     fn default() -> Dialogs {
-        Dialogs::with(show)
+        Dialogs::with(show, PAUSE)
     }
 }
 
@@ -34,16 +51,20 @@ struct Turn<'a>(&'a Dialogs);
 
 impl Drop for Turn<'_> {
     fn drop(&mut self) {
-        *lock(&self.0.up) = false;
+        *lock(&self.0.up) = Up {
+            is: false,
+            went: Some(Instant::now()),
+        };
         self.0.free.notify_one();
     }
 }
 
 impl Dialogs {
-    fn with(show: Show) -> Dialogs {
+    fn with(show: Show, pause: Duration) -> Dialogs {
         Dialogs {
             show,
-            up: Mutex::new(false),
+            pause,
+            up: Mutex::default(),
             free: Condvar::new(),
         }
     }
@@ -53,12 +74,18 @@ impl Dialogs {
             let up = lock(&self.up);
             let (mut up, _) = self
                 .free
-                .wait_timeout_while(up, LOOK, |up| *up)
+                .wait_timeout_while(up, LOOK, |up| up.is)
                 .unwrap_or_else(|e| e.into_inner());
-            if !*up {
-                *up = true;
+            if up.is {
+                continue;
+            }
+            let since = up.went.map_or(self.pause, |at| at.elapsed());
+            if since >= self.pause {
+                up.is = true;
                 return Some(Turn(self));
             }
+            drop(up);
+            std::thread::sleep((self.pause - since).min(LOOK));
         }
         None
     }
@@ -75,25 +102,85 @@ impl Consent for Dialogs {
     fn korean(&self) -> bool {
         korean()
     }
+
+    fn cannot(&self) -> Option<&'static str> {
+        cannot()
+    }
+
+    fn browse(&self, url: &str) -> Result<(), String> {
+        crate::browser::open(url)
+    }
 }
 
-/// For automated runs: the answer is in a file, `allow` or anything else. Only `daemon run --consent` makes one.
+/// Who heard a no lately, and how often.
+#[derive(Default)]
+pub struct Noes(Mutex<HashMap<String, (usize, Instant)>>);
+
+impl Noes {
+    /// Whether `who` isn't to be asked about now.
+    pub fn enough(&self, who: &str) -> bool {
+        let mut all = lock(&self.0);
+        all.retain(|_, (_, at)| at.elapsed() < LATER);
+        all.get(who).is_some_and(|(n, _)| *n >= NOES)
+    }
+
+    /// What the person said. A yes makes up for the noes.
+    pub fn heard(&self, who: &str, yes: bool) {
+        let mut all = lock(&self.0);
+        if yes {
+            all.remove(who);
+        } else {
+            let had = all.get(who).map_or(0, |(n, _)| *n);
+            all.insert(who.into(), (had + 1, Instant::now()));
+        }
+    }
+}
+
+/// For automated runs: the answer is in a file, `allow`, `wait` (the question stays up until the file says something
+/// else) or anything else. What was asked goes into the file `asked`, a JSON string on each line.
 pub struct FromFile {
     pub file: PathBuf,
     pub home: PathBuf,
 }
 
+impl FromFile {
+    fn said(&self) -> String {
+        std::fs::read_to_string(&self.file).map_or_else(|_| String::new(), |t| t.trim().into())
+    }
+
+    fn asked(&self, text: &str) {
+        let file = self.home.join("asked");
+        // for this user only, when it's the first one
+        let _ = safe::create(&file);
+        if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(&file) {
+            let _ = f.write_all(format!("{}\n", serde_json::json!(text)).as_bytes());
+        }
+    }
+}
+
 impl Consent for FromFile {
-    fn ask(&self, q: &Question, _: &dyn Fn() -> bool) -> bool {
-        let yes = std::fs::read_to_string(&self.file).is_ok_and(|t| t.trim() == "allow");
+    fn ask(&self, q: &Question, still: &dyn Fn() -> bool) -> bool {
+        let text = layout(q, false);
+        self.asked(&text);
+        let mut said = self.said();
+        if said == "wait" {
+            // (it is empty for a moment when it is written)
+            while still() && ["wait", ""].contains(&said.as_str()) {
+                std::thread::sleep(LOOK);
+                said = self.said();
+            }
+        }
+        let yes = said == "allow";
         let answer = if yes { "ALLOWED" } else { "denied" };
-        let line = format!(
-            "NOBODY WAS ASKED, {answer} by --consent: {}",
-            layout(q, false)
-        );
+        let line = format!("NOBODY WAS ASKED, {answer} by --consent: {text}");
         eprintln!("{line}");
         files::log(&self.home, &line);
         yes
+    }
+
+    /// Into a file: in an automated run nobody looks.
+    fn browse(&self, url: &str) -> Result<(), String> {
+        safe::write_bytes(&self.home.join("browsed"), url.as_bytes()).map_err(|e| e.to_string())
     }
 }
 
@@ -270,7 +357,18 @@ fn programs(text: &str, mac: bool, korean: bool) -> Vec<(&'static str, Vec<Strin
         );
         return vec![(
             "/usr/bin/osascript",
-            own(&["-e", "on run argv", "-e", &show, "-e", "end run", text]),
+            // `activate` brings it in front of the other windows; where that isn't possible, it is asked all the same
+            own(&[
+                "-e",
+                "on run argv",
+                "-e",
+                "try\nactivate\nend try",
+                "-e",
+                &show,
+                "-e",
+                "end run",
+                text,
+            ]),
         )];
     }
     // zenity reads backslash escapes in its text
@@ -314,8 +412,31 @@ fn programs(text: &str, mac: bool, korean: bool) -> Vec<(&'static str, Vec<Strin
 
 #[cfg(unix)]
 fn show(text: &str, still: &dyn Fn() -> bool) -> bool {
+    first_of(programs(text, cfg!(target_os = "macos"), korean()), still)
+}
+
+/// Why nobody can be asked here, so that every question is a no.
+fn cannot() -> Option<&'static str> {
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let set = |v: &&str| std::env::var_os(v).is_some_and(|v| !v.is_empty());
+        if !["WAYLAND_DISPLAY", "DISPLAY"].iter().any(set) {
+            return Some("it was started without a screen (no DISPLAY or WAYLAND_DISPLAY)");
+        }
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let there = |p: &(&str, _)| std::env::split_paths(&path).any(|d| d.join(p.0).is_file());
+        if !programs("", false, false).iter().any(there) {
+            return Some("neither zenity nor kdialog is installed");
+        }
+    }
+    None
+}
+
+/// The first of `programs` that is installed answers. No screen, killed, crashed: all of them a no.
+#[cfg(unix)]
+fn first_of(programs: Vec<(&str, Vec<String>)>, still: &dyn Fn() -> bool) -> bool {
     use std::process::{Command, Stdio};
-    for (program, args) in programs(text, cfg!(target_os = "macos"), korean()) {
+    for (program, args) in programs {
         let mut c = Command::new(program);
         c.args(args)
             .stdin(Stdio::null())
@@ -355,6 +476,31 @@ mod tests {
             text: text.into(),
             detail: detail.into(),
         }
+    }
+
+    #[test]
+    fn a_file_may_take_its_time_to_answer() {
+        let w = crate::safe::fakes::World::new(None);
+        let file = w.home.join("consent");
+        std::fs::write(&file, "wait").unwrap();
+        let c = FromFile {
+            file: file.clone(),
+            home: w.home.clone(),
+        };
+        let q = q("a", "one?", "two\nlines");
+        // who asked is gone
+        let until = std::time::Instant::now() + LOOK;
+        assert!(!c.ask(&q, &|| std::time::Instant::now() < until));
+        std::thread::scope(|s| {
+            let answer = s.spawn(|| c.ask(&q, &|| true));
+            std::thread::sleep(2 * LOOK);
+            assert!(!answer.is_finished());
+            std::fs::write(&file, "allow").unwrap();
+            assert!(answer.join().unwrap());
+        });
+        let asked = std::fs::read_to_string(w.home.join("asked")).unwrap();
+        let line = "\"“a” asks:\\n\\none?\\n\\ntwo\\nlines\"\n";
+        assert_eq!(asked, line.repeat(2));
     }
 
     #[test]
@@ -413,17 +559,37 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn only_a_yes_is_a_yes() {
+        let sh = |script: &str| ("/bin/sh", vec!["-c".to_string(), script.to_string()]);
+        let none = || ("/no/such/program", vec![]);
+        let ask = |programs| first_of(programs, &|| true);
+        assert!(ask(vec![none(), sh("exit 0"), sh("exit 1")]));
+        assert!(!ask(vec![]) && !ask(vec![none()]));
+        // a no, no screen, a crash: the next one isn't asked
+        for no in ["exit 1", "exit 255", "kill -9 $$"] {
+            assert!(!ask(vec![sh(no), sh("exit 0")]), "{no}");
+        }
+        let left = AtomicUsize::new(2);
+        let still = || left.fetch_sub(1, Ordering::SeqCst) > 1;
+        assert!(!first_of(vec![("/bin/sleep", vec!["60".into()])], &still));
+    }
+
     static UP: AtomicUsize = AtomicUsize::new(0);
     static MOST: AtomicUsize = AtomicUsize::new(0);
 
     #[test]
     fn one_dialog_at_a_time() {
-        let d = Arc::new(Dialogs::with(|_, _| {
-            MOST.fetch_max(UP.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
-            std::thread::sleep(Duration::from_millis(10));
-            UP.fetch_sub(1, Ordering::SeqCst);
-            true
-        }));
+        let d = Arc::new(Dialogs::with(
+            |_, _| {
+                MOST.fetch_max(UP.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(10));
+                UP.fetch_sub(1, Ordering::SeqCst);
+                true
+            },
+            Duration::ZERO,
+        ));
         let all: Vec<_> = (0..8)
             .map(|_| {
                 let d = d.clone();
@@ -435,21 +601,31 @@ mod tests {
     }
 
     #[test]
+    fn the_next_dialog_does_not_take_the_last_ones_click() {
+        let d = Dialogs::default();
+        let d = Dialogs::with(|_, _| true, d.pause);
+        assert!(d.ask(&q("a", "b", ""), &|| true));
+        let went = std::time::Instant::now();
+        assert!(d.ask(&q("a", "b", ""), &|| true));
+        assert!(went.elapsed() > Duration::from_millis(500));
+    }
+
+    #[test]
     fn nobody_waiting_is_a_no() {
-        let d = Dialogs::with(|_, _| true);
+        let d = Dialogs::with(|_, _| true, Duration::ZERO);
         assert!(!d.ask(&q("a", "b", ""), &|| false));
-        *lock(&d.up) = true;
+        lock(&d.up).is = true;
         let left = AtomicUsize::new(2);
         let still = || left.fetch_sub(1, Ordering::SeqCst) > 0;
         assert!(!d.ask(&q("a", "b", ""), &still));
         // a dialog that breaks lets the next one up
-        let d = Dialogs::with(|_, _| panic!("as expected in this test"));
+        let d = Dialogs::with(|_, _| panic!("as expected in this test"), Duration::ZERO);
         assert!(
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(
                 || d.ask(&q("a", "b", ""), &|| true)
             ))
             .is_err()
         );
-        assert!(!*lock(&d.up));
+        assert!(!lock(&d.up).is);
     }
 }
