@@ -52,8 +52,12 @@ if (missing.length) {
   process.exit(1);
 }
 
+// The dashboard's typeface.
+const font = read(join(root, "daemon/src/server/dashboard/fonts/LICENSE.txt"));
+texts.set(font, ["Pretendard"]);
+
 const byName = (a, b) => (a < b ? -1 : 1);
-const list = theirs.map(({ name, version, license }) => `${name} ${version}: ${license}`).sort(byName);
+const list = theirs.map(({ name, version, license }) => `${name} ${version}: ${license}`).concat("Pretendard: OFL-1.1").sort(byName);
 const parts = [...texts].map(([text, names]) => [names.sort(byName).join(", "), text]).sort(([a], [b]) => byName(a, b));
 const line = "-".repeat(80);
 const all = [

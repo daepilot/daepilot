@@ -1,0 +1,67 @@
+/* Grays and one warning color. Sources of the values: references/sources.md. Where to use them: references/color.md */
+/* Copy the whole fonts folder, with the license (LICENSE.txt) in it */
+@font-face { font-family: "Pretendard Variable"; src: url("fonts/PretendardVariable.woff2") format("woff2"); font-weight: 45 920; font-display: swap; }
+:root {
+  color-scheme: light dark; /* to show only one mode, use light or dark */
+
+  /* Surfaces, back to front */
+  --bg: light-dark(#f5f5f7, #09090b);         /* background */
+  --card: light-dark(#ffffff, #18181b);       /* surface that holds content */
+  --raised: light-dark(#ffffff, #242426);     /* dialogs, menus */
+  --fill: light-dark(#e5e5ea, #3a3a3c);       /* normal buttons, badges, selected rows */
+  --fill-press: light-dark(#d1d1d6, #48484a); /* on hover or press */
+  --over-fill: light-dark(#ffffff, #636366);  /* what sits on top of fill: the chosen side of a segmented control */
+
+  /* Text */
+  --text: light-dark(#1c1c1e, #f5f5f7);
+  --text-2: light-dark(#6c6c70, #aeaeb2);     /* descriptions. Only on bg, card, raised */
+
+  /* The one most important thing */
+  --solid: var(--text);
+  --on-solid: light-dark(#ffffff, #1c1c1e);
+
+  /* Lines */
+  --line: light-dark(rgb(0 0 0 / 0.08), rgb(255 255 255 / 0.08)); /* the dividers that remain */
+  --edge: light-dark(#6c6c70, #8e8e93);       /* input borders, switches that are off */
+
+  /* Warning: only for errors, failures, past due, and deletions that can't be undone. As text, only on card and raised */
+  --warn: light-dark(#e9152d, #ff6165);
+  --on-warn: light-dark(#ffffff, #1c1c1e);
+
+  /* Change these only when the user has chosen a color */
+  --accent: var(--solid);
+  --on-accent: var(--on-solid);
+
+  /* Charts: only the one thing you want to say is strong */
+  --chart-1: var(--accent);
+  --chart-2: light-dark(#8e8e93, #8e8e93);
+  --chart-3: light-dark(#c7c7cc, #48484a);
+
+  /* Text: weight size/line height. Only three weights: 700 headings, 500 things you press and labels, 400 the rest */
+  --font: "Pretendard Variable", Pretendard, -apple-system, "Segoe UI", "Malgun Gothic", system-ui, sans-serif;
+  --t-display: 700 1.75rem/2.375rem var(--font);  /* 28/38 */
+  --t-title: 700 1.375rem/1.875rem var(--font);   /* 22/30 */
+  --t-head: 700 1.0625rem/1.5rem var(--font);     /* 17/24 */
+  --t-body: 400 0.9375rem/1.375rem var(--font);   /* 15/22 short text on a screen */
+  --t-label: 500 0.9375rem/1.375rem var(--font);  /* 15/22 buttons, input labels, the selected item */
+  --t-read: 400 0.9375rem/1.5rem var(--font);     /* 15/24 text longer than three lines */
+  --t-note: 400 0.8125rem/1.125rem var(--font);   /* 13/18 descriptions, dates */
+  --t-tag: 500 0.8125rem/1.125rem var(--font);    /* 13/18 badges, errors */
+
+  /* Spacing */
+  --s-1: 4px; --s-2: 8px; --s-3: 12px; --s-4: 16px; --s-6: 24px; --s-8: 32px; --s-12: 48px;
+
+  /* Sizes, corner radius */
+  --control: 36px; --control-lg: 44px; --row: 48px;
+  --r-control: 8px; --r-card: 12px; --r-dialog: 16px;
+
+  --scrim: light-dark(rgb(0 0 0 / 0.3), rgb(0 0 0 / 0.6)); /* behind a dialog */
+  --shadow: 0 16px 48px rgb(0 0 0 / 0.2); /* only on things that float (dialogs, menus) */
+  --move: 150ms cubic-bezier(0.2, 0, 0, 1);
+}
+@media (prefers-contrast: more) {
+  :root { --text-2: var(--text); --line: var(--edge); }
+}
+@media (prefers-reduced-motion: reduce) {
+  :root { --move: 0ms; }
+}

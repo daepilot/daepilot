@@ -39,9 +39,40 @@ const CALLS: [&str; 5] = [
     "daemon.stop",
 ];
 
-const HTML: &str = include_str!("dashboard/index.html");
-const CSS: &str = include_str!("dashboard/page.css");
-const JS: &str = include_str!("dashboard/page.js");
+/// Its files: path, kind and content.
+const FILES: [(&str, &str, &[u8]); 7] = [
+    ("/", "text/html", include_bytes!("dashboard/index.html")),
+    (
+        "/tokens.css",
+        "text/css",
+        include_bytes!("dashboard/tokens.css"),
+    ),
+    (
+        "/parts.css",
+        "text/css",
+        include_bytes!("dashboard/parts.css"),
+    ),
+    (
+        "/page.css",
+        "text/css",
+        include_bytes!("dashboard/page.css"),
+    ),
+    (
+        "/page.js",
+        "text/javascript",
+        include_bytes!("dashboard/page.js"),
+    ),
+    (
+        "/logo.png",
+        "image/png",
+        include_bytes!("dashboard/logo.png"),
+    ),
+    (
+        "/fonts/PretendardVariable.woff2",
+        "font/woff2",
+        include_bytes!("dashboard/fonts/PretendardVariable.woff2"),
+    ),
+];
 
 #[derive(Default)]
 pub struct Dashboard {
@@ -174,14 +205,8 @@ fn serve(server: &Arc<Server>, socket: &TcpStream) -> Result<()> {
     if !["127.0.0.1", "localhost"].contains(&name) {
         return answer(socket, "403 Forbidden", "text/plain", "");
     }
-    let page = match (verb, path) {
-        ("GET", "/") => Some(("text/html", HTML)),
-        ("GET", "/page.css") => Some(("text/css", CSS)),
-        ("GET", "/page.js") => Some(("text/javascript", JS)),
-        _ => None,
-    };
-    if let Some((kind, text)) = page {
-        return answer(socket, "200 OK", kind, text);
+    if let Some((_, kind, file)) = FILES.iter().find(|f| verb == "GET" && f.0 == path) {
+        return send(socket, "200 OK", kind, file);
     }
     let Some(method) = path.strip_prefix("/api/").filter(|_| verb == "POST") else {
         return answer(socket, "404 Not Found", "text/plain", "");
@@ -266,17 +291,25 @@ fn is_in(server: &Server, token: &str) -> bool {
     open.map(|o| o.seen = Instant::now()).is_some()
 }
 
-fn answer(mut socket: &TcpStream, status: &str, kind: &str, text: &str) -> Result<()> {
+fn answer(socket: &TcpStream, status: &str, kind: &str, text: &str) -> Result<()> {
+    send(socket, status, kind, text.as_bytes())
+}
+
+fn send(mut socket: &TcpStream, status: &str, kind: &str, body: &[u8]) -> Result<()> {
+    let kind = match kind {
+        "font/woff2" | "image/png" => kind.to_owned(),
+        text => format!("{text}; charset=utf-8"),
+    };
     // nothing but its own files, in no frame, kept nowhere
     let head = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {kind}; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\
+        "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\
          Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\n\
          Referrer-Policy: no-referrer\r\nCross-Origin-Resource-Policy: same-origin\r\n\
          Cross-Origin-Opener-Policy: same-origin\r\n\
-         Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; \
-         base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n\r\n",
-        text.len()
+         Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'; \
+         connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n\r\n",
+        body.len()
     );
-    socket.write_all(&[head.as_bytes(), text.as_bytes()].concat())?;
+    socket.write_all(&[head.as_bytes(), body].concat())?;
     socket.shutdown(Shutdown::Write)
 }

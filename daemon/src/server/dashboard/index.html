@@ -5,44 +5,48 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="color-scheme" content="light dark" />
     <title>daepilot</title>
+    <link rel="icon" href="/logo.png" />
+    <link rel="stylesheet" href="/tokens.css" />
+    <link rel="stylesheet" href="/parts.css" />
     <link rel="stylesheet" href="/page.css" />
     <script type="module" src="/page.js"></script>
   </head>
   <body>
-    <header>
-      <h1>daepilot</h1>
-      <p id="daemon" role="status"></p>
-      <div id="stop"></div>
-    </header>
-    <p id="error" role="alert"></p>
+    <h1><img src="/logo.png" width="32" height="32" alt="" />daepilot</h1>
+    <section class="card">
+      <div class="top">
+        <div class="main">
+          <p id="now-title" role="status"></p>
+          <p id="daemon" class="note"></p>
+        </div>
+        <div id="stop"></div>
+      </div>
+      <ul id="now"></ul>
+    </section>
     <main id="main" hidden>
-      <section>
-        <h2 id="now-title"></h2>
-        <ul id="now"></ul>
-      </section>
       <section>
         <div class="title">
           <h2 id="usage-title"></h2>
-          <div id="periods" role="group"></div>
+          <div id="periods" class="seg" role="group"></div>
         </div>
-        <ul id="usage"></ul>
+        <ul id="usage" class="rows no-icon"></ul>
       </section>
       <section>
-        <h2 id="apps-title"></h2>
-        <ul id="apps"></ul>
+        <div class="title"><h2 id="apps-title"></h2></div>
+        <ul id="apps" class="rows no-icon"></ul>
+      </section>
+      <section>
+        <div class="title"><h2 id="remote-title"></h2></div>
+        <ul id="remote" class="rows no-icon"></ul>
       </section>
       <section>
         <div class="title">
-          <h2 id="remote-title"></h2>
-          <div id="remote-off"></div>
+          <h2 id="recent-title"></h2>
+          <div id="failed"></div>
         </div>
-        <p id="remote" class="quiet"></p>
-        <ul id="devices"></ul>
-      </section>
-      <section>
-        <h2 id="recent-title"></h2>
-        <ul id="recent"></ul>
+        <ul id="recent" class="rows no-icon"></ul>
       </section>
     </main>
+    <div id="error" class="toast" role="alert"></div>
   </body>
 </html>
