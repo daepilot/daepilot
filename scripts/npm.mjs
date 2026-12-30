@@ -83,6 +83,13 @@ for (const target of targets) {
 const optionalDependencies = Object.fromEntries(targets.map((target) => [`@daepilot/bin-${target}`, version]));
 write("sdk", { ...sdk, optionalDependencies }, (folder) => {
   cpSync(join(root, "sdk/dist"), join(folder, "dist"), { recursive: true });
+  const readme = `# ${sdk.name}
+
+${sdk.description}
+
+[Guide](https://github.com/daepilot/daepilot/blob/main/docs/guide.md)
+`;
+  writeFileSync(join(folder, "README.md"), readme);
 });
 
 // What `@daepilot/sdk` is for whoever asks, Node, a bundler for a page or TypeScript, is decided there: so there is no
@@ -96,8 +103,9 @@ const alias = {
   license,
   type: "module",
   exports: Object.fromEntries(entries.map(([entry, file]) => [entry, { types: `./${file}.d.ts`, default: `./${file}.js` }])),
+  bin: { daepilot: "cli.js" },
   sideEffects: false,
-  files: entries.flatMap(([, file]) => [`${file}.js`, `${file}.d.ts`]),
+  files: ["cli.js", ...entries.flatMap(([, file]) => [`${file}.js`, `${file}.d.ts`])],
   engines: sdk.engines,
   dependencies: { [sdk.name]: version },
 };
@@ -107,9 +115,14 @@ write("daepilot", alias, (folder) => {
     writeFileSync(join(folder, `${file}.js`), all);
     writeFileSync(join(folder, `${file}.d.ts`), all);
   }
+  // `npx daepilot`: the SDK's own command, which it doesn't export.
+  const cli = `#!/usr/bin/env node\nawait import(new URL("cli.js", import.meta.resolve("${sdk.name}")));\n`;
+  writeFileSync(join(folder, "cli.js"), cli);
   const readme = `# daepilot
 
 The official name of this package is [\`${sdk.name}\`](https://www.npmjs.com/package/${sdk.name}). This one only exports it again, in the same version.
+
+\`npx daepilot open\` opens the dashboard, \`npx daepilot --help\` tells the other commands.
 `;
   writeFileSync(join(folder, "README.md"), readme);
 });

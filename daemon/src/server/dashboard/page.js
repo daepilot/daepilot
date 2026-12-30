@@ -4,12 +4,11 @@ const WORDS = {
   en: {
     running: (version, since) => `${version}, running since ${since}`,
     stopsWhenIdle: "stops when idle",
-    now: "Now",
+    now: { none: "Nothing is running", running: (n) => `${n} running`, queued: (n) => `${n} waiting` },
     usage: "Usage",
     apps: "Apps",
     remote: "Remote access",
     recent: "Recent",
-    noNow: "Nothing is running",
     noUsage: "No tasks",
     noApps: "No apps",
     noRecent: "No tasks",
@@ -40,6 +39,7 @@ const WORDS = {
       extension: "extensions",
       remote: "devices",
     },
+    failures: (n) => `${n} failed`,
     stop: "Stop",
     stopDaemon: "Stop daepilot",
     remove: "Remove",
@@ -47,17 +47,17 @@ const WORDS = {
     sure: "Sure?",
     failed: "That didn't work. Try again",
     units: ["h", "min", "s"],
-    ended: "daepilot isn't running, or this page is too old. To open it again: daepilot open",
+    ended: "Not connected",
+    again: "daepilot isn't running, or this page is too old. Open it again from your app or with: npx daepilot open",
   },
   ko: {
     running: (version, since) => `${version}, ${since}부터 실행 중`,
     stopsWhenIdle: "하던 일이 끝나면 꺼짐",
-    now: "지금",
+    now: { none: "도는 작업 없음", running: (n) => `${n}개 실행 중`, queued: (n) => `${n}개 기다림` },
     usage: "사용량",
     apps: "앱",
     remote: "원격 접속",
     recent: "최근 작업",
-    noNow: "도는 작업 없음",
     noUsage: "작업 없음",
     noApps: "앱 없음",
     noRecent: "작업 없음",
@@ -88,6 +88,7 @@ const WORDS = {
       extension: "확장",
       remote: "기기",
     },
+    failures: (n) => `실패 ${n}개`,
     stop: "멈추기",
     stopDaemon: "daepilot 끄기",
     remove: "제거",
@@ -95,7 +96,8 @@ const WORDS = {
     sure: "정말요?",
     failed: "안 됐어요. 다시 눌러 보세요",
     units: ["시간", "분", "초"],
-    ended: "daepilot이 꺼졌거나 오래된 화면이에요. 다시 열기: daepilot open",
+    ended: "연결 안 됨",
+    again: "daepilot이 꺼졌거나 오래된 화면이에요. 쓰던 앱에서 다시 열거나 이렇게 여세요: npx daepilot open",
   },
 };
 
@@ -108,6 +110,10 @@ const LOOK_MS = 2_000;
 const HIDDEN_MS = 60_000;
 const SURE_MS = 4_000;
 const RECENT_MAX = 20;
+/** The color of a state: page.css and parts.css. */
+const LOOKS = { running: "ok", queued: "caution" };
+/** More failures than this are told once, above the list: red everywhere says nothing. */
+const RED_MAX = 3;
 /** Looks in a row that fail before the page gives up: a daemon that starts again has another address. */
 const FAILS_MAX = 3;
 
@@ -126,15 +132,17 @@ function el(tag, className, ...inside) {
   return e;
 }
 
-/** Ends something, on the second press. */
-function button(key, label, method, params) {
-  const b = el("button", sure === key ? "sure" : "", sure === key ? words.sure : label);
+/** Ends something, on the second press. `gone`: what can't be had back. */
+function button(key, label, method, params, look = "", gone = false) {
+  const asks = sure === key;
+  const b = el("button", `btn ${asks && gone ? "danger" : look}`, asks ? words.sure : label);
   b.type = "button";
   b.dataset.key = key;
   b.disabled = busy;
   b.onclick = async () => {
     if (sure !== key) {
       sure = key;
+      $("error").textContent = "";
       show();
       setTimeout(() => {
         if (sure !== key) return;
@@ -163,12 +171,16 @@ function button(key, label, method, params) {
   return b;
 }
 
-function row(what, when, act) {
-  return el("div", "row", el("div", "what", ...what), when === undefined ? undefined : el("div", "when", when), act);
+const note = (...inside) => el("div", "note", ...inside);
+const tag = (text, look = "") => el("span", `tag ${look}`, text);
+const name = (text, ...tags) => el("div", "name", el("span", "", text), ...tags);
+
+function row(what, when, ...more) {
+  return el("li", "row", el("div", "main", ...what), when === undefined ? undefined : el("div", "note num", when), ...more);
 }
 
 function list(id, rows, none) {
-  $(id).replaceChildren(...(rows.length ? rows : [none]).map((r) => (r === none ? el("li", "none", none) : r)));
+  $(id).replaceChildren(...(rows.length || !none ? rows : [el("li", "row", note(none))]));
 }
 
 function long(ms) {
@@ -200,21 +212,24 @@ function show() {
   $("stop").replaceChildren(button("daemon", words.stopDaemon, "daemon.stop", {}));
 
   const open = tasks.filter((t) => !t.endedAt).reverse();
-  const waits = (t) => t.state === "queued";
+  const stateOf = (t) => (t.state === "queued" ? "queued" : "running");
+  const title = el("p", "");
+  for (const how of ["running", "queued"]) {
+    const n = open.filter((t) => stateOf(t) === how).length;
+    if (n) title.append(el("span", LOOKS[how], words.now[how](n)));
+  }
+  if (!open.length) title.append(words.now.none);
+  // said aloud when it changes only
+  if ($("now-title").textContent !== title.textContent) $("now-title").replaceChildren(...title.childNodes);
   list(
     "now",
     open.map((t) =>
-      el(
-        "li",
-        "",
-        row(
-          [el("div", waits(t) ? "" : "live", t.name), el("div", "quiet", t.agent)],
-          waits(t) ? words.states.queued : long(now - (t.startedAt ?? now)),
-          button(`task ${t.id}`, words.stop, "task.stop", { id: t.id }),
-        ),
+      row(
+        [name(t.name, tag(words.states[stateOf(t)], LOOKS[stateOf(t)])), note(t.agent)],
+        t.startedAt ? long(now - t.startedAt) : undefined,
+        button(`task ${t.id}`, words.stop, "task.stop", { id: t.id }),
       ),
     ),
-    words.noNow,
   );
 
   $("periods").replaceChildren(
@@ -245,24 +260,22 @@ function show() {
     [...used.values()]
       .sort((a, b) => b.ms - a.ms || b.tasks - a.tasks)
       .map((u) => {
-        const bar = el("div");
+        const bar = el("i");
         bar.style.width = `${(u.ms / most) * 100}%`;
-        const what = [el("div", "", u.name), el("div", "quiet", [...u.agents].join(", "))];
-        return el("li", "", row(what, `${words.tasks(u.tasks)}, ${long(u.ms)}`), el("div", "track", bar));
+        const what = [name(u.name), note([...u.agents].join(", "))];
+        return row(what, `${words.tasks(u.tasks)}, ${long(u.ms)}`, el("div", "bar", bar));
       }),
     words.noUsage,
   );
 
+  const on = (it) => (it.connected ? tag(words.connected, "ok") : undefined);
   list(
     "apps",
     apps.map((a) => {
       const can = a.grants.map((g) => words.grants[g] ?? g).join(", ");
-      const name = el("div", a.connected ? "live" : "", a.name);
-      if (a.connected) name.title = words.connected;
-      const what = [name, el("div", "quiet", can)];
-      const programs = a.programs ? words.programs(a.programs) : undefined;
-      const remove = button(`app ${a.app}`, words.remove, "app.remove", { app: a.app });
-      return el("li", "", row(what, programs, remove), el("div", "path", a.exe));
+      const programs = a.programs ? tag(words.programs(a.programs)) : undefined;
+      const remove = button(`app ${a.app}`, words.remove, "app.remove", { app: a.app }, "plain", true);
+      return row([name(a.name, on(a), programs), note(can), note(a.exe)], undefined, remove);
     }),
     words.noApps,
   );
@@ -270,31 +283,29 @@ function show() {
   const ways = ["Tailscale"];
   if (remote.lan) ways.push(words.lan);
   if (remote.relay) ways.push(words.relay(remote.relay.url, remote.relay.connected));
-  $("remote").textContent = remote.enabled ? words.on(ways) : words.off;
-  $("remote-off").replaceChildren(
-    ...(remote.enabled ? [button("remote", words.turnOff, "remote.disable", {})] : []),
-  );
-  $("devices").replaceChildren(
+  const off = remote.enabled ? button("remote", words.turnOff, "remote.disable", {}, "plain") : undefined;
+  list("remote", [
+    row([name(remote.enabled ? words.on(ways) : words.off)], undefined, off),
     ...devices.map((d) => {
       const app = apps.find((a) => a.app === d.app)?.name ?? d.app;
-      const seen = d.connected ? words.connected : d.seenAt ? words.seen(at(d.seenAt)) : words.never;
-      const what = [el("div", d.connected ? "live" : "", d.name), el("div", "quiet", app)];
-      return el("li", "", row(what, seen, button(`device ${d.id}`, words.remove, "device.remove", { id: d.id })));
+      const seen = d.connected ? "" : `, ${d.seenAt ? words.seen(at(d.seenAt)) : words.never}`;
+      const remove = button(`device ${d.id}`, words.remove, "device.remove", { id: d.id }, "plain", true);
+      return row([name(d.name, on(d)), note(app + seen)], undefined, remove);
     }),
-  );
+  ]);
 
+  const recent = tasks.filter((t) => t.endedAt).slice(0, RECENT_MAX);
+  const failed = recent.filter((t) => t.state === "failed").length;
+  const many = failed > RED_MAX;
+  $("failed").replaceChildren(...(many ? [tag(words.failures(failed), "warn")] : []));
   list(
     "recent",
-    tasks
-      .filter((t) => t.endedAt)
-      .slice(0, RECENT_MAX)
-      .map((t) => {
-        const why = words.errors[t.error] ? `, ${words.errors[t.error]}` : "";
-        const how = el("span", t.state === "failed" ? "failed" : "", words.states[t.state] + why);
-        const ran = t.startedAt ? `, ${long(t.endedAt - t.startedAt)}` : "";
-        const what = [el("div", "", t.name), el("div", "quiet", t.agent, ", ", how, ran)];
-        return el("li", "", row(what, at(t.createdAt)));
-      }),
+    recent.map((t) => {
+      const how = words.states[t.state] + (words.errors[t.error] ? `, ${words.errors[t.error]}` : "");
+      const ended = t.state === "done" ? undefined : tag(how, t.state === "failed" && !many ? "warn" : "");
+      const ran = t.startedAt ? `, ${long(t.endedAt - t.startedAt)}` : "";
+      return row([name(t.name, ended), note(t.agent + ran)], at(t.createdAt));
+    }),
     words.noRecent,
   );
 
@@ -319,7 +330,9 @@ function end() {
   $("main").hidden = true;
   $("stop").replaceChildren();
   $("error").textContent = "";
-  $("daemon").textContent = words.ended;
+  $("now").replaceChildren();
+  $("now-title").textContent = words.ended;
+  $("daemon").textContent = words.again;
 }
 
 let fails = 0;
@@ -342,7 +355,7 @@ async function look() {
   if (timer !== null) timer = setTimeout(look, document.hidden ? HIDDEN_MS : LOOK_MS);
 }
 
-for (const name of ["now", "usage", "apps", "remote", "recent"]) $(`${name}-title`).textContent = words[name];
+for (const part of ["usage", "apps", "remote", "recent"]) $(`${part}-title`).textContent = words[part];
 
 const key = location.hash.slice(1);
 if (key) {

@@ -1,228 +1,156 @@
-:root {
-  --page: #fff;
-  --text: #1b1b1b;
-  --quiet: #5f5f5f;
-  --line: #e2e2e2;
-  --edge: #c9c9c9;
-  --bar: #5b7f95;
-  --track: #f1f1f1;
-  --live: #2e7d4f;
-  --error: #b3261e;
-}
-
-@media (prefers-color-scheme: dark) {
-  :root {
-    --page: #161616;
-    --text: #ececec;
-    --quiet: #a3a3a3;
-    --line: #2e2e2e;
-    --edge: #464646;
-    --bar: #7fa3b8;
-    --track: #232323;
-    --live: #6fc08f;
-    --error: #ff9a90;
-  }
-}
-
-* {
-  box-sizing: border-box;
-}
-
+/* tokens.css, parts.css and fonts are the daepilot-design skill's, as they are there: github.com/daepilot/skills */
 [hidden] {
   display: none !important;
 }
 
 body {
-  max-width: 48rem;
+  max-width: 784px;
   margin: 0 auto;
-  padding: 32px 24px 64px;
-  background: var(--page);
-  color: var(--text);
-  font: 0.9375rem/1.5 system-ui, sans-serif;
-  font-variant-numeric: tabular-nums;
+  padding: var(--s-8) var(--s-8) var(--s-12);
 }
 
-h1,
-h2,
-p,
-ul {
-  margin: 0;
-  padding: 0;
-}
-
-h1,
-h2 {
-  font-size: 1rem;
-  font-weight: 600;
-}
-
-ul {
-  list-style: none;
-}
-
-header {
+h1 {
   display: flex;
   align-items: center;
-  gap: 12px;
-}
-
-#daemon {
-  flex: 1;
+  gap: var(--s-3);
+  font: var(--t-head);
 }
 
 section {
-  margin-top: 40px;
+  margin-top: var(--s-6);
 }
 
+main section {
+  margin-top: var(--s-8);
+}
+
+.top,
 .title {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  min-height: 32px;
+  gap: var(--s-4);
 }
 
-li,
-section > .quiet {
-  padding: 12px 0;
-  border-top: 1px solid var(--line);
-}
-
-section > h2,
-.title {
-  margin-bottom: 8px;
-}
-
-.quiet,
-#daemon,
-li.none {
-  color: var(--quiet);
-}
-
-.row {
-  display: flex;
-  align-items: center;
-  gap: 16px;
-}
-
-.what {
-  flex: 1;
+.top .main {
+  display: grid;
+  gap: var(--s-2);
   min-width: 0;
-  overflow-wrap: anywhere;
 }
 
-.what .quiet,
-.path {
-  font-size: 0.875rem;
+#now-title {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 var(--s-6);
+  font: var(--t-display);
 }
 
-.path {
-  color: var(--quiet);
-  overflow-wrap: anywhere;
-}
-
-.when {
-  color: var(--quiet);
-  white-space: nowrap;
-}
-
-.live::before {
+#now-title span::before {
   content: "";
   display: inline-block;
-  width: 8px;
-  height: 8px;
-  margin-right: 8px;
+  width: 16px;
+  height: 16px;
+  margin-right: var(--s-3);
   border-radius: 50%;
-  background: var(--live);
+  background: var(--ok);
 }
 
-.failed {
-  color: var(--error);
+#now-title .caution::before {
+  background: var(--caution);
 }
 
-.track {
-  height: 4px;
-  margin-top: 8px;
-  background: var(--track);
+.title {
+  min-height: var(--control);
+  margin-bottom: var(--s-2);
 }
 
-.track > div {
-  height: 100%;
-  min-width: 2px;
-  background: var(--bar);
+.title h2 {
+  padding-left: var(--s-4);
 }
 
-button {
-  min-width: 88px;
-  height: 32px;
-  padding: 0 12px;
-  border: 1px solid var(--edge);
-  border-radius: 6px;
-  background: none;
-  color: inherit;
-  font: inherit;
-  font-size: 0.875rem;
-  white-space: nowrap;
-  cursor: pointer;
+/* The list in the card: its rows start where the card's text does */
+#now {
+  margin: var(--s-4) 0 calc(-1 * var(--s-3));
+  padding: 0;
+  list-style: none;
 }
 
-button:hover {
-  border-color: var(--quiet);
+#now:empty {
+  display: none;
 }
 
-button.sure {
-  border-color: var(--error);
-  color: var(--error);
+#now .row {
+  padding-inline: 0;
 }
 
-button:disabled {
-  opacity: 0.45;
-  cursor: default;
-}
-
-:focus-visible {
-  outline: 2px solid var(--text);
-  outline-offset: 2px;
-}
-
-#periods {
-  display: flex;
-}
-
-#periods button {
-  min-width: 0;
-  border-color: transparent;
-  color: var(--quiet);
-}
-
-#periods button[aria-pressed="true"] {
-  color: var(--text);
-  font-weight: 600;
-}
-
-#error:not(:empty) {
-  position: fixed;
-  right: 0;
-  bottom: 0;
+#now .row + .row::before {
   left: 0;
-  padding: 12px 16px;
-  border-top: 1px solid var(--line);
-  background: var(--page);
-  color: var(--error);
-  text-align: center;
 }
 
-@media (max-width: 34rem) {
+.name {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s-1) var(--s-2);
+}
+
+/* Under the text and as wide as the row, so that all are on one scale */
+#usage .row {
+  flex-wrap: wrap;
+  row-gap: var(--s-2);
+}
+
+.bar {
+  flex-basis: 100%;
+}
+
+.bar > i {
+  min-width: 2px;
+  background: var(--chart-2);
+}
+
+.row:first-child .bar > i {
+  background: var(--chart-1);
+}
+
+/* The label and what it asks at the first press take the same room */
+.btn {
+  min-width: 88px;
+}
+
+.rows .btn {
+  min-width: 0;
+  margin-right: calc(-1 * var(--s-3));
+  padding: 0 var(--s-3);
+}
+
+#stop .btn {
+  min-width: 136px;
+}
+
+.toast:empty {
+  display: none;
+}
+
+@media (max-width: 480px) {
   body {
-    padding: 20px 16px 48px;
+    padding: var(--s-4) var(--s-4) var(--s-12);
+  }
+
+  .card {
+    padding: var(--s-4);
+  }
+
+  .top,
+  .title {
+    flex-wrap: wrap;
+  }
+
+  .top .main {
+    flex-basis: 100%;
   }
 
   .row {
-    gap: 12px;
-  }
-
-  .when {
-    max-width: 8rem;
-    text-align: right;
-    white-space: normal;
+    column-gap: var(--s-3);
   }
 }

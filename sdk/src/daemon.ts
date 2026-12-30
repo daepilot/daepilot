@@ -1,6 +1,6 @@
 import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { homedir, userInfo } from "node:os";
@@ -114,9 +114,19 @@ export function findBinary(): string {
   if (DAEPILOT_BIN) return DAEPILOT_BIN;
   // PATH is searched here because Windows would look in the current folder first.
   const folders = (PATH ?? "").split(delimiter).filter(isAbsolute);
-  const found = [join(daepilotHome(), "bin"), ...folders].map((f) => join(f, programName)).find((f) => existsSync(f));
+  const installed = join(daepilotHome(), "bin", programName);
+  const found = existsSync(installed) ? installed : folders.map((f) => join(f, programName)).find(isProgram);
   if (!found) throw new DaepilotError("daemon_missing", "daepilot is not installed on this computer");
   return found;
+}
+
+/** Not npm's `daepilot`, a script that looks for the program here too: it would find itself. */
+function isProgram(file: string): boolean {
+  try {
+    return statSync(file).isFile() && !readFileSync(file).subarray(0, 2).equals(Buffer.from("#!"));
+  } catch {
+    return false;
+  }
 }
 
 /** The program npm installed with the SDK. None: no package for this computer, or the app is packed without it. */

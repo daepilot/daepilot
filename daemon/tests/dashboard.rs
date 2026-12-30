@@ -60,8 +60,9 @@ fn http(port: u16, first: &str, head: &str, body: &str) -> (u16, String) {
         body.len()
     );
     s.write_all(ask.as_bytes()).unwrap();
-    let mut got = String::new();
-    let _ = s.read_to_string(&mut got);
+    let mut got = vec![];
+    let _ = s.read_to_end(&mut got);
+    let got = String::from_utf8_lossy(&got).into_owned();
     let status = got.split(' ').nth(1).and_then(|n| n.parse().ok());
     (status.unwrap_or(0), got)
 }
@@ -158,6 +159,10 @@ fn it_serves_its_own_files_only() {
         ("/", "<!doctype html>"),
         ("/page.js", "overview"),
         ("/page.css", "body"),
+        ("/tokens.css", "--warn"),
+        ("/parts.css", ".btn"),
+        ("/logo.png", "image/png\r\n"),
+        ("/fonts/PretendardVariable.woff2", "font/woff2\r\n"),
     ] {
         let (status, got) = http(port, &format!("GET {path}"), &host, "");
         assert!(status == 200 && got.contains(has), "{path}");

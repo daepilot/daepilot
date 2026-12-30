@@ -17,6 +17,7 @@ mod windows {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
     use windows_sys::Win32::System::Console::{
         ATTACH_PARENT_PROCESS, AttachConsole, CTRL_C_EVENT, FreeConsole, GenerateConsoleCtrlEvent,
@@ -34,6 +35,9 @@ mod windows {
         TerminateProcess, WaitForSingleObject,
     };
 
+    /// For a process to get into its console.
+    const BEGINS: Duration = Duration::from_millis(500);
+
     pub struct Tree {
         job: usize,
         /// the process it began with
@@ -46,8 +50,19 @@ mod windows {
         // SAFETY: plain calls
         unsafe {
             FreeConsole();
+            // one that has just begun isn't in its console yet, which looks the same as having none
+            let until = Instant::now() + BEGINS;
+            let attached = || loop {
+                if AttachConsole(pid) != 0 {
+                    return true;
+                }
+                if Instant::now() >= until {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            };
             let done = pid != ATTACH_PARENT_PROCESS
-                && AttachConsole(pid) != 0
+                && attached()
                 && SetConsoleCtrlHandler(None, 1) != 0
                 && GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0) != 0;
             if done {
