@@ -4,7 +4,7 @@
 //   node scripts/npm.mjs <programs> <out> [--partial]
 //
 // <programs> holds daepilot-<platform>-<arch>[.exe]; all six, unless --partial. sdk/dist must be built.
-// The packages are as private as sdk/package.json is. Without its "private" they can be published, by hand.
+// They are published by hand. With "private" in sdk/package.json they can't be.
 
 import { execFileSync } from "node:child_process";
 import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";

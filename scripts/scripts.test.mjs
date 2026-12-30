@@ -18,7 +18,7 @@ let programs;
 
 beforeEach(() => {
   repo = mkdtempSync(join(tmpdir(), "daepilot-scripts-"));
-  const files = ["Cargo.toml", "Cargo.lock", "sdk/package.json", "sdk/package-lock.json", "sdk/src/version.ts", "daemon/THIRD-PARTY.txt"];
+  const files = ["LICENSE", "Cargo.toml", "Cargo.lock", "sdk/package.json", "sdk/package-lock.json", "sdk/src/version.ts", "daemon/THIRD-PARTY.txt"];
   const scripts = ["scripts/version.mjs", "scripts/npm.mjs"];
   for (const file of [...files, ...scripts, ...members.map((m) => `${m}/Cargo.toml`)]) {
     cpSync(join(root, file), join(repo, file));
@@ -87,7 +87,7 @@ test("a package for each program, and the SDK that brings them", () => {
   for (const [name, dependency] of Object.entries(wanted)) {
     const [, os, cpu] = name.match(/^@daepilot\/bin-(\w+)-(\w+)$/);
     const its = manifest(`bin-${os}-${cpu}`);
-    assert.deepEqual([its.name, its.version, its.os, its.cpu, its.private], [name, version, [os], [cpu], true]);
+    assert.deepEqual([its.name, its.version, its.os, its.cpu, its.private], [name, version, [os], [cpu], undefined]);
     assert.equal(dependency, version);
     // the licences of what is in the program go with it
     assert.ok(its.files.includes("THIRD-PARTY.txt"));
@@ -96,7 +96,7 @@ test("a package for each program, and the SDK that brings them", () => {
     assert.match(readFileSync(join(repo, "out", `bin-${os}-${cpu}`, "bin", program), "utf8"), new RegExp(`^${os}-${cpu}`));
   }
   assert.ok(Object.keys(wanted).length >= 5);
-  assert.equal(manifest("sdk").private, true);
+  assert.equal(manifest("sdk").private, undefined);
   assert.equal(manifest("sdk").scripts, undefined);
   assert.ok(existsSync(join(repo, "out/sdk/dist/index.js")));
 });
@@ -107,7 +107,7 @@ test("`daepilot` is the SDK of the same version by another name", () => {
   const made = run("npm.mjs", programs, join(repo, "out"), "--partial");
   assert.equal(made.status, 0, made.stderr);
   const its = manifest("daepilot");
-  assert.deepEqual([its.name, its.version, its.private], ["daepilot", "7.8.9", true]);
+  assert.deepEqual([its.name, its.version, its.private], ["daepilot", "7.8.9", undefined]);
   assert.deepEqual(its.dependencies, { "@daepilot/sdk": "7.8.9" });
   assert.deepEqual(Object.keys(its.exports), Object.keys(manifest("sdk").exports));
   for (const file of Object.values(its.exports).flatMap((entry) => Object.values(entry))) {
@@ -128,7 +128,7 @@ test("a missing program is an error", () => {
 
 test("nothing to publish without a licence", () => {
   putPrograms();
-  edit("sdk/package.json", (text) => text.replace(/ {2}"private": true,\r?\n/, ""));
+  rmSync(join(repo, "LICENSE"));
   const make = () => run("npm.mjs", programs, join(repo, "out"), "--partial");
   const refused = () => {
     const { status, stderr } = make();
@@ -148,4 +148,11 @@ test("nothing to publish without a licence", () => {
     assert.equal(manifest(name).private, undefined);
     assert.equal(readFileSync(join(repo, "out", name, "LICENSE"), "utf8"), "the text");
   }
+
+  // what can't be published needs none
+  rmSync(join(repo, "out"), { recursive: true });
+  rmSync(join(repo, "LICENSE"));
+  edit("sdk/package.json", (text) => text.replace('"type":', '"private": true,\n  "type":'));
+  assert.equal(make().status, 0);
+  for (const name of ["sdk", "bin-win32-arm64", "daepilot"]) assert.equal(manifest(name).private, true);
 });
