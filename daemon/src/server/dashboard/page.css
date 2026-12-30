@@ -1,11 +1,4 @@
 /* tokens.css, parts.css and fonts are the daepilot-design skill's, as they are there: github.com/daepilot/skills */
-/* The colors chosen on top of them: what runs is green, what waits yellow. Always with the word */
-:root {
-  --run: light-dark(#34c759, #30d158);
-  --wait: light-dark(#ffcc00, #ffd60a);
-  --on-state: #1c1c1e;
-}
-
 [hidden] {
   display: none !important;
 }
@@ -52,29 +45,18 @@ main section {
   font: var(--t-display);
 }
 
-#now-title .running::before,
-#now-title .queued::before {
+#now-title span::before {
   content: "";
   display: inline-block;
   width: 16px;
   height: 16px;
   margin-right: var(--s-3);
   border-radius: 50%;
-  background: var(--run);
+  background: var(--ok);
 }
 
-#now-title .queued::before {
-  background: var(--wait);
-}
-
-.tag.running {
-  background: var(--run);
-  color: var(--on-state);
-}
-
-.tag.queued {
-  background: var(--wait);
-  color: var(--on-state);
+#now-title .caution::before {
+  background: var(--caution);
 }
 
 .title {

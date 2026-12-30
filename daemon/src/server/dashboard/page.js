@@ -110,6 +110,8 @@ const LOOK_MS = 2_000;
 const HIDDEN_MS = 60_000;
 const SURE_MS = 4_000;
 const RECENT_MAX = 20;
+/** The color of a state: page.css and parts.css. */
+const LOOKS = { running: "ok", queued: "caution" };
 /** More failures than this are told once, above the list: red everywhere says nothing. */
 const RED_MAX = 3;
 /** Looks in a row that fail before the page gives up: a daemon that starts again has another address. */
@@ -214,7 +216,7 @@ function show() {
   const title = el("p", "");
   for (const how of ["running", "queued"]) {
     const n = open.filter((t) => stateOf(t) === how).length;
-    if (n) title.append(el("span", how, words.now[how](n)));
+    if (n) title.append(el("span", LOOKS[how], words.now[how](n)));
   }
   if (!open.length) title.append(words.now.none);
   // said aloud when it changes only
@@ -223,7 +225,7 @@ function show() {
     "now",
     open.map((t) =>
       row(
-        [name(t.name, tag(words.states[stateOf(t)], stateOf(t))), note(t.agent)],
+        [name(t.name, tag(words.states[stateOf(t)], LOOKS[stateOf(t)])), note(t.agent)],
         t.startedAt ? long(now - t.startedAt) : undefined,
         button(`task ${t.id}`, words.stop, "task.stop", { id: t.id }),
       ),
@@ -266,7 +268,7 @@ function show() {
     words.noUsage,
   );
 
-  const on = (it) => (it.connected ? tag(words.connected) : undefined);
+  const on = (it) => (it.connected ? tag(words.connected, "ok") : undefined);
   list(
     "apps",
     apps.map((a) => {
